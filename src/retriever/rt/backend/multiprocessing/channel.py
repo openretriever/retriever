@@ -142,6 +142,21 @@ class MPChannel:
         """Remove all buffered messages."""
         self._engine.clear()
 
+    def purge(self) -> int:
+        """Drop queued + buffered records and arrival flag; return drop count."""
+        dropped = 0
+        for queue in self._queues:
+            while True:
+                try:
+                    queue.get_nowait()
+                except Empty:
+                    break
+                dropped += 1
+        dropped += len(self._engine.events())
+        self._engine.clear()
+        self.arrival_flag = False
+        return dropped
+
     def _should_log_rerun(self, timestamp: float) -> bool:
         policy = self.rerun_policy
         if policy is None:
