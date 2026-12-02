@@ -72,7 +72,7 @@ class FusedFlow(Flow[FusedAny, FusedAny]):
         self._build_port_mappings(internal_edges)
 
         # Set input/output types from first/last sub-flows
-        # This enables proper type checking and Signal.sample() to work correctly
+        # This enables proper type checking and IOStep.sample() to work correctly
         if self.sub_flows:
             self._input_type = self.sub_flows[0].input_type
             self._output_type = self.sub_flows[-1].output_type

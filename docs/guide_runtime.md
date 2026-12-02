@@ -219,12 +219,11 @@ For collection/replay/export contracts, use `retriever.types.data.EventBuffer` i
 
 `EventStream.sample(adapter, now=...)` applies an Adapter to its `TimedBuffer`.
 
-### `Behavior`
+### `Stream` and `Behavior`
 
-`Behavior[T]` is a continuous-time sampler: `t -> value`. In this runtime it is usually derived from an
-`EventStream` via an Adapter.
+`Stream[T]` is the common type for values indexed by time. It has two kinds: `EventStream[T]` (timestamped events, as above) and `Behavior[T]` (a value over time, `t -> value`). In this runtime a Behavior is usually derived from an `EventStream` via an Adapter. See [Streams as Values](guide_streams.md).
 
-Use the methods on `retriever.flow.types.EventStream` and `retriever.flow.types.Behavior` for stream-style composition, including `map`, `filter`, `merge`, `fold`, `snapshot`, `combine_latest`, `flat_map`, `Behavior.select(...)`, and `Behavior.until(...)`.
+Use `retriever.stream(...)` to construct a `Stream`, and use the methods on `retriever.flow.types.EventStream` and `retriever.flow.types.Behavior` for stream-style composition, including `map`, `filter`, `merge`, `fold`, `snapshot`, `combine_latest`, `flat_map`, `Behavior.select(...)`, and `Behavior.until(...)`.
 
 ### Adapters (sampling policy)
 
@@ -252,5 +251,5 @@ living in the runtime repo.
 ## 6) Notes
 
 - This guide uses `retriever.flow.Pipeline`. The top-level `retriever.Pipeline` re-exports the same class.
-- `retriever.rt.signal.Signal` is an internal per-step helper used by executors (sample → transform → publish).
-  It is not an `EventStream`.
+- `retriever.rt.step.IOStep` is the internal per-step helper used by executors (sample → transform → publish).
+  It is not an `EventStream`, and it is unrelated to the public `Stream` / `Behavior` types (see [Streams as Values](guide_streams.md)).

@@ -293,9 +293,9 @@ class MPExecutor(MP_CTX.Process, Executor):
         3. Reset scheduler
         4. Main execution loop:
            - Advance to next execution point (scheduler.next)
-           - Sample inputs using adapters (Signal.sample)
-           - Transform via flow.step() (Signal.transform)
-           - Publish outputs (Signal.publish)
+           - Sample inputs using adapters (IOStep.sample)
+           - Transform via flow.step() (IOStep.transform)
+           - Publish outputs (IOStep.publish)
         5. Finalize flow (flow.finalize())
         6. Shutdown OTel
         """
@@ -370,7 +370,7 @@ class MPExecutor(MP_CTX.Process, Executor):
                 if not result.should_execute:
                     continue
 
-                # FRP Signal pipeline: sample → transform → publish
+                # FRP IOStep pipeline: sample → transform → publish
                 span_cm = (
                     tracer.start_as_current_span('signal-function')
                     if tracer is not None

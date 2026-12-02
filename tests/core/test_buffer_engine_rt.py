@@ -78,7 +78,7 @@ def test_signal_prefers_subscriber_sample_fast_path():
             return self.value
 
         def get_all(self):
-            raise AssertionError("Signal should not call get_all when sample() exists")
+            raise AssertionError("IOStep.sample should not call get_all when sample() exists")
 
     @io
     class In:
