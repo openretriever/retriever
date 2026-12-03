@@ -809,8 +809,14 @@ class TimedBuffer(list, EventStream[T]):
         """Keep matching events, returning a new TimedBuffer (eager)."""
         return TimedBuffer([(ts, v) for ts, v in self if pred(v)])
 
-    def merge(self, other: "TimedBuffer[T]") -> "TimedBuffer[T]":
-        """Merge with another buffer by timestamp (eager)."""
+    @overload
+    def merge(self, other: "TimedBuffer[T]") -> "TimedBuffer[T]": ...
+    @overload
+    def merge(self, other: "EventStream[T]") -> "EventStream[T]": ...
+    def merge(self, other: "EventStream[T]") -> "EventStream[T]":
+        """Merge by timestamp: eager with another buffer, lazy (as EventStream.merge) otherwise."""
+        if not isinstance(other, TimedBuffer):
+            return super().merge(other)
         combined = list(self) + list(other)
         combined.sort(key=lambda x: x[0])
         return TimedBuffer(combined)
