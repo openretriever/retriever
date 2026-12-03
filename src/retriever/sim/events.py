@@ -36,6 +36,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import sys
+import warnings
 from fractions import Fraction
 from numbers import Integral, Number, Rational, Real
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence, Union
@@ -80,8 +81,8 @@ class Rule:
     numeric field values when at least one is a float (also element by element
     in numeric arrays); two integers must be equal exactly (see
     :func:`payload_diff`).
-    ``eps``: float slack added to ``tol``. The four numbers must be finite and
-    not bools.
+    ``eps``: float slack added to ``tol``. The four numbers must be finite
+    real numbers and not bools.
     """
 
     latency: float = 0.0
@@ -93,8 +94,8 @@ class Rule:
     def __post_init__(self) -> None:
         for name in ("latency", "tol", "field_tol", "eps"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, Number) or not math.isfinite(float(value)):
-                raise ValueError(f"Rule.{name} must be a finite number, got {value!r}")
+            if not _is_real(value) or not math.isfinite(float(value)):
+                raise ValueError(f"Rule.{name} must be a finite real number, got {value!r}")
         if self.tol < 0 or self.field_tol < 0 or self.eps < 0:
             raise ValueError("Rule.tol, Rule.field_tol and Rule.eps must be >= 0")
         if isinstance(self.fields, str):
@@ -142,12 +143,13 @@ def _events(events: EventList) -> list[tuple[float, Any]]:
     for item in events:
         if isinstance(item, tuple) and len(item) == 2:
             t, payload = item
-        elif isinstance(item, Number) and not isinstance(item, bool):
+        elif isinstance(_scalar(item), Number) and not _is_bool(_scalar(item)):
             t, payload = item, None
         else:
             raise TypeError(f"an event is a (time, payload) pair or a time, got {item!r}")
-        if isinstance(t, bool) or not isinstance(t, Number) or not math.isfinite(float(t)):
-            raise ValueError(f"event time must be a finite number, got {t!r}")
+        t = _scalar(t)                                # a 0-d array is its scalar
+        if not _is_real(t) or not math.isfinite(float(t)):
+            raise ValueError(f"event time must be a finite real number, got {t!r}")
         out.append((float(t), payload))
     out.sort(key=lambda e: e[0])
     return out
@@ -160,6 +162,17 @@ def _field(payload: Any, name: str) -> Any:
             value = value[part]
         else:
             return ABSENT
+    return value
+
+
+def _scalar(value: Any) -> Any:
+    """A 0-d numpy array as its scalar (a numpy scalar, or the object it holds); other values unchanged.
+
+    So a 0-d array follows exactly the rules of its scalar.
+    """
+    np = sys.modules.get("numpy")
+    if np is not None and isinstance(value, np.ndarray) and value.ndim == 0:
+        return value[()]
     return value
 
 
@@ -176,10 +189,36 @@ def _is_real(value: Any) -> bool:
 
 
 def _exact(value: Any) -> Fraction:
-    """The exact rational value of a finite real number (an integer is never rounded)."""
+    """The exact rational value of a finite real number (an integer or an extended-precision float is never rounded)."""
     if isinstance(value, Integral):
         return Fraction(int(value))
-    return Fraction(value) if isinstance(value, Rational) else Fraction(float(value))
+    if isinstance(value, Rational):
+        return Fraction(value.numerator, value.denominator)
+    ratio = getattr(value, "as_integer_ratio", None)  # float and every numpy float, np.longdouble too
+    return Fraction(*ratio()) if ratio is not None else Fraction(float(value))
+
+
+def _special(value: Any) -> Any:
+    """``"nan"``, ``1`` (+inf) or ``-1`` (-inf) for a real number that is not finite; ``None`` when it is finite."""
+    if isinstance(value, Rational):                   # integers and fractions are always finite
+        return None
+    np = sys.modules.get("numpy")
+    if np is not None and isinstance(value, np.floating):
+        if np.isnan(value):                           # tested in the value's own precision (np.longdouble too)
+            return "nan"
+        return (1 if value > 0 else -1) if np.isinf(value) else None
+    x = float(value)
+    if math.isnan(x):
+        return "nan"
+    return (1 if x > 0 else -1) if math.isinf(x) else None
+
+
+def _is_double(value: Any) -> bool:
+    """A Python float or a numpy float of at most 64 bits: ``float()`` gives its exact value."""
+    if isinstance(value, float):                      # np.float64 is a float subclass
+        return True
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(value, (np.float16, np.float32))
 
 
 def _is_bool(value: Any) -> bool:
@@ -194,14 +233,16 @@ def _same_number(a: Any, b: Any, tol: float) -> bool:
     """Two real numbers (not bools) are equal by the payload rules of :func:`payload_diff`."""
     if isinstance(a, Integral) and isinstance(b, Integral):
         return int(a) == int(b)                       # integers: exact, no tolerance
-    if not (isinstance(a, Integral) or isinstance(b, Integral)):
-        x, y = float(a), float(b)                     # two floats: within tol, NaN equals NaN
-        if math.isnan(x) or math.isnan(y):
-            return math.isnan(x) and math.isnan(y)
-        return x == y or abs(x - y) <= tol            # x == y: equal infinities (inf - inf is NaN)
-    f = b if isinstance(a, Integral) else a           # an integer and a float: exact difference within tol
-    if not math.isfinite(float(f)):
-        return False
+    sa, sb = _special(a), _special(b)
+    if sa is not None or sb is not None:
+        # NaN equals only NaN, and an infinity only the infinity of the same sign, whatever tol is
+        return sa == sb
+    if _is_double(a) and _is_double(b):
+        x, y = float(a), float(b)                     # two floats of at most 64 bits: within tol
+        return x == y or abs(x - y) <= tol
+    if math.isinf(tol):
+        return True                                   # two finite numbers are within an infinite tol
+    # an integer and a float, or an extended-precision float or fraction: exact difference within tol
     return abs(_exact(a) - _exact(b)) <= _exact(tol)
 
 
@@ -239,6 +280,12 @@ def _leaf_kinds(seq: Any, np: Any, out: set) -> None:
             out.add("O")
 
 
+def _one_time_unit(seq: Any, dtype: Any) -> bool:
+    """Every datetime or timedelta leaf of a nested list or tuple has the unit of ``dtype``."""
+    return all(_one_time_unit(item, dtype) if isinstance(item, (list, tuple)) else item.dtype == dtype
+               for item in seq)
+
+
 def _sequence_array(value: Any, other: Any, np: Any) -> Any:
     """A list or tuple as an array, without rounding any item.
 
@@ -259,13 +306,66 @@ def _sequence_array(value: Any, other: Any, np: Any) -> Any:
             leaves: set = set()
             _leaf_kinds(value, np, leaves)
             if leaves <= {kind} and (kind != "i" or (other is not None and native.dtype == other.dtype)):
-                return native
+                # datetimes or timedeltas of several units: numpy may wrap one when it converts
+                # them to one unit, so they are compared one by one instead
+                if kind not in "Mm" or _one_time_unit(value, native.dtype):
+                    return native
     return np.asarray(value, dtype=object)
 
 
+def _numbers(x: Any) -> list:
+    """The elements of a numeric array in order, without rounding.
+
+    Python numbers when they hold the value exactly; an extended-precision
+    float or complex number (np.longdouble, np.clongdouble) stays a numpy
+    scalar, because ``tolist`` would round it to a Python float.
+    """
+    kind, size = x.dtype.kind, x.dtype.itemsize
+    if kind in "biu" or (kind == "f" and size <= 8) or (kind == "c" and size <= 16):
+        return x.ravel().tolist()
+    return list(x.ravel())
+
+
 def _items(x: Any) -> list:
-    """The elements of an array in order; numbers as Python numbers, other values as numpy scalars."""
-    return x.ravel().tolist() if x.dtype.kind in "biufc" else list(x.ravel())
+    """The elements of an array in order; numbers as by :func:`_numbers`, other values as numpy scalars."""
+    return _numbers(x) if x.dtype.kind in "biufc" else list(x.ravel())
+
+
+def _in_unit(x: Any, dtype: Any, np: Any) -> Any:
+    """A datetime64 or timedelta64 array in the unit of ``dtype``; ``None`` when a value does not fit.
+
+    numpy 1 wraps a value that overflows the new unit and numpy 2 raises
+    ``OverflowError``; a round trip back to the old unit finds a wrapped value.
+    """
+    if x.dtype == dtype:
+        return x
+    try:
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out = x.astype(dtype)
+            back = out.astype(x.dtype)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return out if np.array_equal(back.view(np.int64), x.view(np.int64)) else None
+
+
+def _same_times(x: Any, y: Any, np: Any) -> bool:
+    """Two datetime64 (or two timedelta64) arrays of one shape are equal in a common unit.
+
+    NaT equals nothing, NaT included (as numpy compares it). A value that the
+    common unit cannot hold makes the arrays differ (it equals no value of
+    that unit).
+    """
+    if x.dtype != y.dtype:
+        try:
+            common = np.promote_types(x.dtype, y.dtype)
+        except TypeError:                             # units without a common unit (years and days)
+            return False
+        x, y = _in_unit(x, common, np), _in_unit(y, common, np)
+        if x is None or y is None:
+            return False
+    xi, yi = x.view(np.int64), y.view(np.int64)
+    return bool(np.all((xi == yi) & (xi != np.iinfo(np.int64).min)))    # the int64 minimum is NaT
 
 
 def _same_array(a: Any, b: Any, tol: float) -> bool:
@@ -286,30 +386,44 @@ def _same_array(a: Any, b: Any, tol: float) -> bool:
         return all(_same(u, v, tol) for u, v in zip(_items(x), _items(y)))
     kinds = x.dtype.kind + y.dtype.kind
     if kinds == "ff":
+        if x.dtype.itemsize > 8 or y.dtype.itemsize > 8:
+            # an extended-precision float array: element by element as numpy scalars, never rounded
+            return all(_same_number(u, v, tol) for u, v in zip(_numbers(x), _numbers(y)))
         both_nan = np.isnan(x) & np.isnan(y)
-        with np.errstate(invalid="ignore"):
+        with np.errstate(invalid="ignore", over="ignore"):
             # x == y: equal infinities (inf - inf is NaN)
-            return bool(np.all(both_nan | (x == y) | (np.abs(x.astype(float) - y.astype(float)) <= tol)))
+            close = np.abs(x.astype(float) - y.astype(float)) <= tol
+            if math.isinf(tol):                       # inf - (-inf) and inf - 1.0 are within an infinite tol
+                close &= np.isfinite(x) & np.isfinite(y)
+            return bool(np.all(both_nan | (x == y) | close))
     if x.dtype.kind in "iu" and y.dtype.kind in "iu" and x.dtype == y.dtype:
         return bool(np.array_equal(x, y))             # integers: exact, no float conversion
     if x.dtype.kind in "iuf" and y.dtype.kind in "iuf":
         # integers of two dtypes, or integers and floats: element by element as Python numbers
-        return all(_same_number(u, v, tol) for u, v in zip(x.ravel().tolist(), y.ravel().tolist()))
+        return all(_same_number(u, v, tol) for u, v in zip(_numbers(x), _numbers(y)))
     if x.dtype.kind != y.dtype.kind and ("b" in kinds or "c" in kinds or kinds[0] in "Mm" or kinds[1] in "Mm"):
         # a bool array never equals a number array, a complex array never equals a real array,
         # and a datetime or timedelta array equals only an array of its own kind
         return False
+    if kinds in ("MM", "mm"):
+        return _same_times(x, y, np)                  # datetimes and timedeltas in a common unit
     try:
-        return bool(np.array_equal(x, y))             # datetimes and timedeltas in a common unit
+        return bool(np.array_equal(x, y))
     except (TypeError, ValueError):
         return False
 
 
 def _same(a: Any, b: Any, tol: float) -> bool:
+    a, b = _scalar(a), _scalar(b)                     # a 0-d array follows the rules of its scalar
     if _is_bool(a) or _is_bool(b):
         return _is_bool(a) and _is_bool(b) and bool(a) == bool(b)
     if _is_real(a) and _is_real(b):
         return _same_number(a, b, tol)
+    np = sys.modules.get("numpy")
+    if np is not None and isinstance(a, (np.datetime64, np.timedelta64)) \
+            and isinstance(b, (np.datetime64, np.timedelta64)):
+        # numpy datetimes or timedeltas: only of one kind, in a common unit (never wrapped or raised)
+        return type(a) is type(b) and _same_times(np.asarray(a).reshape(1), np.asarray(b).reshape(1), np)
     x = a if _is_real(a) else None
     y = b if _is_real(b) else None
     if _is_array(a) or _is_array(b):
@@ -331,15 +445,26 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
     """The compared fields that differ: ``{field: [reference value, derived value]}``.
 
     A field one side does not have shows as :data:`ABSENT` and always differs.
-    Numbers follow three rules, so a large integer (an ID above ``2**53``) is
+    Numbers follow these rules, so a large integer (an ID above ``2**53``) is
     never rounded to a float:
 
     - two integers (Python or numpy) are equal only when they are equal
       exactly; ``tol`` does not apply;
-    - two floats are equal within ``tol`` (NaN equals NaN, and an infinity
-      equals the infinity of the same sign);
-    - an integer and a float are equal when the float is finite and the exact
-      difference (no rounding of the integer) is at most ``tol``.
+    - two floats are equal within ``tol``. A Python float and a numpy
+      float16, float32 or float64 are compared by their exact values, with
+      the difference computed as a Python float (so ``np.float32(0.1)``
+      differs from ``0.1`` at ``tol=0``). A float with more precision
+      (``np.longdouble`` where it is wider than 64 bits) or a
+      :class:`fractions.Fraction` is compared by the exact difference, so it
+      is never rounded to a Python float;
+    - an integer and a float are equal when the exact difference (no
+      rounding of the integer) is at most ``tol``;
+    - NaN equals only NaN, and an infinity equals only the infinity of the
+      same sign, for every ``tol`` (``inf`` too). An integer never equals a
+      NaN or an infinity.
+
+    ``tol`` is a real number ``>= 0`` (``inf`` allowed); another value raises
+    ``ValueError``.
 
     Only real numbers follow these rules. A non-real :class:`numbers.Number`,
     such as :class:`decimal.Decimal` or :class:`complex` (Python or numpy),
@@ -348,20 +473,28 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
     not apply.
 
     Bools (Python or numpy) are equal only to bools; a bool never equals a
-    number. Arrays are equal when their shapes match and every element is
+    number. A 0-d numpy array is compared as its scalar, by the same rules.
+    A numpy datetime64 equals only a datetime64, and a timedelta64 only a
+    timedelta64, compared in a common unit; a value that the common unit
+    cannot hold differs (it is never wrapped and never raises), and NaT
+    equals nothing, NaT included (as in numpy). Arrays are equal when their
+    shapes match and every element is
     equal by the same rules (integer arrays element by element as integers; a
     complex array never equals a real array; datetime and timedelta arrays
     equal only arrays of their own kind, compared in a common unit). An array
     compared with a list or tuple uses the list as a numpy array when that
     array holds every item without loss: all floats, all complex numbers, all
-    bools, all datetimes, all timedeltas, or all integers with the dtype of the
-    integer array. Otherwise (integers mixed with floats, or items of other
-    types) and for an object array, the elements are compared one by one with
-    the Python items, so an integer in the list is never rounded. Lists, tuples
+    bools, all datetimes (or all timedeltas) of one unit, or all integers
+    with the dtype of the integer array. Otherwise (integers mixed with
+    floats, datetimes of several units, or items of other types) and for an
+    object array, the elements are compared one by one with the Python items,
+    so an integer in the list is never rounded. Lists, tuples
     and dicts are equal when both have the same type, the same length or keys,
     and equal items by these rules, at any depth. A value whose comparison has
     no single truth value differs.
     """
+    if not _is_real(tol) or math.isnan(float(tol)) or tol < 0:
+        raise ValueError(f"payload_diff: tol must be a real number >= 0, got {tol!r}")
     diff = {}
     for name in fields:
         a, b = _field(reference, name), _field(derived, name)

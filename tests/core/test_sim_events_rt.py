@@ -370,3 +370,113 @@ def test_equal_infinities_agree_and_other_infinities_differ():
     assert not same(np.array([inf]), np.array([1.0]), tol=1e9)
     pairs = pair_events([(1.0, {"x": inf})], [(1.0, {"x": inf})], Rule(fields=("x",)))
     assert statuses(pairs) == [AGREE]
+
+
+def test_zero_dim_arrays_follow_the_rules_of_their_scalar():
+    np = pytest.importorskip("numpy")
+    assert not same(np.array(True), np.array(1))                # a bool never equals a number
+    assert not same(np.array(1), np.array(True))
+    assert not same(np.array(True), 1) and not same(1, np.array(True))
+    assert same(np.array(True), np.array(True)) and same(np.array(False), False)
+    assert not same(np.array(1 + 0j), np.array(1.0))            # a non-real never equals a real
+    assert not same(np.array(1.0), np.array(1 + 0j))
+    assert same(np.array(1 + 0j), complex(1))
+    assert same(np.array(1.0), 1.0) and same(2.5, np.array(2.5))
+    assert same(np.array(2**60 + 1), 2**60 + 1) and not same(np.array(2**60 + 1), float(2**60))
+    assert same(np.array(1.0), np.array(1.05), tol=0.1)
+    day = np.datetime64("2020-01-01", "D")
+    assert same(np.array(day), day.astype("datetime64[s]"))     # a common unit
+    assert not same(np.array(day), np.array(day.astype(np.int64)))
+    assert not same(np.array(np.timedelta64(5, "s")), np.array(5))
+    assert not same(np.array(day), np.array(np.timedelta64(day.astype(np.int64), "D")))
+    assert same(np.array("a", dtype=object), "a")
+    pairs = pair_events([(np.array(1.0), None)], [(1.0, None)])  # a 0-d time is its scalar
+    assert statuses(pairs) == [AGREE]
+
+
+def test_extended_precision_floats_and_fractions_are_compared_without_rounding():
+    np = pytest.importorskip("numpy")
+    from fractions import Fraction
+
+    third = Fraction(1, 3)
+    near = third + Fraction(1, 10**30)                          # the same Python float as third
+    assert float(third) == float(near)
+    assert not same(third, near)                                # tol=0: exactly equal only
+    assert same(third, near, tol=1e-20)
+    assert not same(third, float(third))                        # 1/3 is not a binary float
+    assert same(Fraction(1, 2), 0.5) and same(Fraction(1, 2), np.float32(0.5))
+    assert not same([third], np.array([float(near)], dtype=object))
+    # float16, float32 and float64 are unchanged: exact values, the difference as a Python float
+    assert not same(np.float32(0.1), 0.1)
+    assert same(np.float32(0.1), 0.1, tol=1e-8)
+    assert same(np.float16(0.5), np.float64(0.5)) and same(np.float32(0.5), 0.5)
+    assert not same(np.array([0.1], dtype=np.float32), np.array([0.1]))
+    assert same(np.array([0.1], dtype=np.float32), np.array([0.1]), tol=1e-8)
+
+
+@pytest.mark.skipif(not hasattr(__import__("numpy"), "longdouble")
+                    or __import__("numpy").finfo(__import__("numpy").longdouble).nmant <= 52,
+                    reason="np.longdouble is a 64-bit float on this platform")
+def test_long_double_floats_are_compared_without_rounding():
+    import numpy as np
+
+    one = np.longdouble(1)
+    up = np.nextafter(one, np.longdouble(2))                    # rounds to 1.0 as a Python float
+    assert not same(one, up) and same(one, one)
+    assert not same(np.array([one]), np.array([up]))
+    assert not same([one], np.array([up]))
+    assert not same(np.array([1.0]), np.array([up]))
+    assert not same(1, up) and same(1, one)
+    assert same(one, up, tol=1e-15)
+
+
+def test_datetimes_that_do_not_fit_the_common_unit_differ_and_never_raise():
+    np = pytest.importorskip("numpy")
+    late = np.datetime64("2500-01-01", "D")                     # beyond datetime64[ns] (year 2262)
+    ns = np.datetime64("2000-01-01", "ns")
+    days = int(late.astype(np.int64))
+    wrapped = np.datetime64((days * 86400 * 10**9 + 2**63) % 2**64 - 2**63, "ns")   # what numpy 1 wraps it to
+    assert not same(np.array([late]), np.array([ns]))
+    assert not same(np.array([late]), np.array([wrapped]))
+    assert not same(late, ns) and not same(late, wrapped)
+    assert not same([late], np.array([wrapped]))
+    assert not same([late, ns], np.array([wrapped, ns]))       # a list of two units: one by one
+    assert not same(np.timedelta64(10**15, "D"), np.timedelta64(1, "ns"))
+    assert not same(np.array([10**15], dtype="timedelta64[D]"), np.array([1], dtype="timedelta64[ns]"))
+    assert same(np.array([late]), np.array([late]).astype("datetime64[s]"))   # fits: equal
+    assert same([late, late.astype("datetime64[s]")], np.array([late, late]))
+    assert same(np.datetime64("2000-01-01", "D"), ns)
+    nat = np.datetime64("NaT")
+    assert not same(nat, nat) and not same(np.array([nat]), np.array([nat]))  # NaT equals nothing
+    assert not same(np.datetime64("NaT", "D"), np.datetime64("NaT", "ns"))
+    assert not same(np.timedelta64(1, "D"), np.datetime64(1, "D"))
+    assert not same(np.array([1], dtype="timedelta64[Y]"), np.array([365], dtype="timedelta64[D]"))
+
+
+def test_infinities_agree_only_with_the_same_infinity_for_any_tol():
+    np = pytest.importorskip("numpy")
+    inf = math.inf
+    for tol in (0.0, 1e300, inf):
+        assert not same(inf, -inf, tol=tol) and not same(-inf, inf, tol=tol)
+        assert not same(inf, 1.0, tol=tol) and not same(-1e308, -inf, tol=tol)
+        assert not same(1, inf, tol=tol) and not same(inf, 10**400, tol=tol)
+        assert same(inf, inf, tol=tol) and same(np.float32(-inf), -inf, tol=tol)
+        assert not same(np.array([inf]), np.array([-inf]), tol=tol)
+        assert not same(np.array([inf, 1.0]), np.array([1.0, 1.0]), tol=tol)
+        assert not same([inf], np.array([-inf]), tol=tol)
+        assert not same([1, inf], np.array([1.0, -inf]), tol=tol)       # mixed list, one by one
+        assert same(np.array([inf, -inf]), np.array([inf, -inf]), tol=tol)
+    assert same(1.0, 1e300, tol=inf) and same(1, 2.5, tol=inf)          # finite values within an infinite tol
+    assert same(np.array([1.0, -1e308]), np.array([2.0, 1e308]), tol=inf)
+
+
+def test_payload_tol_and_rule_numbers_must_be_real():
+    from decimal import Decimal
+
+    for bad in (-1.0, math.nan, True, 1j, Decimal("0.1"), "0.1"):
+        with pytest.raises(ValueError, match="tol"):
+            payload_diff({"x": 1.0}, {"x": 1.0}, ("x",), tol=bad)
+    for bad in (Decimal("0.1"), 1j):
+        with pytest.raises(ValueError, match="Rule.tol"):
+            Rule(tol=bad)
+    assert payload_diff({"x": 1.0}, {"x": 2.0}, ("x",), tol=math.inf) == {}
