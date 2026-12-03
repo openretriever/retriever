@@ -286,15 +286,40 @@ def int_overflow(op: str, value: int, dtype: Any) -> NoReturn:
 # ---------------------------------------------------------------------------
 
 
-def truth(value: Any) -> Tuple[Any, Any]:
-    """Return ``(value, known)`` boolean arrays (0-d for a scalar)."""
-    np = np_module()
+def _logic_data_and_mask(value: Any) -> Optional[Tuple[Any, Any]]:
+    """:func:`data_and_mask` for logic: NaN elements count as missing too.
+
+    NaN is a missing value everywhere (see :func:`is_missing`), so a NaN
+    truth value is unknown rather than True.
+    """
     dm = data_and_mask(value)
+    if dm is None:
+        return None
+    data, mask = dm
+    np = np_module()
+    if data.dtype.kind in "fc":
+        mask = mask | np.isnan(data)
+    elif data.dtype == object:
+        if data.ndim == 0:
+            nan = np.asarray(_is_nan_scalar(data.item()))
+        else:
+            nan = np.vectorize(_is_nan_scalar, otypes=[bool])(data)
+        mask = mask | nan
+    return data, mask
+
+
+def truth(value: Any) -> Tuple[Any, Any]:
+    """Return ``(value, known)`` boolean arrays (0-d for a scalar).
+
+    Missing values (``None``, masked elements and NaN) are unknown.
+    """
+    np = np_module()
+    dm = _logic_data_and_mask(value)
     if dm is None:
         return np.asarray(False), np.asarray(False)
     data, mask = dm
     known = ~mask
-    return data.astype(bool) & known, known
+    return np.where(known, data, False).astype(bool) & known, known
 
 
 def pack(value: Any, known: Any) -> Any:
@@ -351,28 +376,28 @@ def _axis(data: Any, axis: Optional[int]) -> Optional[int]:
 
 
 def reduce_all(value: Any, axis: Optional[int]) -> Any:
-    """False if any element is False, else missing if any is missing, else True."""
+    """False if any element is False, else missing if any is missing (NaN included), else True."""
     np = np_module()
-    dm = data_and_mask(value)
+    dm = _logic_data_and_mask(value)
     if dm is None:
         return None
     data, mask = dm
     ax = _axis(data, axis)
-    val = data.astype(bool)
+    val = np.where(mask, False, data).astype(bool)
     false_any = np.any(~mask & ~val, axis=ax)
     miss_any = np.any(mask, axis=ax)
     return pack(~false_any, false_any | ~miss_any)
 
 
 def reduce_any(value: Any, axis: Optional[int]) -> Any:
-    """True if any element is True, else missing if any is missing, else False."""
+    """True if any element is True, else missing if any is missing (NaN included), else False."""
     np = np_module()
-    dm = data_and_mask(value)
+    dm = _logic_data_and_mask(value)
     if dm is None:
         return None
     data, mask = dm
     ax = _axis(data, axis)
-    val = data.astype(bool)
+    val = np.where(mask, False, data).astype(bool)
     true_any = np.any(~mask & val, axis=ax)
     miss_any = np.any(mask, axis=ax)
     return pack(true_any, true_any | ~miss_any)
