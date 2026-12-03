@@ -708,6 +708,7 @@ def _leaf_dtype(leaves: set, np: Any) -> Any:
 
 
 _JOIN_FROM = 1000                     # numpy's dtype == can join a time unit to another only from this multiple up
+_EQ_UNITS = 3                         # units told apart by dtype ==, one pass each (see _Units.of)
 _UNIT_CHUNK = 4096                    # list leaves read per step when their units are told apart (see _Units.of)
 _WITH_NAT = object()                  # time leaves of which one is NaT: the sequence equals nothing (see _Units.of)
 
@@ -717,9 +718,9 @@ class _Units(NamedTuple):
 
     ``counts`` holds each leaf's int64 count as the scalar stores it, in its
     own unit, and ``codes`` the index of that unit in ``units`` (flat, in
-    leaf order). No unit change is made, so nothing can overflow or round
-    here: numpy's own conversion of a scalar to another unit can wrap
-    (``2**62`` seconds read as ``M8[1000ms]``). :func:`_units_compare`
+    leaf order; None for one unit). No unit change is made, so nothing can
+    overflow or round here: numpy's own conversion of a scalar to another
+    unit can wrap (``2**62`` seconds read as ``M8[1000ms]``). :func:`_units_compare`
     compares the leaves unit pair by unit pair.
     """
 
@@ -730,14 +731,12 @@ class _Units(NamedTuple):
 
     @classmethod
     def of(cls, flat: Sequence, shape: tuple, np: Any) -> Any:
-        """The leaves ``flat``; ``_WITH_NAT`` when one is NaT; None for more than 16 units, or scalars that do
-        not store 8 bytes each.
+        """The leaves ``flat``; ``_WITH_NAT`` when one is NaT and they have several units; None for more than
+        16 units, or scalars that do not store 8 bytes each.
 
-        A NaT, in any unit or none, equals nothing (:func:`_numpy_scalar_form`),
-        so a sequence that holds one equals no value, whatever its units: no
-        unit is read then. Else the unit of the first leaf is matched with
-        numpy's dtype ``==``, one pass. That alone is not exact in general:
-        numpy 1.26 to 2.5 give ``u == v`` also when ``u``'s base is ``k`` (1
+        The unit of the first leaf is matched with numpy's dtype ``==``, one
+        pass. That alone is not exact in general: numpy 1.26 to 2.5 give
+        ``u == v`` also when ``u``'s base is ``k`` (1
         to 3) steps finer than ``v``'s and ``u``'s multiple divided by
         ``v``'s, rounded down, is ``1000**k`` (so ``M8[2001ms] == M8[2s]``, in
         that order only). A ``u`` with a multiple below 1000 is never such a
@@ -745,61 +744,64 @@ class _Units(NamedTuple):
         larger multiple ``v == u`` is checked too (both hold only for one
         unit). Later numpy gives ``==`` for units of exactly one length, and
         a count read as stored then means the same time in either unit.
-        Leaves in a second unit are matched in the same way, one more pass
-        over the leaves left; leaves in other units are matched by
+        Leaves in that one unit give ``codes`` None: as an array of that unit
+        their NaTs equal nothing (:func:`_fast_compare`). A NaT, in any unit
+        or none, equals nothing (:func:`_numpy_scalar_form`), so leaves in
+        several units of which one is NaT equal no value: their units are not
+        read then. Else each leaf's dtype is read once, and leaves in a
+        second (third) unit are matched in the same way, one more pass over
+        the dtypes left; leaves in other units are matched by
         ``np.datetime_data``: exact, one pass, and stopped at the 17th unit.
         """
         n = len(flat)
-        if np.isnat(flat[0]):
-            return _WITH_NAT
         raw = b"".join(flat)                          # each scalar's stored count (native byte order)
         if len(raw) != 8 * n:
             return None
         counts = np.frombuffer(raw, dtype=np.int64)
-        if bool((counts == _NAT).any()):
-            return _WITH_NAT
         unit = flat[0].dtype
-        joins = np.datetime_data(unit)[1] >= _JOIN_FROM
         if all(map(unit.__eq__, map(_DTYPE, flat))) and (
-                not joins or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
-            return cls(shape, np.zeros(n, dtype=np.intp), counts, [unit])     # one unit, the common case
-        items, rest, units = flat, np.arange(n), []   # leaves whose unit is still to be found, and where they are
+                np.datetime_data(unit)[1] < _JOIN_FROM or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
+            return cls(shape, None, counts, [unit])   # one unit, the common case: NaT is read where compared
+        if counts.min() == _NAT:                      # the least int64 is NaT
+            return _WITH_NAT
+        dtypes = list(map(_DTYPE, flat))              # each leaf's dtype, read once
+        rest, units = np.arange(n), []                # where the leaves whose unit is still to be found are
         codes = np.zeros(n, dtype=np.intp)
-        while len(units) < 2:                         # the first two units by dtype ==, one pass each
-            unit = items[0].dtype
-            if np.datetime_data(unit)[1] >= _JOIN_FROM:
-                break
-            mine = np.fromiter(map(unit.__eq__, map(_DTYPE, items)), bool, len(items))
+        while len(units) < _EQ_UNITS:                 # the first units by dtype ==, one pass each
+            unit = dtypes[0]
+            mine = np.fromiter(map(unit.__eq__, dtypes), bool, len(dtypes))
+            if np.datetime_data(unit)[1] >= _JOIN_FROM:       # == can join: both directions hold for one unit only
+                mine &= np.fromiter(map(operator.eq, dtypes, repeat(unit)), bool, len(dtypes))
             codes[rest[mine]] = len(units)
             units.append(unit)
             if mine.all():
                 return cls(shape, codes, counts, units)
             other = ~mine
             rest = rest[other]
-            items = list(compress(items, other.tolist()))
-        left = _unit_codes(items, units, np)
+            dtypes = list(compress(dtypes, other.tolist()))
+        left = _unit_codes(dtypes, units, np)
         if left is None:
             return None
         codes[rest] = left
         return cls(shape, codes, counts, units)
 
 
-def _unit_codes(items: Sequence, units: list, np: Any) -> Any:
-    """The index in ``units`` of each time scalar's unit, by ``np.datetime_data``; None past 16 units.
+def _unit_codes(dtypes: Sequence, units: list, np: Any) -> Any:
+    """The index in ``units`` of each time dtype's unit, by ``np.datetime_data``; None past 16 units.
 
-    A unit not yet in ``units`` is appended. The scalars are read in steps,
+    A unit not yet in ``units`` is appended. The dtypes are read in steps,
     so a 17th unit stops the reading at once.
     """
     found: dict = {}                                  # np.datetime_data of a unit -> its index in units
     keys: list = []
-    for start in range(0, len(items), _UNIT_CHUNK):
-        part = list(map(np.datetime_data, map(_DTYPE, items[start:start + _UNIT_CHUNK])))
+    for start in range(0, len(dtypes), _UNIT_CHUNK):
+        part = list(map(np.datetime_data, dtypes[start:start + _UNIT_CHUNK]))
         for key in dict.fromkeys(part):
             if key not in found:
                 if len(units) == 16:
                     return None
                 found[key] = len(units)
-                units.append(items[start + part.index(key)].dtype)
+                units.append(dtypes[start + part.index(key)])
         keys += part
     return np.fromiter(map(found.__getitem__, keys), np.intp, len(keys))
 
@@ -851,7 +853,8 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
     among numbers or an integer mixed with floats is left to the exact
     comparison. Datetime64 or timedelta64 leaves in several units give a
     :class:`_Units` instead of an array (at most 16 units), and such leaves of
-    which one is NaT give ``_WITH_NAT``.
+    which one is NaT give ``_WITH_NAT``; leaves in one unit give an array of
+    that unit, also with a NaT.
     """
     if kind == "array":
         dtype = x.dtype
@@ -888,7 +891,7 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
             units = _Units.of(flat, shape, np)        # each count as stored, in its own unit
             if units is None:
                 return None, None
-            if units is _WITH_NAT or len(units.units) > 1:
+            if units is _WITH_NAT or units.codes is not None:
                 return units, levels
             arr = units.counts.view(units.units[0])   # one unit: the counts as they are
         else:

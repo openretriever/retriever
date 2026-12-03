@@ -947,6 +947,22 @@ def test_units_that_numpy_dtype_equality_joins_are_kept_apart(monkeypatch):
             assert path(a, np.array(b))[1]
 
 
+def test_time_lists_in_three_or_more_units_and_one_unit_lists_with_nat_take_the_fast_path(monkeypatch):
+    path = _path(monkeypatch)
+    units = ["s", "2000ms", "ms", "2001ms", "us", "m", "60s", "1000ms"]
+    for n in range(3, len(units) + 1):
+        a = [np.array([k], dtype=np.int64).view(f"M8[{u}]")[0] for k, u in enumerate(units[:n] * 3)]
+        assert path(a, list(a)) == (True, True)
+        for at in (0, n, len(a) - 1):
+            b = list(a)
+            b[at] = np.array([at + 1], dtype=np.int64).view(b[at].dtype)[0]
+            assert path(a, b) == (False, True)
+    s = np.arange(5).astype("m8[s]")
+    x = list(s)
+    x[2] = np.timedelta64("NaT", "s")
+    assert path(x, s) == (False, True) and path(x, list(x)) == (False, True) and path(s, x) == (False, True)
+
+
 def test_numpy_dtype_equality_from_a_multiple_below_1000_holds_only_for_that_unit_or_its_length():
     """The fast path matches the first leaf's unit by numpy's ``u == v`` alone when ``u``'s multiple is below 1000."""
     fine = {"W": 604800 * 10**18, "D": 86400 * 10**18, "h": 3600 * 10**18, "m": 60 * 10**18, "s": 10**18,
