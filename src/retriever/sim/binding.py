@@ -94,8 +94,8 @@ import numpy as np
 
 import retriever
 from retriever.flow.types import Behavior, StreamExpr, TimedBuffer
-from retriever.sim.clock import (Reference, _rate, _real_array, _real_scalar, _ticks, frozen_after_reset,
-                                 previous_sample, rate_ticks, reference)
+from retriever.sim.clock import (Reference, _leaf_types, _rate, _real_array, _real_scalar, _real_times, _ticks,
+                                 frozen_after_reset, previous_sample, rate_ticks, reference)
 from retriever.storage import Storage
 
 __all__ = [
@@ -237,42 +237,31 @@ def _is_number_type(t: type) -> bool:
     return issubclass(t, (int, float, np.integer, np.floating)) and not issubclass(t, (bool, np.bool_, np.timedelta64))
 
 
-def _leaf_types(values: list) -> set:
-    """The types of the scalars inside lists, tuples and arrays, at any depth (an array gives its dtype's type)."""
-    out: set = set()
-    level = [values]
-    while level:
-        types: set = set()
-        for c in level:
-            types.update(map(type, c))
-        nested = []
-        for t in types:
-            if issubclass(t, (list, tuple)):
-                nested.extend(v for c in level for v in c if type(v) is t)
-            elif issubclass(t, np.ndarray):
-                for v in (v for c in level for v in c if type(v) is t):
-                    if v.dtype.kind == "O":
-                        nested.append(v.ravel().tolist())
-                    else:
-                        out.add(v.dtype.type)
-            else:
-                out.add(t)
-        level = nested
-    return out
-
-
 def _vectors(present: list) -> Any:
     """The values as one array ``[k, ...]``, or None.
 
-    Every value must be a list, tuple or array of one shape. A bool array when
-    every scalar inside is a bool; a float array when every scalar is a number
-    (not a bool); None otherwise, so ``[True, 2]`` is never turned into numbers.
+    Every value must be a list, tuple or array (also an object array) of one
+    shape. A bool array when every scalar inside is a bool; a float array when
+    every scalar is a number (not a bool); None otherwise, so ``[True, 2]`` is
+    never turned into numbers.
     """
     try:
         arr = np.asarray(present)
     except (TypeError, ValueError, OverflowError):
         return None                                   # values of several shapes
-    if arr.ndim < 2 or arr.dtype.kind not in "biuf":
+    if arr.ndim < 2:
+        return None
+    if arr.dtype.kind == "O":                         # object arrays among the values: the scalars they hold
+        types = set(map(type, arr.ravel().tolist()))
+        if types and types <= set(_BOOLS):
+            return arr.astype(bool)
+        if all(map(_is_number_type, types)):          # (lists inside an object array are not numbers)
+            try:
+                return arr.astype(float)
+            except (OverflowError, TypeError, ValueError):  # an integer too large for a float
+                return None
+        return None
+    if arr.dtype.kind not in "biuf":
         return None
     leaves = _leaf_types(present)
     if arr.dtype.kind == "b":
@@ -286,9 +275,9 @@ def _item_array(rows: list) -> Any:
     - every value a bool (Python or numpy): a bool array ``[times, items]``;
     - every value a number (Python or numpy integer or float, not a bool): a
       float array ``[times, items]``;
-    - every value a list, tuple or array of one shape holding only bools: a
-      bool array ``[times, items, ...]``; holding only numbers: a float array
-      ``[times, items, ...]``;
+    - every value a list, tuple or array (also an object array) of one shape
+      holding only bools: a bool array ``[times, items, ...]``; holding only
+      numbers: a float array ``[times, items, ...]``;
     - anything else (strings, dicts, values of several shapes, a list that
       mixes bools and numbers such as ``[True, 2]``, bool lists at some items
       and number lists at others): an object array ``[times, items]`` that
@@ -501,11 +490,12 @@ class Binding:
     negative, fractional, non-finite or out-of-range index, or a bool, raises
     ``ValueError`` before any conversion, so ``-1`` never selects the last row.
 
-    ``times`` and an ``on`` array are sorted 1-D arrays of real numbers
-    without NaN; ``reset_time`` is a finite real number and ``tick_rate`` a
-    positive finite one. A bool (also one among numbers in a list), a
-    complex number, a datetime, a timedelta or a string raises
-    ``ValueError``.
+    ``times`` and an ``on`` array are 1-D arrays of real numbers without NaN,
+    sorted as given (checked on the exact values, before they become float64
+    times); ``reset_time`` is a finite real number and ``tick_rate`` a
+    positive finite one, both within the float range. A bool (also one nested
+    in a list), a complex number, a datetime, a timedelta or a string raises
+    ``ValueError`` (see :mod:`retriever.sim.clock`).
     """
 
     def __init__(self, times: Any, series: Mapping[str, Any], on: Any = "rows", *,
@@ -513,10 +503,7 @@ class Binding:
                  event_order: Optional[Mapping[str, Sequence[int]]] = None,
                  body_roster: Any = None, reset_time: Optional[float] = None, sep: str = "/",
                  default_clock: str = "rows", tick_rate: Optional[float] = None) -> None:
-        self.rows = _real_array("times", times, "times").astype(float, copy=False)
-        if self.rows.ndim != 1 or (self.rows.size and np.isnan(self.rows).any()) \
-                or (self.rows.size > 1 and not np.all(self.rows[1:] >= self.rows[:-1])):
-            raise ValueError("times must be a sorted 1-D array")
+        self.rows = _real_times("times", times)
         self.sep = sep
         self.body_roster = None if body_roster is None else frozenset(body_roster)
         self._reset_time = None if reset_time is None else _real_scalar("reset_time", reset_time)
@@ -622,11 +609,7 @@ class Binding:
                     raise InputNotAvailable("on='frames' needs values recorded at frames (sparse values)")
                 return self.frames
             raise ValueError(f"on must be 'rows', 'frames' or an array of times (got {on!r})")
-        times = _real_array("on: an array of times", on, "times").astype(float, copy=False)
-        if times.ndim != 1 or (times.size and np.isnan(times).any()) \
-                or (times.size > 1 and not np.all(times[1:] >= times[:-1])):
-            raise ValueError("on: an array of times must be 1-D and sorted")
-        return times
+        return _real_times("on", on)
 
     # Episode origin --------------------------------------------------------------------
 

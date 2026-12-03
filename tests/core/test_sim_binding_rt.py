@@ -454,3 +454,54 @@ def test_item_vectors_of_bools_give_one_bool_array_and_mixed_vectors_stay_as_giv
                   [{"a": [True, 1]}, {"a": [False, 0]}]):                                    # mixed in one list
         values = Binding.from_series(times, {"device/d/v": mixed}).device("d").items("v", sorted(mixed[0]))
         assert values.at(0.0).dtype == object and values.at(0.0)[0] == mixed[0]["a"]
+
+
+def test_times_and_on_arrays_are_checked_on_their_exact_values():
+    from fractions import Fraction
+    for bad in ([[True, 0.1]], [np.array([True]), [0.1]]):
+        with pytest.raises(ValueError, match="on must be real numbers, got a bool"):
+            Binding(T, {}, on=bad)
+        with pytest.raises(ValueError, match="times must be real numbers, got a bool"):
+            Binding(bad, {})
+    with pytest.raises(ValueError, match="times must be a sorted 1-D array, got 9007199254740993 before"):
+        Binding([2**53 + 1, 2**53], {})
+    with pytest.raises(ValueError, match="on must be a sorted 1-D array, got 1/3 before"):
+        Binding(T, {}, on=[Fraction(1, 3), 1 / 3])
+    with pytest.raises(ValueError, match="times must be real numbers within the float range"):
+        Binding([0, 10**400], {})
+    with pytest.raises(ValueError, match="tick_rate must be .* within the float range"):
+        Binding(T, {}, tick_rate=Fraction(1, 10**400))
+    sim = Binding(T, {})
+    sim.add_clock("flags", lambda: [[False], [True]])
+    with pytest.raises(ValueError, match="clock 'flags' must be real numbers, got a bool"):
+        sim.ticks("flags")
+    assert list(Binding([2**53, 2**53 + 1], {}).rows) == [2.0**53, 2.0**53]
+    assert list(Binding(np.array([0.0, 0.5], dtype=">f8"), {}).rows) == [0.0, 0.5]
+
+
+@pytest.mark.skipif(np.finfo(np.longdouble).nmant <= 52, reason="long double is a float64 here")
+def test_long_double_times_beyond_the_float_range_or_decreasing_raise():
+    one = np.longdouble(1)
+    with pytest.raises(ValueError, match="times must be real numbers within the float range"):
+        Binding(np.array([0, 1], dtype=np.longdouble) * np.ldexp(one, 2000), {})
+    with pytest.raises(ValueError, match="times must be a sorted 1-D array"):
+        Binding(np.array([one + np.ldexp(one, -60), one]), {})
+    with pytest.raises(ValueError, match="tick_rate must be .* within the float range"):
+        Binding(T, {}, tick_rate=np.ldexp(one, -16000))
+
+
+def test_item_vectors_held_in_object_arrays_follow_the_same_rules():
+    times = np.array([0.0, 1.0])
+
+    def obj(*values):
+        return np.array(values, dtype=object)
+
+    sim = Binding.from_series(times, {"device/d/v": [{"a": obj(True, False)}, {"a": obj(False, True)}]})
+    flags = sim.device("d").items("v", ["a"])
+    assert flags.at(0.0).dtype == bool and flags.at(0.0).tolist() == [[True, False]]
+    sim = Binding.from_series(times, {"device/d/v": [{"a": obj(1, 2.5)}, {"a": obj(3, 4)}]})
+    values = sim.device("d").items("v", ["a"])
+    assert values.at(0.0).dtype == float and values.at(1.0).tolist() == [[3.0, 4.0]]
+    sim = Binding.from_series(times, {"device/d/v": [{"a": obj(True, 2)}, {"a": obj(False, 1)}]})
+    mixed = sim.device("d").items("v", ["a"]).at(0.0)
+    assert mixed.dtype == object and mixed[0].tolist() == [True, 2]               # bools and numbers: as given

@@ -251,3 +251,61 @@ def test_rates_origins_and_settle_times_are_checked_real_numbers():
     assert list(rate_ticks([0.0, 0.5, 1.0], 0.5, after=np.int8(0), on=(0.5, 2.0))) == [0.5]
     with pytest.raises(ValueError, match="on"):
         rate_ticks([0.0, 0.5], 0.5, on=[0.5, True])
+
+
+LONG_DOUBLE = np.finfo(np.longdouble).nmant > 52                 # a long double holds more than a float64 here
+
+
+def test_a_bool_nested_in_a_list_is_never_a_time():
+    for bad in ([[True, 2.0]], [(True,)], [np.array(True), 0.1], [np.array([True]), [0.1]], [[0.0, [False]]]):
+        with pytest.raises(ValueError, match="on must be real numbers, got a bool"):
+            rate_ticks(ROWS, 0.05, on=bad)
+        with pytest.raises(ValueError, match="ticks must be real numbers, got a bool"):
+            elapsed(bad)
+    with pytest.raises(ValueError, match="on must be a 1-D array"):
+        rate_ticks(ROWS, 0.05, on=[[0.05]])
+    assert list(rate_ticks(ROWS, 0.05, on=[np.array(0.05), 0.1])) == [0.05, 0.1]     # 0-d arrays are scalars
+
+
+def test_ticks_are_checked_on_their_exact_values_before_they_become_floats():
+    from fractions import Fraction
+    for bad in ([2**53 + 1, 2**53], [0.5, 2**53 + 1, 2.0**53], [Fraction(1, 3), 1 / 3], [2**64 + 1, 2**64],
+                np.array([2**53 + 1, 2**53], dtype=object)):
+        with pytest.raises(ValueError, match="ticks must be a sorted 1-D array, got"):
+            elapsed(bad)                                  # equal as floats, decreasing as given
+    assert elapsed([2**53, 2**53 + 1]).tolist() == [2.0**53, 2.0**53]      # in order as given: rounding keeps it
+    assert elapsed([1 / 3, Fraction(1, 3)]).tolist() == [1 / 3, 1 / 3]
+    assert elapsed([np.uint64(2**64 - 1)] * 2).tolist() == [2.0**64] * 2
+    assert elapsed([Fraction(np.uint64(7)), 8], rate=Fraction(np.uint64(1))).tolist() == [7.0, 8.0]
+    for bad in ([0, 10**400], [0.0, Fraction(10**400, 3)], np.array([0, 10**400], dtype=object)):
+        with pytest.raises(ValueError, match="ticks must be real numbers within the float range"):
+            elapsed(bad)
+    with pytest.raises(ValueError, match="rate must be .* within the float range"):
+        elapsed([0.0, 1.0], rate=10**400)
+    with pytest.raises(ValueError, match="rate must be .* within the float range"):
+        elapsed([0.0, 1.0], rate=Fraction(1, 10**400))   # positive, but 0.0 as a float
+    with pytest.raises(ValueError, match="origin must be .* within the float range, got (an int value too long|10)"):
+        elapsed([0.0, 1.0], origin=10**5000)              # more digits than Python prints by default
+    assert rate_ticks([0.0, 1.0], 0.5, tol=Fraction(1, 10**400)).tolist() == [0.0, 1.0]   # a tol may round to 0
+
+
+@pytest.mark.skipif(not LONG_DOUBLE, reason="long double is a float64 here")
+def test_long_double_ticks_and_rates_are_checked_before_rounding():
+    one = np.longdouble(1)
+    huge = np.array([0, 1], dtype=np.longdouble) * np.ldexp(one, 2000)     # finite, beyond the float64 range
+    for bad in (huge, list(huge)):
+        with pytest.raises(ValueError, match="ticks must be real numbers within the float range"):
+            elapsed(bad)
+    with pytest.raises(ValueError, match="on must be real numbers within the float range"):
+        rate_ticks(ROWS, 0.05, on=huge)
+    down = np.array([one + np.ldexp(one, -60), one])                        # decreasing, equal as floats
+    for bad in (down, list(down), [down[0], 1.0], down.astype(object)):
+        with pytest.raises(ValueError, match="ticks must be a sorted 1-D array, got"):
+            elapsed(bad)
+    assert elapsed(down[::-1].copy()).tolist() == [1.0, 1.0]
+    tiny = np.ldexp(one, -16000)
+    with pytest.raises(ValueError, match="rate must be .* within the float range"):
+        elapsed([0.0, 1.0], rate=tiny)                                      # positive, but 0.0 as a float
+    with pytest.raises(ValueError, match="origin must be .* within the float range"):
+        elapsed([0.0, 1.0], origin=np.ldexp(one, 2000))
+    assert rate_ticks([0.0, 1.0], 0.5, tol=tiny).tolist() == [0.0, 1.0]

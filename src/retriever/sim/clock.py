@@ -17,12 +17,15 @@ Each reference helper returns a :class:`Reference` ``(value, ready)``:
 ``value`` is the reference and ``ready`` a bool Behavior that says when it may
 be used. A missing input stays missing; the helpers never fill it.
 
-Inputs are checked before numpy converts them. Ticks and times are 1-D
-sorted arrays of real numbers (integers or floats): a bool (also one among
-numbers in a list, which ``np.asarray`` would turn into ``0`` or ``1``), NaN,
-a complex number, a datetime, a timedelta or a string raises ``ValueError``.
-Rates, origins and settle times are real numbers (not bools) that are finite
-as floats; a rate must be positive and a tolerance or slack ``>= 0``.
+Inputs are checked on their exact values, before numpy converts them. Ticks
+and times are 1-D arrays of real numbers (integers, floats or fractions),
+without NaN and sorted as given; they become float64 times. A bool (also one
+nested anywhere in a list, which ``np.asarray`` would turn into ``0`` or
+``1``), a complex number, a datetime, a timedelta, a string, and a finite
+value beyond the float range raise ``ValueError``. Rates, origins and settle
+times are real numbers (not bools) that are finite and within the float
+range; a rate must be positive (also as a float) and a tolerance or slack
+``>= 0``.
 
 Elapsed time. :func:`elapsed` gives the seconds of each tick since ``origin``.
 Without ``rate`` it is the float difference ``t - origin``. With ``rate`` (ticks
@@ -38,8 +41,10 @@ pass the binding's ``tick_rate``.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from fractions import Fraction
 import math
-from numbers import Real
+from numbers import Integral, Rational, Real
+import operator
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -57,6 +62,19 @@ class Reference(NamedTuple):
 
 
 _BOOLS = (bool, np.bool_)
+_MAX_DEPTH = 64                                   # more levels than numpy nests arrays
+_EXACT_FLOATS = frozenset({float, np.float64, np.float32, np.float16}      # float types a float64 holds exactly
+                          | ({np.longdouble} if np.dtype(np.longdouble).itemsize <= 8 else set()))
+_INT_EXACT = 2.0 ** 53                            # a float64 below this size holds an integer exactly
+
+
+def _shown(x: Any, text: Any = repr) -> str:
+    """``repr(x)`` (or ``text(x)``) for an error message, cut to at most 60 characters."""
+    try:
+        r = text(x)
+    except ValueError:                                # an integer with too many digits to print
+        return f"an {type(x).__name__} value too long to print"
+    return r if len(r) <= 60 else r[:57] + "..."
 
 
 def _is_real_type(t: type) -> bool:
@@ -64,77 +82,271 @@ def _is_real_type(t: type) -> bool:
     return issubclass(t, Real) and not issubclass(t, (bool, np.bool_, np.timedelta64))
 
 
-def _real_array(name: str, values: Any, noun: str = "real numbers") -> np.ndarray:
-    """``values`` as a numpy array of real numbers (dtype kind ``i``, ``u`` or ``f``), checked before any cast.
+def _is_container(t: type) -> bool:
+    """Instances of ``t`` hold items that numpy reads one by one: lists, tuples, other sequences and arrays."""
+    if issubclass(t, (str, bytes, np.generic)):
+        return False
+    return issubclass(t, (list, tuple, np.ndarray, Sequence)) or hasattr(t, "__array__")
 
-    Bools, complex numbers, datetimes, timedeltas, strings and other objects
-    raise ``ValueError``. A bool among the numbers of a Python list or tuple
-    raises too, although ``np.asarray([True, 2.0])`` would give ``[1.0, 2.0]``:
-    the item types are read first (``set(map(type, values))``). An object
-    array must hold real numbers only; it is converted to a numeric array.
+
+def _leaf_types(values: Any, types: Optional[set] = None) -> set:
+    """The types of the scalars inside the container ``values``, at any depth, as numpy would read them.
+
+    Lists, tuples and other sequences give the types of their items; an array
+    gives its dtype's scalar type, or the types of its items when it holds
+    objects; another object with ``__array__`` is read through numpy.
+    ``types``, the item types of ``values`` when already known, saves a pass.
+    Containers nested deeper than numpy reads give ``object``.
+    """
+    out: set = set()
+    level = [values]
+    for depth in range(_MAX_DEPTH):
+        if not level:
+            return out
+        if depth or types is None:
+            types = set()
+            for c in level:
+                types.update(map(type, c))
+        nested: dict = {}                             # by id: a container met twice is read once
+        for t in types:
+            if not _is_container(t):
+                out.add(t)
+                continue
+            if issubclass(t, (list, tuple)) or (issubclass(t, Sequence) and not hasattr(t, "__array__")):
+                nested.update({id(v): v for c in level for v in c if type(v) is t})
+                continue
+            for v in (v for c in level for v in c if type(v) is t):    # arrays, and objects read as arrays
+                try:
+                    a = np.asarray(v)
+                except (TypeError, ValueError, OverflowError):
+                    out.add(object)
+                    continue
+                if a.dtype.kind == "O":
+                    items = a.ravel().tolist()
+                    nested[id(items)] = items
+                else:
+                    out.add(a.dtype.type)
+        level = list(nested.values())
+    if level:
+        out.add(object)
+    return out
+
+
+def _check_types(name: str, types: set, noun: str) -> None:
+    """Raise ``ValueError`` unless every type in ``types`` is a real number type; a bool is not one."""
+    if any(issubclass(t, _BOOLS) for t in types):
+        raise ValueError(f"{name} must be {noun}, got a bool")
+    bad = sorted({t.__name__ for t in types if not _is_real_type(t)})
+    if bad:
+        raise ValueError(f"{name} must be {noun}, got {', '.join(bad)}")
+
+
+def _exact_number(v: Any) -> Any:
+    """``v`` as an exact Python number (an ``int``, ``float`` or ``Fraction``); ``ValueError`` when not a real number.
+
+    A numpy integer becomes an ``int``, a float of up to 64 bits a ``float``,
+    a wider finite float (a long double) its exact ``Fraction``, and a
+    ``Fraction`` (also one built from numpy integers) a ``Fraction`` of Python
+    ints. Another real type gives its float value.
+    """
+    t = type(v)
+    if t is float or t is int:
+        return v
+    if not _is_real_type(t):
+        raise ValueError(f"not a real number: {t.__name__}")
+    if issubclass(t, Integral):
+        return operator.index(v)
+    if issubclass(t, np.floating) and np.dtype(t).itemsize > 8 and np.isfinite(v):
+        return Fraction(*v.as_integer_ratio())
+    if issubclass(t, Rational):
+        return Fraction(operator.index(v.numerator), operator.index(v.denominator))
+    return float(v)
+
+
+def _exact_reals(name: str, items: Any, shape: tuple, noun: str) -> np.ndarray:
+    """Flat real items as an array of ``shape`` that holds them exactly: ``int64``, ``uint64``, ``float64`` or objects."""
+    try:
+        exact = [_exact_number(v) for v in items]
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+        raise ValueError(f"{name} must be {noun}") from None
+    kinds = set(map(type, exact))
+    dtype: Any = object
+    if exact and kinds <= {int}:
+        lo, hi = min(exact), max(exact)
+        dtype = np.int64 if -2 ** 63 <= lo and hi < 2 ** 63 else np.uint64 if lo >= 0 and hi < 2 ** 64 else object
+    elif kinds <= {float}:
+        dtype = np.float64
+    if dtype is not object:
+        return np.array(exact, dtype=dtype).reshape(shape)
+    out = np.empty(len(exact), dtype=object)
+    out[:] = exact
+    return out.reshape(shape)
+
+
+def _list_reals(name: str, values: Any, noun: str, shape: Optional[tuple] = None) -> np.ndarray:
+    """A list or tuple of real numbers (or an object array's items, with its ``shape``) for :func:`_real_values`."""
+    n = len(values)
+    shape = (n,) if shape is None else shape
+    if not n:
+        return np.empty(shape)
+    t0 = type(values[0])                              # one counting pass when every item has the first one's type
+    types = {t0} if type(values[-1]) is t0 and operator.countOf(map(type, values), t0) == n else set(map(type, values))
+    if any(map(_is_container, types)):
+        if all(isinstance(v, np.ndarray) and v.ndim == 0 for v in values if _is_container(type(v))):
+            return _list_reals(name, [v[()] if isinstance(v, np.ndarray) else v for v in values], noun, shape)
+        _check_types(name, _leaf_types(values, types), noun)    # a bool at any depth raises
+        try:
+            nested = np.asarray(values)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{name} must be {noun}") from None
+        if nested.dtype.kind == "O" and any(map(_is_container, set(map(type, nested.ravel().tolist())))):
+            raise ValueError(f"{name} must be {noun}")    # lists of several lengths (older numpy keeps them)
+        return _real_values(name, nested, noun)       # more than one dimension, or objects
+    _check_types(name, types, noun)
+    if types <= _EXACT_FLOATS:                        # Python and numpy floats: the common case
+        return np.fromiter(values, np.float64, n).reshape(shape)
+    if len(types) == 1 and issubclass(t0, np.floating):
+        return np.fromiter(values, t0, n).reshape(shape)    # one wider float type (a long double): held as it is
+    if all(issubclass(t, Integral) for t in types):
+        if len(types) == 1:
+            t = t0 if issubclass(t0, np.integer) else np.int64
+            try:
+                return np.fromiter(values, t, n).reshape(shape)
+            except (OverflowError, TypeError, ValueError):    # beyond int64, or another integer type: exact below
+                pass
+    elif all(t in _EXACT_FLOATS or issubclass(t, Integral) for t in types):
+        try:
+            arr = np.fromiter(values, np.float64, n)
+        except (OverflowError, TypeError, ValueError):    # an integer beyond the float range: exact below
+            arr = None
+        if arr is not None and arr.max() < _INT_EXACT and arr.min() > -_INT_EXACT:
+            return arr.reshape(shape)                 # every integer was below 2**53: held exactly (NaN goes on)
+    return _exact_reals(name, values, shape, noun)
+
+
+def _real_values(name: str, values: Any, noun: str = "real numbers") -> np.ndarray:
+    """``values`` as an array that holds them exactly, checked before numpy converts them.
+
+    The result is a numeric array (dtype kind ``i``, ``u`` or ``f``), or an
+    object array of exact Python numbers (``int``, ``float``, ``Fraction``)
+    when no numeric dtype holds them all: integers beyond 64 bits, fractions,
+    long double items in a list, integers beyond ``2**53`` among floats. A
+    bool raises ``ValueError``, also one nested at any depth in a list, which
+    ``np.asarray([True, 2.0])`` would turn into ``1.0``: the item types are
+    read first. So do complex numbers, datetimes, timedeltas, strings and
+    other objects.
     """
     if not isinstance(values, np.ndarray):
         if (isinstance(values, Sequence) and not isinstance(values, (list, tuple, str, bytes))
                 and not hasattr(values, "__array__")):
             values = list(values)                     # a sequence numpy would read item by item
         if isinstance(values, (list, tuple)):
-            types = set(map(type, values))
-            if types <= {float}:                      # Python floats: exact, the common case
-                return np.fromiter(values, float, len(values))
-            if any(issubclass(t, _BOOLS) for t in types) or (
-                    any(issubclass(t, np.ndarray) for t in types)
-                    and any(isinstance(v, np.ndarray) and v.dtype.kind == "b" for v in values)):
-                raise ValueError(f"{name} must be {noun}, got a bool")
-            if types <= {int}:
-                try:
-                    return np.fromiter(values, np.int64, len(values))
-                except OverflowError:                 # beyond int64: numpy picks uint64 or objects below
-                    pass
+            return _list_reals(name, values, noun)
         try:
             values = np.asarray(values)
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"{name} must be {noun}") from None
     kind = values.dtype.kind
+    if kind == "O":
+        return _list_reals(name, values.ravel().tolist(), noun, values.shape)
     if kind == "b":
         raise ValueError(f"{name} must be {noun}, got a bool")
-    if kind == "O":
-        items = values.ravel().tolist()
-        types = set(map(type, items))
-        if any(issubclass(t, _BOOLS) for t in types):
-            raise ValueError(f"{name} must be {noun}, got a bool")
-        if not all(map(_is_real_type, types)):
-            raise ValueError(f"{name} must be {noun}, got {sorted(t.__name__ for t in types)}")
-        try:
-            values = np.asarray(items).reshape(values.shape)
-            if values.dtype.kind == "O":              # fractions or integers beyond 64 bits
-                values = values.astype(float)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError(f"{name} must be {noun} that fit a float") from None
-    elif kind not in "iuf":
+    if kind not in "iuf":
         raise ValueError(f"{name} must be {noun}, got {values.dtype} values")
     return values
+
+
+def _float64(name: str, values: np.ndarray, noun: str = "real numbers") -> np.ndarray:
+    """An array from :func:`_real_values` as float64; a finite value beyond the float range raises ``ValueError``."""
+    if values.dtype == np.float64:
+        return values
+    if values.dtype.kind == "O":
+        try:
+            return np.fromiter(map(float, values.ravel().tolist()), np.float64, values.size).reshape(values.shape)
+        except OverflowError:
+            raise ValueError(f"{name} must be {noun} within the float range") from None
+    with np.errstate(over="ignore"):
+        out = values.astype(np.float64)
+    if values.dtype.kind == "f" and values.dtype.itemsize > 8 and out.size:
+        over = np.isinf(out) & np.isfinite(values)    # a long double beyond the float64 range
+        if over.any():
+            raise ValueError(f"{name} must be {noun} within the float range, got {_shown(values[over][0], str)}")
+    return out
+
+
+def _real_array(name: str, values: Any, noun: str = "real numbers") -> np.ndarray:
+    """``values`` as a numeric array (dtype kind ``i``, ``u`` or ``f``), checked before any cast.
+
+    See :func:`_real_values`. Exact values that no numeric dtype holds
+    (integers beyond 64 bits, fractions) become float64; a finite value
+    beyond the float range raises ``ValueError``.
+    """
+    values = _real_values(name, values, noun)
+    return _float64(name, values, noun) if values.dtype.kind == "O" else values
+
+
+def _has_nan(values: np.ndarray) -> bool:
+    """A NaN among the values of an array from :func:`_real_values`."""
+    if values.dtype.kind == "f":
+        return bool(np.isnan(values).any())
+    return values.dtype.kind == "O" and any(v != v for v in values.tolist())
+
+
+def _real_times(name: str, values: Any) -> np.ndarray:
+    """``values`` as a sorted 1-D float64 array of times, checked on the exact values before the cast.
+
+    The values must be real numbers (:func:`_real_values`), 1-D, without NaN
+    and sorted (non-decreasing) as given, so ``[2**53 + 1, 2**53]`` and
+    ``[Fraction(1, 3), 1 / 3]`` raise although their floats are equal.
+    Rounding to float64 keeps the order. A finite value beyond the float
+    range raises ``ValueError``.
+    """
+    values = _real_values(name, values)
+    if values.ndim != 1:
+        raise ValueError(f"{name} must be a sorted 1-D array, got {values.ndim} dimensions")
+    if values.size > 1:
+        order = values[1:] >= values[:-1]             # exact, also for objects (Python comparisons); False at a NaN
+        if not order.all():
+            if _has_nan(values):
+                raise ValueError(f"{name} must be a sorted 1-D array without NaN")
+            k = int(np.argmin(order))
+            raise ValueError(f"{name} must be a sorted 1-D array, got {_shown(values[k], str)} before "
+                             f"{_shown(values[k + 1], str)}")
+    elif _has_nan(values):
+        raise ValueError(f"{name} must be a sorted 1-D array without NaN")
+    return _float64(name, values)
 
 
 def _real_scalar(name: str, x: Any, *, finite: bool = True, positive: bool = False, nonnegative: bool = False,
                  noun: Optional[str] = None) -> float:
     """``x`` as a float: a real number (a 0-d array is its scalar), never a bool, complex number or string.
 
-    NaN always raises; an infinity raises with ``finite``; ``positive`` asks
-    for ``x > 0`` and ``nonnegative`` for ``x >= 0``. An integer too large for
-    a float raises ``ValueError`` too.
+    The checks run on the exact value (:func:`_exact_number`), before the
+    float conversion. NaN always raises; an infinity raises with ``finite``;
+    ``positive`` asks for ``x > 0`` and ``nonnegative`` for ``x >= 0``. A
+    finite value beyond the float range (a large integer, fraction or long
+    double) raises ``ValueError``, and so does a positive value that rounds to
+    ``0.0`` when ``positive`` is asked.
     """
     v = x[()] if isinstance(x, np.ndarray) and x.ndim == 0 else x
     if noun is None:
         noun = (("a positive " if positive else "a non-negative " if nonnegative else "a ")
                 + ("finite " if finite else "") + "real number")
-    if not isinstance(v, Real) or isinstance(v, _BOOLS) or isinstance(v, np.timedelta64):
-        raise ValueError(f"{name} must be {noun}, got {x!r}")
     try:
-        f = float(v)
-    except (OverflowError, TypeError, ValueError):
-        raise ValueError(f"{name} must be {noun}, got {x!r}") from None
-    if f != f or (finite and math.isinf(f)) or (positive and not f > 0) or (nonnegative and not f >= 0):
-        raise ValueError(f"{name} must be {noun}, got {x!r}")
+        e = _exact_number(v)
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+        raise ValueError(f"{name} must be {noun}, got {_shown(x)}") from None
+    infinite = isinstance(e, float) and math.isinf(e)
+    if e != e or (finite and infinite) or (positive and not e > 0) or (nonnegative and not e >= 0):
+        raise ValueError(f"{name} must be {noun}, got {_shown(x)}")
+    if infinite:
+        return e
+    try:
+        f = float(e)
+    except OverflowError:
+        f = math.inf
+    if math.isinf(f) or (positive and f == 0):
+        raise ValueError(f"{name} must be {noun} within the float range, got {_shown(x)}")
     return f
 
 
@@ -144,11 +356,8 @@ def _rate(rate: Any, what: str = "rate") -> float:
 
 
 def _ticks(ticks: Any, name: str = "ticks") -> np.ndarray:
-    """``ticks`` as a sorted 1-D float array of times (no bool, no NaN)."""
-    t = _real_array(name, ticks, "times").astype(float, copy=False)
-    if t.ndim != 1 or (t.size and np.isnan(t).any()) or (t.size > 1 and not np.all(t[1:] >= t[:-1])):
-        raise ValueError(f"{name} must be a sorted 1-D array of times")
-    return t
+    """``ticks`` as a sorted 1-D float array of times (:func:`_real_times`)."""
+    return _real_times(name, ticks)
 
 
 def elapsed(ticks: Any, origin: float = 0.0, rate: Optional[float] = None) -> np.ndarray:
@@ -180,8 +389,9 @@ def rate_ticks(times: Any, rate: float, *, tol: float = 1e-9, after: Optional[fl
     The first time is kept; then a time ``t`` is kept when ``t + tol >= next``,
     and sets ``next = t + rate``. ``tol`` absorbs float error in the times.
     With ``after``, the clock starts strictly after that time. With ``on``
-    (times), only the kept times that are in ``on`` are returned. ``rate``
-    must be finite and positive, ``tol`` finite and ``>= 0``, ``after`` finite.
+    (a 1-D array of times), only the kept times that are in ``on`` are
+    returned. ``rate`` must be finite and positive, ``tol`` finite and
+    ``>= 0``, ``after`` finite.
     """
     times = _ticks(times)
     rate = _real_scalar("rate", rate, positive=True, noun="a positive finite number of seconds")
@@ -195,7 +405,12 @@ def rate_ticks(times: Any, rate: float, *, tol: float = 1e-9, after: Optional[fl
             keep.append(k)
             next_t = t + rate
     out = times[np.asarray(keep, dtype=np.int64)]
-    return out if on is None else out[np.isin(out, _real_array("on", on, "times"))]
+    if on is None:
+        return out
+    on = _real_array("on", on)
+    if on.ndim != 1:
+        raise ValueError(f"on must be a 1-D array of real numbers, got {on.ndim} dimensions")
+    return out[np.isin(out, _float64("on", on))]       # float times, as the given times become
 
 
 def reference(value: Behavior, ticks: Any, *, after: float, origin: float = 0.0, eps: float = 0.0,
