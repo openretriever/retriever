@@ -194,3 +194,17 @@ def test_binding_frozen_after_reset_uses_its_tick_rate():
     assert plain.frozen_after_reset(plain.joint("j1").q, 1.0).value.at(rows[-1]) == 5.0
     sparse = Binding.from_series(rows, {"body/b1/x": Sparse([5], np.ones(1))}, reset_time=origin, tick_rate=6)
     assert sparse.frozen_after_reset(sparse.body("b1").x, 1.0).ready.at(rows[-1]) is False   # row 6 has no frame
+
+
+def test_a_bool_is_never_a_tick_or_a_rate():
+    for bad in ([True, 2.0], [0.0, np.True_], np.array([False, True]), np.array([0.0, True], dtype=object)):
+        with pytest.raises(ValueError, match="bool"):
+            elapsed(bad)
+        with pytest.raises(ValueError, match="bool"):
+            rate_ticks(bad, 0.5)
+    with pytest.raises(ValueError, match="rate"):
+        elapsed([0.0, 1.0], rate=True)
+    x = Behavior.sampled(ROWS, np.arange(21.0))
+    with pytest.raises(ValueError, match="kept"):
+        frozen_after_reset(x, 0.1, kept=[True, 0.1])
+    assert elapsed([0.0, 1.0], rate=1).tolist() == [0.0, 1.0]

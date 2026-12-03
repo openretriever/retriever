@@ -30,6 +30,7 @@ pass the binding's ``tick_rate``.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -46,7 +47,35 @@ class Reference(NamedTuple):
     ready: Behavior
 
 
+def _is_bool(value: Any) -> bool:
+    """A Python or numpy bool, or a bool array (0-d too)."""
+    return isinstance(value, (bool, np.bool_)) or (isinstance(value, np.ndarray) and value.dtype.kind == "b")
+
+
+def _reject_bools(what: str, values: Any, noun: str = "numbers") -> None:
+    """Raise ``ValueError`` when ``values`` (an array or a sequence) holds a bool, before any cast.
+
+    ``np.asarray`` turns a bool among numbers into ``0`` or ``1`` (``[True, 0]``
+    becomes ``[1, 0]``), so the items are checked first: a bool is never a
+    time, a row index or a rate.
+    """
+    if isinstance(values, np.ndarray):
+        if values.dtype.kind == "b" or (values.dtype.kind == "O" and any(map(_is_bool, values.ravel()))):
+            raise ValueError(f"{what} must be {noun}, got a bool")
+    elif _is_bool(values) or (isinstance(values, Sequence) and not isinstance(values, (str, bytes))
+                              and any(map(_is_bool, values))):
+        raise ValueError(f"{what} must be {noun}, got a bool")
+
+
+def _rate(rate: Any, what: str = "rate") -> float:
+    """A positive finite number of ticks per second (not a bool)."""
+    if _is_bool(rate) or not np.isfinite(float(rate)) or float(rate) <= 0:
+        raise ValueError(f"{what} must be a positive number of ticks per second, got {rate!r}")
+    return float(rate)
+
+
 def _ticks(ticks: Any, name: str = "ticks") -> np.ndarray:
+    _reject_bools(name, ticks)
     t = np.asarray(ticks, dtype=float)
     if t.ndim != 1 or (t.size > 1 and not np.all(t[1:] >= t[:-1])):
         raise ValueError(f"{name} must be a sorted 1-D array of times")
@@ -64,9 +93,7 @@ def elapsed(ticks: Any, origin: float = 0.0, rate: Optional[float] = None) -> np
     t = _ticks(ticks)
     if rate is None:
         return t - origin
-    rate = float(rate)
-    if not np.isfinite(rate) or rate <= 0:
-        raise ValueError(f"rate must be a positive number of ticks per second, got {rate!r}")
+    rate = _rate(rate)
     scaled = (t - origin) * rate
     n = np.rint(scaled)
     off = np.abs(scaled - n) / rate

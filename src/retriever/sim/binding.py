@@ -92,7 +92,8 @@ import numpy as np
 
 import retriever
 from retriever.flow.types import Behavior, StreamExpr, TimedBuffer
-from retriever.sim.clock import Reference, frozen_after_reset, previous_sample, rate_ticks, reference
+from retriever.sim.clock import (Reference, _rate, _reject_bools, _ticks, frozen_after_reset, previous_sample,
+                                 rate_ticks, reference)
 from retriever.storage import Storage
 
 __all__ = [
@@ -221,6 +222,8 @@ def _item_value(entry: Any, name: str, field: Optional[str], default: Any) -> An
     value = entry.get(name, _ABSENT)
     if field is not None and value is not _ABSENT:
         value = value.get(field, _ABSENT) if isinstance(value, dict) else _ABSENT
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value[()]                         # a 0-d array is its scalar
     return default if value is _ABSENT else value
 
 
@@ -228,11 +231,22 @@ def _is_number(v: Any) -> bool:
     return isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_))
 
 
+def _has_bool(v: Any) -> bool:
+    """A bool, or a list, tuple or array that holds one at any depth."""
+    if isinstance(v, np.ndarray):
+        return v.dtype.kind == "b" or (v.dtype.kind == "O" and any(map(_has_bool, v.ravel())))
+    if isinstance(v, (list, tuple)):
+        return any(map(_has_bool, v))
+    return isinstance(v, (bool, np.bool_))
+
+
 def _item_array(rows: list) -> Any:
     """Per-time lists of item values as one array ``[times, items, ...]``; ``None`` is masked.
 
-    Bools give a bool array, numbers (and equal-shape numeric lists) a float
-    array, anything else an object array with ``None`` kept.
+    Bools give a bool array, numbers (and equal-shape numeric lists without a
+    bool) a float array, anything else an object array with ``None`` kept. A
+    list that holds a bool is never turned into numbers (``[True, 0]`` stays
+    as given, not ``[1.0, 0.0]``).
     """
     present = [v for row in rows for v in row if v is not None]
     n = len(rows[0]) if rows else 0
@@ -245,7 +259,7 @@ def _item_array(rows: list) -> Any:
     shape = np.shape(present[0])
     numeric = all(_is_number(v) for v in present) or (
         shape != () and all(np.shape(v) == shape for v in present)
-        and all(np.asarray(v).dtype.kind in "biuf" for v in present))
+        and all(np.asarray(v).dtype.kind in "iuf" for v in present) and not any(map(_has_bool, present)))
     if numeric:
         blank = np.full(shape, np.nan)
         data = np.array([[blank if v is None else np.asarray(v, dtype=float) for v in row] for row in rows],
@@ -279,7 +293,10 @@ def _row_indices(what: str, rows: Any, n_rows: int) -> Any:
     An index is an integer, or a float that is finite and exactly integral
     (``2.0``). A bool, a fractional or non-finite float, a negative index (it
     would count from the end) and an index ``>= n_rows`` raise ``ValueError``.
+    A bool raises also among integers (``[True, 0]``, which ``np.asarray``
+    would turn into ``[1, 0]``), and a bool mask is not accepted.
     """
+    _reject_bools(what, rows, "row indices")      # before np.asarray turns True into 1
     array = np.asarray(rows)
     if array.ndim != 1 or (array.size and array.dtype.kind not in "iuf"):
         raise ValueError(f"{what} must be a 1-D array of row indices")
@@ -426,15 +443,14 @@ class Binding:
                  event_order: Optional[Mapping[str, Sequence[int]]] = None,
                  body_roster: Any = None, reset_time: Optional[float] = None, sep: str = "/",
                  default_clock: str = "rows", tick_rate: Optional[float] = None) -> None:
+        _reject_bools("times", times)
         self.rows = np.asarray(times, dtype=float)
         if self.rows.ndim != 1 or (self.rows.size > 1 and not np.all(self.rows[1:] >= self.rows[:-1])):
             raise ValueError("times must be a sorted 1-D array")
         self.sep = sep
         self.body_roster = None if body_roster is None else frozenset(body_roster)
         self._reset_time = reset_time
-        if tick_rate is not None and not (np.isfinite(float(tick_rate)) and float(tick_rate) > 0):
-            raise ValueError(f"tick_rate must be a positive number of ticks per second, got {tick_rate!r}")
-        self.tick_rate = None if tick_rate is None else float(tick_rate)
+        self.tick_rate = None if tick_rate is None else _rate(tick_rate, "tick_rate")
         """Ticks per second for :meth:`reference`, or ``None`` (elapsed time is ``t - reset_time``)."""
         self._times = _readonly_times(self.rows)
         self._series = dict(series)
@@ -536,6 +552,7 @@ class Binding:
                     raise InputNotAvailable("on='frames' needs values recorded at frames (sparse values)")
                 return self.frames
             raise ValueError(f"on must be 'rows', 'frames' or an array of times (got {on!r})")
+        _reject_bools("on: an array of times", on)
         times = np.asarray(on, dtype=float)
         if times.ndim != 1 or (times.size > 1 and not np.all(times[1:] >= times[:-1])):
             raise ValueError("on: an array of times must be 1-D and sorted")
@@ -779,7 +796,7 @@ class Binding:
         if clock not in self._clocks:
             raise UnknownName(f"unknown clock {clock!r} in this binding. Valid names: "
                               f"{sorted(['rows', 'frames', *self._clocks])}")
-        return np.asarray(self._clocks[clock](), dtype=float)
+        return _ticks(self._clocks[clock](), f"clock {clock!r}")
 
     def reference(self, value: Behavior, *, after: float, eps: float = 0.0, clock: Optional[str] = None) -> Reference:
         """``value`` captured at the first tick of ``clock`` at least ``after - eps`` seconds after reset.

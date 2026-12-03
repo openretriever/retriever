@@ -359,3 +359,50 @@ def test_frame_rows_are_checked_before_any_integer_conversion():
     with pytest.raises(ValueError, match="non-finite"):
         Binding.from_series(times, {"body/b1/x": Sparse([np.nan], np.zeros(1))})
     assert list(Binding.from_series(times, {"body/b1/x": Sparse([1.0], np.zeros(1))}).frame_rows) == [1]
+
+
+def test_a_bool_among_row_indices_raises_before_numpy_turns_it_into_an_integer():
+    times = np.array([0.0, 1.0, 2.0])
+    for bad in ([True, 0], [np.True_, 0], [0, False], [True, 2.0], (False, 1), [np.array(True), 1],
+                np.array([1, True], dtype=object), [True, False], np.array([True, False])):
+        with pytest.raises(ValueError, match="row indices"):
+            Binding(times, {}, frame_rows=bad)
+        with pytest.raises(ValueError, match="row indices"):
+            Binding(times, {"body/b1/x": Sparse(bad, np.zeros(len(bad)))})
+    store = Storage.from_numpy(times, {"body.b1.x": np.array([1.0, 2.0, 3.0])})
+    with pytest.raises(ValueError, match="row indices"):
+        Binding.from_storage(store, frame_rows=[True, 2], sparse=["body.b1.x"])
+    assert list(Binding(times, {}, frame_rows=[2, 0]).frame_rows) == [2, 0]    # integers keep working
+    assert list(Binding(times, {}, frame_rows=(np.int32(1), 2)).frames) == [1.0, 2.0]
+    assert list(Binding(times, {"body/b1/x": Sparse([2, 0], np.array([5.0, 4.0]))}).frame_rows) == [0, 2]
+
+
+def test_a_bool_is_never_a_time_or_a_tick_rate():
+    with pytest.raises(ValueError, match="times"):
+        Binding([True, 2.0], {})
+    with pytest.raises(ValueError, match="times"):
+        Binding(np.array([False, True]), {})
+    with pytest.raises(ValueError, match="tick_rate"):
+        Binding(T, {}, tick_rate=True)
+    with pytest.raises(ValueError, match="on"):
+        Binding(T, {}, on=[True, 0.2])
+    sim = Binding(T, {})
+    sim.add_clock("flags", lambda: [False, True])
+    with pytest.raises(ValueError, match="flags"):
+        sim.ticks("flags")
+
+
+def test_item_lists_with_bools_are_not_turned_into_numbers():
+    times = np.array([0.0, 1.0])
+    sim = Binding.from_series(times, {"device/d/v": [{"a": [True, False]}, {"a": [1, 2]}]})
+    first = sim.device("d").items("v", ["a"]).at(0.0)
+    assert first.dtype == object and first[0] == [True, False] and isinstance(first[0][0], bool)
+    sim = Binding.from_series(times, {"device/d/v": [{"a": [True, 2]}, {"a": [1, 2]}]})
+    assert sim.device("d").items("v", ["a"]).at(0.0)[0] == [True, 2]
+    sim = Binding.from_series(times, {"device/d/v": [{"a": [0.5, 2]}, {"a": [1, 2]}]})
+    assert sim.device("d").items("v", ["a"]).at(0.0).tolist() == [[0.5, 2.0]]   # numeric lists: floats
+    sim = Binding.from_series(times, {"device/d/v": [{"a": np.array(1.5)}, {"a": 2.0}]})
+    values = sim.device("d").items("v", ["a"])
+    assert values.at(0.0).dtype == float and values.at(0.0).tolist() == [1.5]  # a 0-d array is its scalar
+    sim = Binding.from_series(times, {"device/d/v": [{"a": np.array(True)}, {"a": False}]})
+    assert sim.device("d").items("v", ["a"]).at(0.0).tolist() == [True]
