@@ -3,12 +3,13 @@
 ``Storage`` holds immutable columns that share one sorted time axis, in the
 style of a tensor library's storage plus views::
 
-    from retriever.storage import Storage
+    from retriever.storage import Storage, sources
 
     store = Storage.open("recording/rows.arrow")      # memory-mapped when uncompressed
     window = store.between(10.0, 20.0).select("speed", "gripper.closed")
     speed = window.behavior("speed")                  # Behavior view, dtype/shape from metadata
     store.column("pose")[..., :3].numpy()             # strided view; the row axis is implied
+    sources(speed > 1.0)                              # ("speed",): the columns an expression reads
 
 Importing this module imports neither numpy nor pyarrow. The ``"arrow"``
 backend needs the ``retriever[arrow]`` extra (``pip install
@@ -27,6 +28,7 @@ from retriever.storage._core import (
     EventTable,
     Storage,
     resolve_backend,
+    sources,
 )
 from retriever.storage._format import (
     META_FORMAT,
@@ -69,4 +71,5 @@ __all__ = [
     "numpy_to_column",
     "recorded_run_metadata",
     "resolve_backend",
+    "sources",
 ]

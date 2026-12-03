@@ -12,11 +12,12 @@ import warnings
 import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, Iterable, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever.flow import _behavior_values as _bv
 from retriever.flow._behavior_values import arrow_module, np_module
-from retriever.flow.types import Behavior, EventStream, TimedBuffer
+from retriever.flow.types import Behavior, EventStream, Stream, StreamExpr, TimedBuffer
 
 from retriever.storage import _arrow
 from retriever.storage._format import META_TIME
@@ -55,6 +56,46 @@ def resolve_backend(backend: Optional[str], default: str) -> str:
     if backend not in BACKENDS:
         raise ValueError(f"{source} must be one of {BACKENDS} (got {backend!r})")
     return backend
+
+
+EVENTS_OP = "events"
+"""``StreamExpr.op`` of an :class:`EventTable`: a leaf event stream read from a column."""
+
+
+def _source_params(name: str, key: Tuple[Any, ...]) -> Dict[str, Any]:
+    return {"source": name, "index": key} if key else {"source": name}
+
+
+def sources(stream: Any) -> Tuple[str, ...]:
+    """The storage sources a stream reads, in first-seen order and without repeats.
+
+    It walks the recorded expression (``expr``) of ``stream``: its operands
+    and the streams held in its parameters (``hold`` keeps its event stream
+    there). Every node whose ``expr.params["source"]`` is a string adds that
+    string: the column of a :meth:`Storage.behavior` or
+    :meth:`Storage.events` leaf, or any other leaf that records a source the
+    same way. A stream built from an opaque function (``Behavior(fn)``,
+    ``map``, ``lift2``) hides its inputs; build with operators and ``apply``
+    so the walk can see them.
+    """
+    found: Dict[str, None] = {}
+    seen: set = set()
+    todo = [stream]
+    while todo:
+        s = todo.pop()
+        if id(s) in seen:
+            continue
+        seen.add(id(s))
+        expr = getattr(s, "expr", None)
+        if expr is None:
+            continue
+        params = expr.params if hasattr(expr.params, "get") else {}
+        src = params.get("source")
+        if isinstance(src, str):
+            found.setdefault(src, None)
+        nested = [v for v in params.values() if isinstance(v, Stream)]
+        todo.extend(reversed(list(expr.operands) + nested))
+    return tuple(found)
 
 
 def _has_none(value: Any) -> bool:
@@ -780,6 +821,11 @@ class Storage:
         so a column that is null in every row keeps its dtype. Nulls are
         missing values (``None`` for a scalar, masked elements for arrays).
         NaN in a float column is missing too: it is masked here, at ingest.
+
+        Its expression records the column: ``expr.params["source"]`` is
+        ``name`` (and ``expr.params["index"]`` the sample index of an
+        indexed column, ``store.column(name)[..., :3].behavior()``).
+        :func:`sources` lists the columns an expression built from it reads.
         """
         return self._behavior(self.column(name), initial)
 
@@ -788,9 +834,11 @@ class Storage:
         b = Behavior.sampled(self.times, values, initial=initial)
         meta = col.meta
         dtype, shape = _bv.merge_initial(meta.dtype, meta.shape, initial)
-        if not _bv.same_dtype(dtype, b.dtype) or shape != b.shape:
-            b = replace(b, dtype=dtype, shape=shape)
-        return b
+        expr = b.expr
+        assert expr is not None  # Behavior.sampled records its StreamExpr
+        params = dict(expr.params)
+        params.update(_source_params(col.name, col._key))
+        return replace(b, expr=expr._replace(params=MappingProxyType(params)), dtype=dtype, shape=shape)
 
     def events(self, name: str) -> "EventTable":
         """An :class:`EventTable` with one event ``(time, value)`` per row of one column."""
@@ -877,6 +925,10 @@ class EventTable(EventStream[Any]):
     Every row is an event, also a row whose value is missing. Event values
     follow the same missing rule as :meth:`Storage.behavior`: a null or NaN
     scalar is ``None``, and null or NaN elements of an array are masked.
+
+    Its ``expr`` is a leaf ``StreamExpr("events", (), {"source": column})``
+    (plus ``"index"`` for an indexed column): it names the column the events
+    come from and has no operands, so evaluators treat it as a data source.
     """
 
     storage: Any = field(default=None, compare=False, repr=False)
@@ -900,7 +952,9 @@ class EventTable(EventStream[Any]):
                 vals = [_bv.out(v) for v in values]
             return TimedBuffer(list(zip(np.asarray(times).tolist(), vals)))
 
-        return EventTable(build, dtype=col.dtype, shape=col.shape, storage=storage,
+        expr = StreamExpr(EVENTS_OP, (), MappingProxyType(_source_params(name, key)),
+                          dtype=col.dtype, shape=col.shape)
+        return EventTable(build, dtype=col.dtype, shape=col.shape, expr=expr, storage=storage,
                           column_name=name, key=key)
 
     @property

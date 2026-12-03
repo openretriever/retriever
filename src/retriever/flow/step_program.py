@@ -713,6 +713,16 @@ class _Schedule:
         return tk if (tk < hi or (closed and tk == hi)) else None
 
 
+def _built_events(stream: Any) -> bool:
+    """True for an event stream made by a built-in operation (``Behavior.rising``, ...).
+
+    False for a data event stream: one with no ``expr``, or a leaf that only
+    names its source (``StreamExpr("events", (), {"source": ...})``, as
+    ``Storage.events`` records it). A data event stream is an input."""
+    e = getattr(stream, "expr", None)
+    return e is not None and not (e.op == "events" and not e.operands)
+
+
 def _describe(stream: Any) -> str:
     e = getattr(stream, "expr", None)
     if e is None:
@@ -779,7 +789,7 @@ class StepProgram:
             stream = e.params.get("stream")
             deps.append(stream)
         for sched in (getattr(s, "schedule", None), e.params.get("schedule") if e.op == "on" else None):
-            if isinstance(sched, _bv.EventTimes) and getattr(sched.stream, "expr", None) is not None:
+            if isinstance(sched, _bv.EventTimes) and _built_events(sched.stream):
                 deps.append(sched.stream)
         return deps
 
@@ -789,7 +799,7 @@ class StepProgram:
         e = s.expr
         if e.op == "sampled":
             return True
-        return e.op == "hold" and getattr(e.params.get("stream"), "expr", None) is None
+        return e.op == "hold" and not _built_events(e.params.get("stream"))
 
     def _add(self, s: Any, path: str) -> None:
         idx = len(self._nodes)
@@ -798,6 +808,9 @@ class StepProgram:
             name = self._input_ids.get(id(s))
             if name is None:
                 src = s.expr.params.get("source")
+                if src is None and s.expr.op == "hold":       # a held data event stream: its source
+                    held = getattr(s.expr.params.get("stream"), "expr", None)
+                    src = held.params.get("source") if held is not None else None
                 name = src if isinstance(src, str) and src not in self.inputs else f"{s.expr.op}{len(self.inputs)}"
                 self.inputs[name] = s
                 self._input_ids[id(s)] = name
@@ -819,7 +832,7 @@ class StepProgram:
             return
         if op == "time":
             return
-        if op == "sampled" or (op == "hold" and getattr(e.params.get("stream"), "expr", None) is None):
+        if op == "sampled" or (op == "hold" and not _built_events(e.params.get("stream"))):
             raise StepCompileError(
                 f"step_program: {_describe(s)} at {path} is a data source; list it in inputs= "
                 "(or pass inputs=None to take every sampled and held source)")
@@ -907,7 +920,7 @@ class StepProgram:
             if _bv.same_schedule(other, sched):
                 return i
         edge = None
-        if isinstance(sched, _bv.EventTimes) and getattr(sched.stream, "expr", None) is not None:
+        if isinstance(sched, _bv.EventTimes) and _built_events(sched.stream):
             edge = self._ids[id(sched.stream)]
         self.schedules.append(sched)
         self._groups.append(_Schedule(sched, edge))
