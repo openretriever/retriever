@@ -18,6 +18,8 @@ Reader rules (``column_to_numpy``):
 - Columns of Arrow ``null`` type (null in every row) lose their dtype in
   Arrow. The ``retriever.dtype`` and ``retriever.shape`` field metadata give
   it back: the reader returns a fully masked array of that dtype and shape.
+  Without a numeric dtype and a fixed shape in the metadata, the reader
+  returns an object array of ``None``, as for strings and lists.
 - Strings and other types: an object array (``None`` for null).
 - Columns with field metadata ``retriever.encoding = "json"`` hold one JSON
   text per row and decode to an object array of Python values.
@@ -164,6 +166,23 @@ def row_mask(arr: Any) -> Any:
     return np.zeros(len(arr), dtype=bool) if mask is None else mask
 
 
+def has_nulls(arr: Any) -> bool:
+    """True when an array holds any null: a null row, or a null element of a tensor or list."""
+    pa = arrow_module()
+    if pa.types.is_null(arr.type):
+        return len(arr) > 0
+    if arr.null_count:
+        return True
+    if isinstance(arr.type, pa.BaseExtensionType):
+        return has_nulls(arr.storage)
+    if pa.types.is_fixed_size_list(arr.type):
+        size = arr.type.list_size
+        return has_nulls(arr.values.slice(arr.offset * size, len(arr) * size))
+    if pa.types.is_list(arr.type) or pa.types.is_large_list(arr.type):
+        return has_nulls(arr.flatten())
+    return False
+
+
 def _masked(data: Any, mask: Any) -> Any:
     np = np_module()
     return data if mask is None else np.ma.array(data, mask=mask)
@@ -188,11 +207,10 @@ def column_to_numpy(
     typ = arr.type
 
     if pa.types.is_null(typ):  # null in every row: dtype comes from metadata
-        full = (n,) + (shape or ())
-        dt = np.dtype(dtype) if dtype is not None else np.dtype(float)
-        if dt.kind in "biuf":
-            return np.ma.array(np.zeros(full, dtype=dt), mask=np.ones(full, dtype=bool))
-        return np.full(n, None, dtype=object)
+        if dtype is None or shape is None or np.dtype(dtype).kind not in "biuf":
+            return np.full(n, None, dtype=object)
+        full = (n,) + tuple(shape)
+        return np.ma.array(np.zeros(full, dtype=dtype), mask=np.ones(full, dtype=bool))
 
     if encoding == ENCODING_EMPTY:
         full = (n,) + tuple(shape or ())
@@ -377,16 +395,57 @@ def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[s
     if all(isinstance(v, str) for v in present):
         return pa.array(items, type=pa.string()), make_metadata(None, None)
     if all(isinstance(v, (list, tuple, np.ndarray)) for v in present):
-        rows = [None if v is None else np.asarray(v) for v in items]
+        rows = [None if v is None else masked_row(v) for v in items]
         kinds = {r.dtype.kind for r in rows if r is not None}
         if kinds and kinds <= set("biuf") and all(r.ndim == 1 for r in rows if r is not None):
             item_dtype = np.result_type(*[r.dtype for r in rows if r is not None])
-            arr = pa.array(rows, type=pa.list_(pa.from_numpy_dtype(item_dtype)))
-            return arr, make_metadata(item_dtype, None)
+            return _list_column(rows, item_dtype), make_metadata(item_dtype, None)
     raise TypeError(
         "object column values must all be strings or 1-D numeric sequences; "
         "pass encoding='json' to store other Python values as JSON text"
     )
+
+
+def masked_row(value: Any) -> Any:
+    """One list sample -> ndarray, or MaskedArray when it has missing items.
+
+    ``None`` items of a Python list (and masked items of a MaskedArray) are
+    missing; the data under them is 0.
+    """
+    np = np_module()
+    if np.ma.isMaskedArray(value):
+        return value if np.ma.is_masked(value) else np.ma.getdata(value)
+    if isinstance(value, np.ndarray):
+        return value
+    items = list(value)
+    if not any(v is None for v in items):
+        return np.asarray(items)
+    present = [v for v in items if v is not None]
+    dtype = np.asarray(present).dtype if present else np.dtype(float)
+    data = np.asarray([0 if v is None else v for v in items], dtype=dtype)
+    return np.ma.array(data, mask=[v is None for v in items])
+
+
+def _list_column(rows: Any, item_dtype: Any) -> Any:
+    """``list<T>`` array from per-row 1-D arrays (``None`` = null row); masked items become nulls."""
+    np = np_module()
+    pa = arrow_module()
+    lengths = [0 if r is None else len(r) for r in rows]
+    offsets = np.zeros(len(rows) + 1, dtype=np.int32)
+    np.cumsum(lengths, out=offsets[1:])
+    present = [r for r in rows if r is not None]
+    if present:
+        data = np.concatenate([np.ma.getdata(r).astype(item_dtype, copy=False) for r in present])
+        item_mask = np.concatenate([np.ma.getmaskarray(r) for r in present])
+    else:
+        data, item_mask = np.zeros(0, dtype=item_dtype), np.zeros(0, dtype=bool)
+    if item_dtype == np.dtype(bool):
+        child = pa.array(data, type=pa.bool_(), mask=_any(item_mask))
+    else:
+        child = pa.array(data, mask=_any(item_mask))
+    row_null = np.asarray([r is None for r in rows], dtype=bool)
+    return pa.ListArray.from_arrays(pa.array(offsets), child,
+                                    mask=pa.array(row_null) if row_null.any() else None)
 
 
 def null_column(n: int, dtype: Any = None, shape: Optional[Tuple[int, ...]] = ()) -> Tuple[Any, Dict[str, str]]:

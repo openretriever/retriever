@@ -8,7 +8,7 @@ style of a tensor library's storage plus views::
     store = Storage.open("recording/rows.arrow")      # memory-mapped when uncompressed
     window = store.between(10.0, 20.0).select("speed", "gripper.closed")
     speed = window.behavior("speed")                  # Behavior view, dtype/shape from metadata
-    store.column("pose")[:, :3].numpy()               # strided numpy view
+    store.column("pose")[..., :3].numpy()             # strided view; the row axis is implied
 
 Importing this module imports neither numpy nor pyarrow. The ``"arrow"``
 backend needs the ``retriever[arrow]`` extra (``pip install
