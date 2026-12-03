@@ -393,21 +393,30 @@ def _check_indices(path: str, items: Any) -> None:
     """Raise for the first item of ``items`` that is not an integer index (see :func:`_is_index`)."""
     if not all(map(_is_index, set(map(type, items)))):
         v = next(v for v in items if not _is_index(type(v)))
+        if isinstance(v, np.datetime64) and np.datetime_data(v.dtype)[0] == "generic":   # numpy's repr can raise
+            raise ValueError(f"event_order[{path!r}] must hold integers, got a {v.dtype} scalar")
         rule = " (not bools)" if isinstance(v, (bool, np.bool_)) else ""
         raise ValueError(f"event_order[{path!r}] must hold integers{rule}, got {v!r}")
 
 
-def _order_indices(path: str, order: Any, count: Optional[int], counts: Mapping[str, int]) -> list:
-    """One ``event_order`` item checked, as a new list of Python ints (see :func:`_event_order`)."""
+def _order_indices(path: str, order: Any, count: Optional[int], counts: Mapping[str, int]) -> Any:
+    """One ``event_order`` item checked, as a new list of Python ints or a copy of a 1-D integer array
+    (see :func:`_event_order`)."""
     if count is None:
         raise ValueError(f"event_order: {path!r} is not an event path of the series (event paths: {sorted(counts)})")
     if isinstance(order, np.ndarray):
         if isinstance(order, np.ma.MaskedArray):
             raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got MaskedArray "
                             "(a masked item has no index)")
-        if order.ndim == 1 and order.dtype.kind in "mM":
+        if order.ndim != 1:
+            raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got {type(order).__name__}")
+        kind = order.dtype.kind
+        if kind in "iu":                              # integers by dtype, as in the batch: no item is read
+            if len(order) != count:
+                raise ValueError(f"event_order[{path!r}] has {len(order)} indices for {count} events")
+            return order.copy() if type(order) is np.ndarray else np.array(order)
+        if kind in "mM":
             raise ValueError(f"event_order[{path!r}] must hold integers, got an array of {order.dtype}")
-    if isinstance(order, np.ndarray) and order.ndim == 1:
         items = order.tolist()
     elif isinstance(order, abc.Sequence) and not isinstance(order, (str, bytes)):
         items = order
@@ -427,8 +436,9 @@ def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
     float, a timedelta), an array of datetimes or timedeltas, a masked array,
     and a sequence whose length differs from the number of events (``zip``
     would drop the extra events) raise; the first key that fails, in key
-    order, names the error. Each item is kept as a new list of Python ints,
-    so a later change to the caller's sequence or array changes nothing.
+    order, names the error. Each item is kept as a copy: a new list of Python
+    ints or, for a 1-D array of integers, a new array, so a later change to
+    the caller's sequence or array changes nothing.
     When every item is a 1-D array of integers (checked by dtype: no item
     is read), or every item is a plain list or tuple (checked by the types
     of all their items at once), the items are checked together; any other
@@ -444,7 +454,7 @@ def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
             return dict(zip(paths, map(np.ndarray.copy, orders), strict=True))    # integers by dtype: no item is read
     elif kinds <= {list, tuple} and list(map(len, orders)) == list(map(counts.get, paths)):
         copies = list(map(list, orders))
-        types = set(map(type, chain.from_iterable(copies)))
+        types = set(map(type, copies[0] if len(copies) == 1 else chain.from_iterable(copies)))
         if types <= {int}:
             return dict(zip(paths, copies, strict=True))
         if all(map(_is_index, types)):

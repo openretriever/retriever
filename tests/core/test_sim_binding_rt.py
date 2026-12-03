@@ -262,6 +262,12 @@ def test_event_order_refuses_masked_and_time_arrays_and_names_the_first_key_that
             Binding(T, s, event_order={"events/c/m": times})
     with pytest.raises(ValueError, match="must hold integers"):
         Binding(T, s, event_order={"events/c/m": [0, np.datetime64(1, "s")]})
+    generic = list(np.array([0, 2]).view("M8"))        # datetimes without a unit: numpy cannot repr them
+    for order in ({"events/c/m": generic}, {"events/d/k": np.array([1, 5]), "events/c/m": generic}):
+        with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers, got a datetime64 scalar$"):
+            Binding(T, s, event_order=order)
+    with pytest.raises(ValueError, match=r"event_order\['events/d/k'\] has 1 indices for 2 events"):
+        Binding(T, s, event_order={"events/d/k": np.array([1]), "events/c/m": [0, 1.5]})   # an array, then a list
     with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers, got 1\.5"):
         Binding(T, s, event_order={"events/c/m": [0, 1.5], "events/d/k": [0]})       # the first key decides
     with pytest.raises(ValueError, match=r"event_order\['events/d/k'\] has 1 indices for 2 events"):
