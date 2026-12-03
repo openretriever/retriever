@@ -85,6 +85,7 @@ The binding needs numpy.
 
 from __future__ import annotations
 
+from collections import abc
 from itertools import repeat
 import operator
 from types import MappingProxyType
@@ -379,6 +380,35 @@ def _sorted_sparse(path: str, entry: Sparse, n_rows: int) -> Sparse:
     return Sparse(rows, values)
 
 
+def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
+    """``event_order`` checked: event paths of the series, each with one integer index per event.
+
+    ``counts`` maps each event path of the series to its number of events. A
+    key that is not one of them, an item that is not an integer (a bool, a
+    float, a timedelta), and a list whose length differs from the number of
+    events (``zip`` would drop the extra events) raise.
+    """
+    if not isinstance(event_order, abc.Mapping):
+        raise TypeError(f"event_order must be a mapping from event paths to indices, got {type(event_order).__name__}")
+    out = {}
+    for path, order in event_order.items():
+        if path not in counts:
+            raise ValueError(f"event_order: {path!r} is not an event path of the series (event paths: {sorted(counts)})")
+        if isinstance(order, np.ndarray) and order.ndim == 1:
+            items = order.tolist()                    # a bool array gives bools, which raise below
+        elif isinstance(order, abc.Sequence) and not isinstance(order, (str, bytes)):
+            items = list(order)
+        else:
+            raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got {type(order).__name__}")
+        for v in items:
+            if not isinstance(v, (int, np.integer)) or isinstance(v, (bool, np.timedelta64)):
+                raise ValueError(f"event_order[{path!r}] must hold integers (not bools), got {v!r}")
+        if len(items) != counts[path]:
+            raise ValueError(f"event_order[{path!r}] has {len(items)} indices for {counts[path]} events")
+        out[path] = [operator.index(v) for v in items]
+    return out
+
+
 def _check_name(name: str, valid: Any, what: str) -> None:
     if name not in valid:
         raise UnknownName(f"unknown {what} {name!r} in this binding. Valid names: {sorted(valid)}")
@@ -473,7 +503,9 @@ class Binding:
     ``frame_rows`` are the rows that hold sparse values (default: the union of
     the :class:`Sparse` rows). ``unavailable`` lists kinds whose values this
     binding lacks. ``event_order`` gives, per event path, the recorded index of
-    each event (for merging). ``body_roster`` names every body the source has,
+    each event (for merging): a mapping from event paths of ``series`` to one
+    integer (not a bool) per event of that path; another key, item or length
+    raises. ``body_roster`` names every body the source has,
     also those not in ``series``. ``reset_time`` is the episode origin
     (default: the first row). ``tick_rate`` (ticks per second, default
     ``None``) makes :meth:`reference` count elapsed time in whole ticks since
@@ -535,13 +567,13 @@ class Binding:
         self._store: Optional[Storage] = None
         self._clocks: dict = {}
         self.default_clock = default_clock
+        counts = {path: len(entry) for path, entry in self._series.items() if self._split(path)[0] == "events"}
         if event_order is None:                    # dict order of the event paths, then list order
             event_order, seq = {}, 0
-            for path, entry in self._series.items():
-                if self._split(path)[0] == "events":
-                    event_order[path] = list(range(seq, seq + len(entry)))
-                    seq += len(entry)
-        self._event_order = dict(event_order)
+            for path, count in counts.items():
+                event_order[path] = list(range(seq, seq + count))
+                seq += count
+        self._event_order = _event_order(event_order, counts)
 
     # Construction ------------------------------------------------------------------
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import random
+
 import pytest
 
 np = pytest.importorskip("numpy")
@@ -262,9 +265,88 @@ def test_a_bool_nested_in_a_list_is_never_a_time():
             rate_ticks(ROWS, 0.05, on=bad)
         with pytest.raises(ValueError, match="ticks must be real numbers, got a bool"):
             elapsed(bad)
-    with pytest.raises(ValueError, match="on must be a 1-D array"):
+    with pytest.raises(ValueError, match="on must be a sorted 1-D array, got 2 dimensions"):
         rate_ticks(ROWS, 0.05, on=[[0.05]])
     assert list(rate_ticks(ROWS, 0.05, on=[np.array(0.05), 0.1])) == [0.05, 0.1]     # 0-d arrays are scalars
+
+
+def test_rate_ticks_on_is_checked_as_the_binding_on_is():
+    from fractions import Fraction
+    sim = Binding(ROWS, {})
+    cases = [([0.1, math.nan], "on must be a sorted 1-D array without NaN"),
+             ([math.nan], "on must be a sorted 1-D array without NaN"),
+             (np.array([0.1, math.nan, 0.2]), "on must be a sorted 1-D array without NaN"),
+             ([0.2, 0.1], "on must be a sorted 1-D array, got 0.2 before 0.1"),
+             ([Fraction(1, 3), 1 / 3], "on must be a sorted 1-D array, got 1/3 before"),
+             ([2**53 + 1, 2**53], "on must be a sorted 1-D array, got 9007199254740993 before")]
+    for bad, message in cases:
+        with pytest.raises(ValueError, match=message):
+            rate_ticks(ROWS, 0.05, on=bad)
+        with pytest.raises(ValueError, match=message):
+            sim.clock(0.05, on=bad)
+        with pytest.raises(ValueError, match=message):
+            Binding(ROWS, {}, on=bad)                 # the same message as the binding's own on
+    assert list(rate_ticks(ROWS, 0.05, on=[0.05, 0.05, 0.1])) == [0.05, 0.1]    # repeated times are sorted
+
+
+def test_lists_read_in_one_step_give_what_their_items_give():
+    from retriever.sim.clock import _real_values
+    vals = np.arange(0, 120, 7)                       # held exactly by every dtype below
+    for dtype in (np.float64, np.float32, np.float16, np.longdouble, np.int64, np.uint64, np.int8, np.uint16):
+        items = list(vals.astype(dtype))
+        want = _real_values("t", items)               # what the 0-d arrays' scalars give
+        got = _real_values("t", [np.array(v) for v in items])
+        assert got.dtype == want.dtype and np.array_equal(got, want)
+        assert elapsed([np.array(v) for v in items]).tolist() == elapsed(items).tolist() == vals.tolist()
+    for items in ([np.array(v, dtype=">i8") for v in (0, 5, 2**62)], [np.array(v, dtype=">f8") for v in (0.5, 0.25)],
+                  [np.array(2**63 - 1)] * 2, [np.array(2**64 - 1, dtype=np.uint64)] * 2):
+        want = _real_values("t", [v[()] for v in items])
+        got = _real_values("t", items)
+        assert got.dtype == want.dtype and got.dtype.isnative and got.tolist() == want.tolist()
+    with pytest.raises(ValueError, match="ticks must be real numbers, got MaskedConstant"):
+        elapsed([np.ma.masked_array(1.0, mask=True), np.ma.masked_array(2.0)])    # a masked value is no time
+    assert elapsed([np.ma.masked_array(1.0), np.ma.masked_array(2.0)]).tolist() == [1.0, 2.0]
+    with pytest.raises(ValueError, match="ticks must be real numbers, got a bool"):
+        elapsed([np.array(True), np.array(False)])
+    with pytest.raises(ValueError, match="ticks must be real numbers, got complex128"):
+        elapsed([np.array(1j), np.array(2j)])
+    assert elapsed([np.array(1.0), np.array(2)]).tolist() == [1.0, 2.0]                # two dtypes: item by item
+    mixed = _real_values("t", [np.array(2**53 + 1), np.array(2.0**60)])                # an exact integer kept
+    assert mixed.dtype == object and mixed.tolist() == [2**53 + 1, 2.0**60]
+    with pytest.raises(ValueError, match="got 2 dimensions"):
+        elapsed([np.array([1.0]), np.array([2.0])])                                    # not 0-d: not scalars
+    with pytest.raises(ValueError, match="ticks must be real numbers"):
+        elapsed([np.array(1.0), np.array([2.0])])
+    assert elapsed([np.float32(0.1), np.float32(0.2)]).tolist() == [float(np.float32(0.1)), float(np.float32(0.2))]
+
+
+def test_large_integers_among_floats_are_ordered_exactly():
+    from fractions import Fraction
+    rng = random.Random(4)
+    outcomes = set()
+    for _ in range(400):
+        base = rng.choice([2**53, 2**60, -2**60, 2**63, 10**20, 3])
+        items = []
+        for _ in range(rng.randint(2, 8)):
+            v = base + rng.randint(-4, 4)
+            items.append(rng.choice([v, float(v), v, Fraction(2 * v + 1, 2)]))
+        items.sort()
+        if rng.random() < 0.5:
+            k = rng.randrange(len(items) - 1)
+            items[k], items[k + 1] = items[k + 1], items[k]   # often equal as floats, unequal as given
+        if rng.random() < 0.05:
+            items[rng.randrange(len(items))] = math.nan
+        want = all(b >= a for a, b in zip(items, items[1:], strict=False))
+        given = [np.int64(v) if type(v) is int and -2**63 <= v < 2**63 and rng.random() < 0.3 else v for v in items]
+        try:
+            got = elapsed(given).tolist()             # numpy integers among them: the same floats and order
+        except ValueError as e:
+            assert not want and "sorted 1-D array" in str(e)
+            outcomes.add(False)
+            continue
+        assert want and got == [float(v) for v in items]
+        outcomes.add(True)
+    assert outcomes == {True, False}
 
 
 def test_ticks_are_checked_on_their_exact_values_before_they_become_floats():

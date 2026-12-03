@@ -210,6 +210,31 @@ def test_merged_event_log_is_in_emit_order():
     assert [e.device for _, e in reordered.events()][:2] == ["c", "d"]   # recorded order wins at a tie
 
 
+def test_event_order_is_one_integer_per_event_of_an_event_path():
+    s = series()
+    s["events/c/m"] = [(0.15, "first"), (0.3, "second")]
+    ok = {"events/c/m": (np.int64(0), 9), "events/d/k": np.array([1, 5])}    # numpy integers and integer arrays
+    assert [e.device for _, e in Binding(T, s, event_order=ok).events()][:2] == ["c", "d"]
+    assert len(Binding(T, s, event_order={"events/c/m": [0, 9]}).events()) == 4    # a path left out: list order
+    bad = [({"events/c/m": [True, 9]}, ValueError, r"event_order\['events/c/m'\] must hold integers \(not bools\), got True"),
+           ({"events/c/m": [np.bool_(False), 9]}, ValueError, "must hold integers"),
+           ({"events/c/m": np.array([False, True])}, ValueError, "must hold integers"),
+           ({"events/c/m": [0.0, 9]}, ValueError, "must hold integers .*, got 0.0"),
+           ({"events/c/m": [0, np.timedelta64(1, "s")]}, ValueError, "must hold integers"),
+           ({"events/c/m": [0, "1"]}, ValueError, "must hold integers"),
+           ({"events/c/m": [0]}, ValueError, r"event_order\['events/c/m'\] has 1 indices for 2 events"),
+           ({"events/c/m": [0, 1, 2]}, ValueError, "has 3 indices for 2 events"),
+           ({"events/c/x": [0, 1]}, ValueError, r"'events/c/x' is not an event path of the series"),
+           ({"device/d/a_on": [0]}, ValueError, "is not an event path"),
+           ({"events/c/m": "01"}, TypeError, "must be a sequence of integers, got str"),
+           ({"events/c/m": 0}, TypeError, "must be a sequence of integers, got int"),
+           ({"events/c/m": np.array(0)}, TypeError, "must be a sequence of integers, got ndarray"),
+           ([("events/c/m", [0, 1])], TypeError, "event_order must be a mapping from event paths to indices, got list")]
+    for order, error, message in bad:
+        with pytest.raises(error, match=message):
+            Binding(T, s, event_order=order)
+
+
 def test_scheduled_puts_a_check_on_the_binding_schedule(sim):
     a = sim.device("d").a_on
     assert sim.scheduled(a) is a                                       # already on it
