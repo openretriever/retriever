@@ -380,13 +380,20 @@ def _sorted_sparse(path: str, entry: Sparse, n_rows: int) -> Sparse:
     return Sparse(rows, values)
 
 
+def _is_index(t: type) -> bool:
+    """Instances of ``t`` are integers for ``event_order``: Python and numpy integers, not bools or timedeltas."""
+    return issubclass(t, (int, np.integer)) and not issubclass(t, (bool, np.timedelta64))
+
+
 def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
     """``event_order`` checked: event paths of the series, each with one integer index per event.
 
     ``counts`` maps each event path of the series to its number of events. A
     key that is not one of them, an item that is not an integer (a bool, a
     float, a timedelta), and a list whose length differs from the number of
-    events (``zip`` would drop the extra events) raise.
+    events (``zip`` would drop the extra events) raise. A 1-D array of
+    integers is checked by its dtype and kept as it is; a list or tuple is
+    checked by the types of its items (one pass) and kept as a list.
     """
     if not isinstance(event_order, abc.Mapping):
         raise TypeError(f"event_order must be a mapping from event paths to indices, got {type(event_order).__name__}")
@@ -395,17 +402,22 @@ def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
         if path not in counts:
             raise ValueError(f"event_order: {path!r} is not an event path of the series (event paths: {sorted(counts)})")
         if isinstance(order, np.ndarray) and order.ndim == 1:
-            items = order.tolist()                    # a bool array gives bools, which raise below
+            items = order if order.dtype.kind in "iu" else order.tolist()    # integers by dtype: no item is read
         elif isinstance(order, abc.Sequence) and not isinstance(order, (str, bytes)):
-            items = list(order)
+            items = order
         else:
             raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got {type(order).__name__}")
-        for v in items:
-            if not isinstance(v, (int, np.integer)) or isinstance(v, (bool, np.timedelta64)):
-                raise ValueError(f"event_order[{path!r}] must hold integers (not bools), got {v!r}")
+        types = None if items is order and isinstance(order, np.ndarray) else set(map(type, items))
+        if types is not None and not all(map(_is_index, types)):
+            v = next(v for v in items if not _is_index(type(v)))
+            rule = " (not bools)" if isinstance(v, (bool, np.bool_)) else ""
+            raise ValueError(f"event_order[{path!r}] must hold integers{rule}, got {v!r}")
         if len(items) != counts[path]:
             raise ValueError(f"event_order[{path!r}] has {len(items)} indices for {counts[path]} events")
-        out[path] = [operator.index(v) for v in items]
+        if types is None:
+            out[path] = items                         # read as Python ints where the events are ordered
+        else:
+            out[path] = list(items) if types <= {int} else list(map(operator.index, items))
     return out
 
 
@@ -568,12 +580,14 @@ class Binding:
         self._clocks: dict = {}
         self.default_clock = default_clock
         counts = {path: len(entry) for path, entry in self._series.items() if self._split(path)[0] == "events"}
+        self._event_order: dict = {}
         if event_order is None:                    # dict order of the event paths, then list order
-            event_order, seq = {}, 0
+            seq = 0
             for path, count in counts.items():
-                event_order[path] = list(range(seq, seq + count))
+                self._event_order[path] = range(seq, seq + count)
                 seq += count
-        self._event_order = _event_order(event_order, counts)
+        else:
+            self._event_order = _event_order(event_order, counts)
 
     # Construction ------------------------------------------------------------------
 
@@ -739,7 +753,11 @@ class Binding:
                     continue
                 path = self._join("events", name, kind)
                 source.append(path)
-                order = self._event_order.get(path) or range(len(entries))
+                order = self._event_order.get(path)
+                if order is None:
+                    order = range(len(entries))
+                elif isinstance(order, np.ndarray):
+                    order = order.tolist()            # Python ints: compared exactly across paths
                 log.extend((t, seq, LogEvent(name, kind, payload)) for (t, payload), seq in zip(entries, order))
         log.sort(key=lambda e: (e[0], e[1]))
         return Events([(t, event) for t, _, event in log], tuple(source))

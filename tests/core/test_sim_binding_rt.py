@@ -216,10 +216,21 @@ def test_event_order_is_one_integer_per_event_of_an_event_path():
     ok = {"events/c/m": (np.int64(0), 9), "events/d/k": np.array([1, 5])}    # numpy integers and integer arrays
     assert [e.device for _, e in Binding(T, s, event_order=ok).events()][:2] == ["c", "d"]
     assert len(Binding(T, s, event_order={"events/c/m": [0, 9]}).events()) == 4    # a path left out: list order
+    for c, d, first in ((2**64 - 2, 2**64 - 1, ["c", "d"]), (2**64 - 1, 2**64 - 2, ["d", "c"])):  # one float apart
+        big = {"events/c/m": [c, 2**70], "events/d/k": np.array([d, 1], dtype=np.uint64)}
+        assert [e.device for _, e in Binding(T, s, event_order=big).events()][:2] == first   # compared exactly
+    objects = {"events/c/m": np.array([0, 9], dtype=object), "events/d/k": (np.int8(1), 5)}
+    assert [e.device for _, e in Binding(T, s, event_order=objects).events()][:2] == ["c", "d"]
     bad = [({"events/c/m": [True, 9]}, ValueError, r"event_order\['events/c/m'\] must hold integers \(not bools\), got True"),
            ({"events/c/m": [np.bool_(False), 9]}, ValueError, "must hold integers"),
            ({"events/c/m": np.array([False, True])}, ValueError, "must hold integers"),
-           ({"events/c/m": [0.0, 9]}, ValueError, "must hold integers .*, got 0.0"),
+           ({"events/c/m": [0.0, 9]}, ValueError, r"must hold integers, got 0\.0$"),
+           ({"events/c/m": np.array([1.0, 9.0])}, ValueError, r"must hold integers, got 1\.0$"),
+           ({"events/c/m": np.array([0, 9.5], dtype=object)}, ValueError, r"must hold integers, got 9\.5$"),
+           ({"events/c/m": [0, 2**70, 9]}, ValueError, "has 3 indices for 2 events"),
+           ({"events/c/m": np.array([0, 9, 1])}, ValueError, "has 3 indices for 2 events"),
+           ({"events/c/m": np.array([[0, 9]])}, TypeError, "must be a sequence of integers, got ndarray"),
+           ({"events/c/m": np.array(["0", "9"])}, ValueError, "must hold integers, got '0'"),
            ({"events/c/m": [0, np.timedelta64(1, "s")]}, ValueError, "must hold integers"),
            ({"events/c/m": [0, "1"]}, ValueError, "must hold integers"),
            ({"events/c/m": [0]}, ValueError, r"event_order\['events/c/m'\] has 1 indices for 2 events"),
