@@ -9,10 +9,10 @@ columns and record their series path in ``expr.params["source"]``, so
 
     from retriever.sim import Binding, pos, sources
 
-    sim = Binding.from_series(times, {"body/box/pose": poses, "joint/lid/q": q})
-    up = (pos(sim.body("box").pose)[2] > 0.1) & (sim.joint("lid").q > 0.5)
-    sources(up)                       # ("body/box/pose", "joint/lid/q")
-    ref, ready = sim.reference(sim.body("box").pose, after=1.0)   # captured 1 s after reset
+    sim = Binding.from_series(times, {"body/b1/pose": poses, "joint/j1/q": q})
+    up = (pos(sim.body("b1").pose)[2] > 0.1) & (sim.joint("j1").q > 0.5)
+    sources(up)                       # ("body/b1/pose", "joint/j1/q")
+    ref, ready = sim.reference(sim.body("b1").pose, after=1.0)   # captured 1 s after reset
 
 Clock helpers (:mod:`retriever.sim.clock`) take ticks explicitly; a binding
 supplies the ticks of a named clock (``"rows"``, ``"frames"``, or one an

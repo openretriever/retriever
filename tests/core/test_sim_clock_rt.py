@@ -75,18 +75,18 @@ def test_frozen_after_reset_and_whether_its_tick_was_kept():
 
 def test_binding_helpers_use_named_clocks_and_the_reset_time():
     q = np.arange(21.0)
-    sim = Binding.from_series(ROWS, {"joint/lid/q": q, "body/box/pose": Sparse([0, 10], np.ones((2, 7)))},
+    sim = Binding.from_series(ROWS, {"joint/j1/q": q, "body/b1/pose": Sparse([0, 10], np.ones((2, 7)))},
                               reset_time=0.02)
     sim.add_clock("slow", lambda: ROWS[::5])                   # 0.0, 0.05, 0.1, 0.15, 0.2
-    ref, ready = sim.reference(sim.joint("lid").q, after=0.05, clock="slow")
+    ref, ready = sim.reference(sim.joint("j1").q, after=0.05, clock="slow")
     assert ref.at(0.2) == 10.0 and ready.at(0.09) is False and ready.at(0.1) is True   # 0.1 - 0.02 >= 0.05
-    prev, _ = sim.previous_sample(sim.joint("lid").q, clock="slow")
+    prev, _ = sim.previous_sample(sim.joint("j1").q, clock="slow")
     assert prev.at(0.15) == 10.0
-    frozen, have = sim.frozen_after_reset(sim.body("box").pose, 0.08)       # cutoff 0.1: row 10 has a frame
+    frozen, have = sim.frozen_after_reset(sim.body("b1").pose, 0.08)       # cutoff 0.1: row 10 has a frame
     assert have.at(0.2) is True and frozen.at(0.2).tolist() == [1.0] * 7
-    _, have_not = sim.frozen_after_reset(sim.body("box").pose, 0.09)        # cutoff 0.11: no frame
+    _, have_not = sim.frozen_after_reset(sim.body("b1").pose, 0.09)        # cutoff 0.11: no frame
     assert have_not.at(0.2) is False
-    _, dense = sim.frozen_after_reset(sim.joint("lid").q, 0.09)             # a dense value is always kept
+    _, dense = sim.frozen_after_reset(sim.joint("j1").q, 0.09)             # a dense value is always kept
     assert dense.at(0.2) is True
     assert sim.ticks("frames").tolist() == [0.0, 0.1]
     with pytest.raises(UnknownName, match="slow"):
@@ -95,10 +95,10 @@ def test_binding_helpers_use_named_clocks_and_the_reset_time():
         sim.add_clock("rows", lambda: ROWS)
     with pytest.raises(InputNotAvailable):
         Binding(ROWS, {}).ticks("frames")
-    slow = Binding(ROWS, {"joint/lid/q": q}, default_clock="slow")
+    slow = Binding(ROWS, {"joint/j1/q": q}, default_clock="slow")
     slow.add_clock("slow", lambda: ROWS[::5])
     assert slow.ticks().tolist() == ROWS[::5].tolist()
-    assert slow.previous_sample(slow.joint("lid").q).value.at(0.15) == 10.0      # the default clock
+    assert slow.previous_sample(slow.joint("j1").q).value.at(0.15) == 10.0      # the default clock
 
 
 # Elapsed time at an exact boundary: a non-zero origin and 60 ticks per second.
@@ -133,11 +133,11 @@ def test_reference_at_the_settle_boundary_with_a_tick_rate():
 
 def test_binding_reference_uses_its_tick_rate():
     q = np.arange(len(GRID), dtype=float)
-    sim = Binding.from_series(GRID, {"joint/lid/q": q}, reset_time=ORIGIN, tick_rate=HZ)
-    ref, ready = sim.reference(sim.joint("lid").q, after=SETTLE)
+    sim = Binding.from_series(GRID, {"joint/j1/q": q}, reset_time=ORIGIN, tick_rate=HZ)
+    ref, ready = sim.reference(sim.joint("j1").q, after=SETTLE)
     assert (ref.at(GRID[59]), ready.at(GRID[59]), ready.at(GRID[58])) == (59.0, True, False)
-    plain = Binding.from_series(GRID, {"joint/lid/q": q}, reset_time=ORIGIN)
-    assert plain.tick_rate is None and plain.reference(plain.joint("lid").q, after=SETTLE).value.at(GRID[-1]) == 60.0
+    plain = Binding.from_series(GRID, {"joint/j1/q": q}, reset_time=ORIGIN)
+    assert plain.tick_rate is None and plain.reference(plain.joint("j1").q, after=SETTLE).value.at(GRID[-1]) == 60.0
     with pytest.raises(ValueError, match="tick_rate"):
         Binding(GRID, {}, tick_rate=-1.0)
 
@@ -159,3 +159,38 @@ def test_frozen_after_reset_validates_kept_and_ticks_by_name():
         frozen_after_reset(x, 0.1, ticks=ROWS, kept=[[0.0, 0.1]])
     with pytest.raises(ValueError, match="ticks must be a sorted"):
         frozen_after_reset(x, 0.1, ticks=ROWS[::-1], kept=ROWS)
+
+
+def test_frozen_after_reset_at_the_boundary_with_a_tick_rate():
+    x = Behavior.sampled(GRID, np.arange(len(GRID), dtype=float))
+    by_ticks, ready = frozen_after_reset(x, SETTLE, origin=ORIGIN, ticks=GRID, rate=HZ)   # n / 60 <= 1.0: row 59
+    assert by_ticks.at(GRID[-1]) == 59.0 and by_ticks.at(GRID[10]) == 10.0 and ready.at(GRID[-1]) is True
+    assert frozen_after_reset(x, SETTLE, origin=ORIGIN).value.at(GRID[-1]) == 59.0     # t <= origin + 1.0 agrees here
+    assert frozen_after_reset(x, 0.5, origin=ORIGIN, ticks=GRID, rate=HZ).value.at(GRID[-1]) == 29.0
+    # Rows at (19 + n) / 6 s, origin 19 / 6 s: the row 6 ticks after the origin is 1.0 s of ticks, but its
+    # time is above origin + 1.0 in float, so t <= origin + 1.0 stops one row early.
+    origin, rows = 19 / 6, (19 + np.arange(0, 13)) / 6
+    assert rows[6] > origin + 1.0 and elapsed(rows, origin, 6)[6] == 1.0
+    y = Behavior.sampled(rows, np.arange(13.0))
+    assert frozen_after_reset(y, 1.0, origin=origin, ticks=rows, rate=6).value.at(rows[-1]) == 6.0
+    assert frozen_after_reset(y, 1.0, origin=origin, ticks=rows).value.at(rows[-1]) == 5.0
+    _, kept6 = frozen_after_reset(y, 1.0, origin=origin, ticks=rows, kept=rows[::2], rate=6)   # row 6 is kept
+    _, kept5 = frozen_after_reset(y, 1.0, origin=origin, ticks=rows, kept=rows[::2])           # row 5 is not
+    assert kept6.at(rows[-1]) is True and kept5.at(rows[-1]) is False
+    early, _ = frozen_after_reset(y, 1.0, origin=origin, ticks=rows[8:], rate=6)      # no tick within 1.0 s
+    assert early.at(rows[-1]) == 5.0                                      # cutoff origin + 1.0, as without a rate
+    with pytest.raises(ValueError, match="rate needs ticks"):
+        frozen_after_reset(y, 1.0, origin=origin, rate=6)
+    with pytest.raises(ValueError, match="whole number of ticks"):
+        frozen_after_reset(y, 1.0, origin=origin, ticks=rows + 0.01, rate=6)
+
+
+def test_binding_frozen_after_reset_uses_its_tick_rate():
+    origin, rows = 19 / 6, (19 + np.arange(0, 13)) / 6
+    q = np.arange(13.0)
+    sim = Binding.from_series(rows, {"joint/j1/q": q}, reset_time=origin, tick_rate=6)
+    assert sim.frozen_after_reset(sim.joint("j1").q, 1.0).value.at(rows[-1]) == 6.0
+    plain = Binding.from_series(rows, {"joint/j1/q": q}, reset_time=origin)
+    assert plain.frozen_after_reset(plain.joint("j1").q, 1.0).value.at(rows[-1]) == 5.0
+    sparse = Binding.from_series(rows, {"body/b1/x": Sparse([5], np.ones(1))}, reset_time=origin, tick_rate=6)
+    assert sparse.frozen_after_reset(sparse.body("b1").x, 1.0).ready.at(rows[-1]) is False   # row 6 has no frame

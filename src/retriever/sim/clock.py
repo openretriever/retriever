@@ -23,8 +23,9 @@ per second) it is ``n / rate`` with ``n`` the whole number of ticks since
 ``origin``: the time a simulator reports when it counts integer ticks from
 reset and divides by its rate. The two forms can differ in the last bit, so a
 comparison at an exact boundary (``elapsed >= after`` with ``eps=0``) needs
-the form of the rule it restates. :meth:`Binding.reference` passes the
-binding's ``tick_rate``.
+the form of the rule it restates. :func:`frozen_after_reset` takes ``rate``
+the same way. :meth:`Binding.reference` and :meth:`Binding.frozen_after_reset`
+pass the binding's ``tick_rate``.
 """
 
 from __future__ import annotations
@@ -128,8 +129,15 @@ def previous_sample(value: Behavior, ticks: Any) -> Reference:
 
 
 def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, ticks: Any = None,
-                       kept: Any = None) -> Reference:
-    """``value`` frozen at ``origin + seconds`` (``Behavior.frozen_after``), and whether it was recorded there.
+                       kept: Any = None, rate: Optional[float] = None) -> Reference:
+    """``value`` frozen ``seconds`` after ``origin`` (``Behavior.frozen_after``), and whether it was recorded there.
+
+    Without ``rate`` the cutoff is the time ``origin + seconds``. With ``rate``
+    (ticks per second) the cutoff is the last of ``ticks`` whose
+    :func:`elapsed` time ``n / rate`` is at most ``seconds``, so a tick at an
+    exact boundary counts as a tick counter counts it; when no tick is that
+    early, the cutoff is ``origin + seconds``. ``rate`` needs ``ticks`` or
+    ``kept``.
 
     ``ready`` tells whether the last tick at or before the cutoff is one of the
     ``kept`` times (the times that hold ``value``). Frozen the same way, it is
@@ -137,10 +145,17 @@ def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, 
     the value), ``ready`` is True. ``ticks`` defaults to ``kept``. Both must be
     sorted 1-D arrays of times.
     """
-    frozen = value.frozen_after(seconds, origin=origin)
-    if kept is None:
-        return Reference(frozen, Behavior.constant(True))
-    kept_times = _ticks(kept, "kept")
+    kept_times = None if kept is None else _ticks(kept, "kept")
     ticks = kept_times if ticks is None else _ticks(ticks)
+    after, at = seconds, origin
+    if rate is not None:
+        if ticks is None:
+            raise ValueError("frozen_after_reset: rate needs ticks or kept")
+        k = int(elapsed(ticks, origin, rate).searchsorted(seconds, side="right")) - 1
+        if k >= 0:
+            after, at = 0.0, float(ticks[k])          # frozen at that tick's own time
+    frozen = value.frozen_after(after, origin=at)
+    if kept_times is None:
+        return Reference(frozen, Behavior.constant(True))
     have = Behavior.sampled(ticks, np.isin(ticks, kept_times), initial=False)
-    return Reference(frozen, have.frozen_after(seconds, origin=origin))
+    return Reference(frozen, have.frozen_after(after, origin=at))

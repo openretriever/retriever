@@ -5,11 +5,11 @@ through named accessors, so the same program runs on an in-memory series dict
 (:meth:`Binding.from_series`) and on a :class:`~retriever.storage.Storage`
 (:meth:`Binding.from_storage`)::
 
-    sim = Binding.from_series(times, {"joint/lid/q": q, "body/box/pose": pose})
-    sim = Binding.from_storage(store)                 # columns "joint.lid.q", "body.box.pose", ...
+    sim = Binding.from_series(times, {"joint/j1/q": q, "body/b1/pose": pose})
+    sim = Binding.from_storage(store)                 # columns "joint.j1.q", "body.b1.pose", ...
 
-    lifted = sim.joint("lid").q > 0.5                 # a Behavior on the binding's schedule
-    above = pos(sim.body("box").pose)[2] > 0.1
+    lifted = sim.joint("j1").q > 0.5                 # a Behavior on the binding's schedule
+    above = pos(sim.body("b1").pose)[2] > 0.1
 
 Accessors and their series paths (``/`` for :meth:`~Binding.from_series`;
 :meth:`~Binding.from_storage` uses the storage's dotted column names):
@@ -780,10 +780,12 @@ class Binding:
         For a value read from sparse leaves (:meth:`reads_frames`), ``ready``
         is False when the last tick at or before the cutoff has no frame
         (always False when the binding has no frames). Otherwise ``ready`` is
-        True. See :func:`retriever.sim.clock.frozen_after_reset`.
+        True. The origin is :attr:`reset_time` and the rate is :attr:`tick_rate`.
+        See :func:`retriever.sim.clock.frozen_after_reset`.
         """
         ticks = self.ticks(clock)
         kept = None
         if self.reads_frames(value):
             kept = self.frames if self.frames is not None else np.empty(0)
-        return frozen_after_reset(value, seconds, origin=self.reset_time, ticks=ticks, kept=kept)
+        return frozen_after_reset(value, seconds, origin=self.reset_time, ticks=ticks, kept=kept,
+                                  rate=self.tick_rate)

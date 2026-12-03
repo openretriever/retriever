@@ -144,10 +144,10 @@ def test_align_takes_rules_per_kind_and_keeps_kind_order():
 
 def test_summarize_lists_requested_kinds_and_forced_blocks():
     pairs = align({"on": [1.0]}, {"on": [1.0]})
-    table = summarize(pairs, kinds=["on", "off"], blocked={"cycle": "reference not recorded"})
-    assert list(table) == ["on", "off", "cycle"]
+    table = summarize(pairs, kinds=["on", "off"], blocked={"c": "reference not recorded"})
+    assert list(table) == ["on", "off", "c"]
     assert [table[k].status for k in table] == [AGREE, BLOCKED, BLOCKED]
-    assert table["cycle"].reason == "reference not recorded"
+    assert table["c"].reason == "reference not recorded"
     forced = summarize(pairs, blocked={"on": "reference not recorded"})
     assert forced["on"].status == BLOCKED and forced["on"].agree == 1
     assert overall(table) == BLOCKED
@@ -209,3 +209,20 @@ def test_array_payload_fields_compare_element_by_element():
             raise ValueError("no single truth value")
 
     assert list(payload_diff({"v": NoTruth()}, {"v": NoTruth()}, ("v",))) == ["v"]
+
+
+def test_lists_tuples_and_dicts_holding_arrays_compare_item_by_item():
+    np = pytest.importorskip("numpy")
+    a, b = np.array([1.0, 2.0]), np.array([1.0, 2.0])
+    assert payload_diff({"v": [a]}, {"v": [b]}, ("v",)) == {}
+    assert payload_diff({"v": (a, 1)}, {"v": (b, 1)}, ("v",)) == {}
+    assert payload_diff({"v": {"p": a, "q": [a]}}, {"v": {"q": [b], "p": b}}, ("v",)) == {}   # key order is free
+    assert payload_diff({"v": [a]}, {"v": [b + 1e-9]}, ("v",), tol=1e-6) == {}
+    assert list(payload_diff({"v": [a]}, {"v": [np.array([1.0, 2.5])]}, ("v",))) == ["v"]
+    assert list(payload_diff({"v": [a]}, {"v": [a, a]}, ("v",))) == ["v"]                 # length differs
+    assert list(payload_diff({"v": {"p": a}}, {"v": {"q": a}}, ("v",))) == ["v"]          # keys differ
+    assert list(payload_diff({"v": [a]}, {"v": (a,)}, ("v",))) == ["v"]                   # list is not tuple
+    assert list(payload_diff({"v": [True]}, {"v": [1]}, ("v",))) == ["v"]                 # nested bool is not a number
+    assert payload_diff({"v": [[1, "u"], None]}, {"v": [[1, "u"], None]}, ("v",)) == {}
+    pairs = pair_events([(1.0, {"v": [a]})], [(1.0, {"v": [b]})], Rule(fields=("v",)))
+    assert statuses(pairs) == [AGREE]

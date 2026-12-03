@@ -1,7 +1,7 @@
 """Event alignment: pair a reference event list with a derived event list, kind by kind.
 
-A check program that re-derives device transitions (a switch turning on, a
-cycle starting) from simulator inputs can compare them with the events a
+A check program that re-derives device transitions (a value switching on, a
+count reaching a limit) from simulator inputs can compare them with the events a
 reference run emitted. :func:`align` pairs the two lists of each kind in order
 of occurrence: the k-th reference event with the k-th derived event. Each pair
 gets a status:
@@ -200,6 +200,10 @@ def _same(a: Any, b: Any, tol: float) -> bool:
         return abs(x - y) <= tol
     if _is_array(a) or _is_array(b):
         return _same_array(a, b, tol)
+    if type(a) is type(b) and isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same(u, v, tol) for u, v in zip(a, b))
+    if type(a) is type(b) and isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k], tol) for k in a)
     if not (type(a) is type(b) or (x is None and y is None)):
         return False
     try:
@@ -214,8 +218,10 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
     A field one side does not have shows as :data:`ABSENT` and always differs.
     Numbers (not bools) are equal within ``tol``; a bool never equals a number.
     Arrays are equal when their shapes match and every element is equal
-    (numbers within ``tol``, NaN equal to NaN); a value whose comparison has no
-    single truth value differs.
+    (numbers within ``tol``, NaN equal to NaN). Lists, tuples and dicts are
+    equal when both have the same type, the same length or keys, and equal
+    items by these rules, at any depth. A value whose comparison has no single
+    truth value differs.
     """
     diff = {}
     for name in fields:
