@@ -963,6 +963,21 @@ def test_time_lists_in_three_or_more_units_and_one_unit_lists_with_nat_take_the_
     assert path(x, s) == (False, True) and path(x, list(x)) == (False, True) and path(s, x) == (False, True)
 
 
+def test_time_lists_with_a_nat_anywhere_differ_whatever_the_other_side(monkeypatch):
+    """A list leaf that is NaT decides the comparison, also against a side the fast path cannot read."""
+    path = _path(monkeypatch)
+    for n in (1, 2, 10, 127, 128):
+        s = np.arange(n).astype("M8[s]")
+        for at in sorted({0, n // 2, n - 1}):
+            x = list(s)
+            x[at] = np.datetime64("NaT", "s")
+            for other in (s, list(x), [None] * n, x[:-1] + [None], s.astype("M8[ms]"), np.arange(n) * 1.0):
+                assert path(x, other) == (False, True)
+    near = list(np.array([-2**63 + 1, 0, -2**63 + 255], dtype=np.int64).view("m8[s]"))    # NaT's top byte, not NaT
+    assert path(near, list(near)) == (True, True) and path(near, np.array(near)) == (True, True)
+    assert path(near, near[:2] + [np.timedelta64("NaT", "s")]) == (False, True)
+
+
 def test_numpy_dtype_equality_from_a_multiple_below_1000_holds_only_for_that_unit_or_its_length():
     """The fast path matches the first leaf's unit by numpy's ``u == v`` alone when ``u``'s multiple is below 1000."""
     fine = {"W": 604800 * 10**18, "D": 86400 * 10**18, "h": 3600 * 10**18, "m": 60 * 10**18, "s": 10**18,

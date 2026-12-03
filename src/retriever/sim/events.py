@@ -710,7 +710,9 @@ def _leaf_dtype(leaves: set, np: Any) -> Any:
 _JOIN_FROM = 1000                     # numpy's dtype == can join a time unit to another only from this multiple up
 _EQ_UNITS = 3                         # units told apart by dtype ==, one pass each (see _Units.of)
 _UNIT_CHUNK = 4096                    # list leaves read per step when their units are told apart (see _Units.of)
-_NAT_FIRST = 128                      # time leaves from which a list is checked for NaT before its units (_Units.of)
+_NAT_FIRST = 128                      # time leaves from which a list's counts are searched for NaT at once (_Units.of)
+_NAT_BYTES = _NAT.to_bytes(8, sys.byteorder, signed=True)    # NaT as a time scalar stores its count
+_TOP = 7 if sys.byteorder == "little" else 0      # where the top byte of a stored count is (NaT's is 0x80)
 _WITH_NAT = object()                  # time leaves of which one is NaT: the sequence equals nothing (see _Units.of)
 
 
@@ -736,13 +738,13 @@ class _Units(NamedTuple):
         scalars that do not store 8 bytes each.
 
         A NaT, in any unit or none, equals nothing (:func:`_numpy_scalar_form`),
-        so leaves of which one is NaT equal no value. For ``_NAT_FIRST`` or
-        more leaves the stored counts are checked for NaT before any unit is
-        read (one array pass, short against reading each unit), and a first
-        leaf that is NaT is found before any count is read. Fewer leaves are
-        checked for NaT only when they are not all in one unit; in one unit
-        they are returned with their NaTs, which equal nothing where the
-        arrays are compared (:func:`_fast_compare`).
+        so leaves of which one is NaT equal no value; they are found before
+        any unit is read. A first leaf that is NaT is found by its stored
+        bytes before any other leaf is read. Else the stored counts are
+        searched for NaT: for ``_NAT_FIRST`` or more leaves by one array pass
+        (short against reading each unit); for fewer, the array pass is made
+        only when the top byte of some count is NaT's (a byte search, shorter
+        than the array pass for a few leaves).
 
         The unit of the first leaf is matched with numpy's dtype ``==``, one
         pass; leaves in that one unit give ``codes`` None. That alone is not
@@ -761,21 +763,18 @@ class _Units(NamedTuple):
         units by ``np.datetime_data``: exact, and stopped at the 17th unit.
         """
         n = len(flat)
-        long = n >= _NAT_FIRST
-        if long and np.isnat(flat[0]):
-            return _WITH_NAT                          # a NaT first: no count is read
+        if b"".join(flat[:1]) == _NAT_BYTES:
+            return _WITH_NAT                          # a NaT first: no other leaf is read
         raw = b"".join(flat)                          # each scalar's stored count (native byte order)
         if len(raw) != 8 * n:
             return None
         counts = np.frombuffer(raw, dtype=np.int64)
-        if long and counts.min() == _NAT:             # the least int64 is NaT
+        if (n >= _NAT_FIRST or b"\x80" in raw[_TOP::8]) and counts.min() == _NAT:    # the least int64 is NaT
             return _WITH_NAT
         unit = flat[0].dtype
         if all(map(unit.__eq__, map(_DTYPE, flat))) and (
                 np.datetime_data(unit)[1] < _JOIN_FROM or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
             return cls(shape, None, counts, [unit])   # one unit, the common case
-        if not long and counts.min() == _NAT:
-            return _WITH_NAT
         codes = np.empty(n, dtype=np.intp)
         units: list = []
         found: dict = {}                              # np.datetime_data of a unit past the first ones -> its index
@@ -869,8 +868,7 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
     among numbers or an integer mixed with floats is left to the exact
     comparison. Datetime64 or timedelta64 leaves in several units give a
     :class:`_Units` instead of an array (at most 16 units), and leaves of
-    which one is NaT give ``_WITH_NAT`` (a short list in one unit gives its
-    array, NaT included: see :meth:`_Units.of`).
+    which one is NaT give ``_WITH_NAT``.
     """
     if kind == "array":
         dtype = x.dtype
@@ -1124,7 +1122,7 @@ def _fast_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
         if np.datetime_data(x.dtype) != np.datetime_data(y.dtype):
             return _times_equal(x, y, np)             # two units (numpy's dtype == can join two: see _Units.of)
         xi, yi = x.view(np.int64), y.view(np.int64)   # native byte order (see _fast_array)
-        return bool(np.all((xi == yi) & (xi != _NAT)))     # NaT equals nothing
+        return bool((xi == yi).all() and xi.min() != _NAT)    # NaT (the least int64) equals nothing
     return bool(np.array_equal(x, y))                 # bools, complex numbers, strings, bytes: exact ==
 
 
