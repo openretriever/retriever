@@ -162,7 +162,7 @@ def expressions(times, slow, s):
         # several schedules
         slow_held=g.on(slow).held_for(0.1), slow_lat=(x > 0).on(slow).latch(), slow_prev=x.on(slow).prev(),
         slow_acc=(g & h).on(slow).accumulated_when(),
-        # a goal as the evaluator builds it: a conjunction held on its own clock, and its bounds
+        # a goal: a conjunction held on its own clock, with missing-value lower and upper bounds
         goal=ok.on(slow).held_for(0.2, eps=1e-8), goal_t=ok.on(slow).held_time(),
         goal_lo=ok.on(slow).default(False).held_for(0.2), goal_hi=ok.on(slow).default(True).held_for(0.2),
         goal_reset=(ok & (T > float(times[3]))).on(slow).held_for(0.1),
@@ -247,7 +247,8 @@ def test_live_steps_refuse_repeated_times_and_replay_collapses_them():
     times = [0.0, 0.1, 0.1, 0.2]
     ok = Behavior.sampled(times, [True, False, True, True])
     prog = step_program(ok.held_time())
-    s, _ = prog.step(prog.init(), 0.1, {"sampled0": True})
+    s, _ = prog.step(prog.init(), 0.0, {"sampled0": True})
+    s, _ = prog.step(s, 0.1, {"sampled0": True})
     with pytest.raises(ValueError, match="increase strictly"):
         prog.step(s, 0.1, {"sampled0": True})
     with pytest.raises(ValueError, match="increase strictly"):
@@ -333,3 +334,132 @@ def test_scalar_int_overflow_raises_as_offline():
         with pytest.raises(OverflowError) as stepped:
             step_program(b).replay([0.0])
         assert str(stepped.value) == str(offline.value)
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: scan and NaN, skipped schedule times, step times, selections
+# ---------------------------------------------------------------------------
+
+
+def test_scan_hands_fn_nan_as_missing_offline_and_stepped():
+    T = np.array([0.0, 0.1, 0.2, 0.3])
+    a = Behavior.sampled(T, [1.0, np.inf, 2.0, 3.0])
+    b = Behavior.sampled(T, [1.0, np.inf, 1.0, 1.0])
+    raw = Behavior.sampled(T, [1.0, np.nan, 2.0, 3.0])
+    seen = []
+
+    def add(acc, t, dt, v):
+        seen.append(v)
+        return acc + (0.0 if v is None else v)
+
+    outputs = {"computed": (a - b).scan(0.0, add), "raw": raw.scan(0.0, add)}   # inf - inf is NaN
+    mismatches, first, _, outs = parity(outputs, T)
+    assert not mismatches, first
+    assert [o["computed"] for o in outs] == [0.0, 0.0, 1.0, 3.0]
+    assert [o["raw"] for o in outs] == [1.0, 1.0, 3.0, 6.0]
+    assert not any(isinstance(v, float) and math.isnan(v) for v in seen)        # fn never sees NaN
+    arr = Behavior.sampled(T[:2], np.array([[1.0, np.nan], [2.0, 3.0]]))
+    first_seen = []
+    arr.scan(0, lambda acc, t, dt, v: first_seen.append(v) or acc).at(0.0)
+    assert MA.getmaskarray(first_seen[0]).tolist() == [False, True]
+
+
+def test_own_schedule_refuses_a_step_that_passes_over_a_schedule_time():
+    times = np.array([0.0, 0.5, 1.0, 1.5, 2.0])
+    g = Behavior.sampled(times, [True, False, True, True, True])
+    prog = step_program({"ht": g.held_time(), "lat": (~g).latch()})
+    s, _ = prog.step(prog.init(), 0.0, prog.read_inputs(0.0))
+    with pytest.raises(ValueError, match=r"passes over time 0\.5 of schedule 0"):
+        prog.step(s, 1.0, prog.read_inputs(1.0))
+    with pytest.raises(ValueError, match="passes over time 0.0"):        # the first step, too
+        prog.step(prog.init(), 0.5, prog.read_inputs(0.5))
+    s2, _ = prog.step(s, 1.0, prog.read_inputs(1.0), fires={0: False})    # fires= takes responsibility
+    assert s2.t == 1.0
+    # Live placeholders: the recorded schedule does not describe the live times.
+    ok = Behavior.sampled([0.0, 1.0], [True, True])
+    live = step_program({"held": ok.held_for(0.2), "ht": ok.held_time()}, inputs={"ok": ok})
+    with pytest.raises(ValueError, match='schedule="tick"'):
+        live.step(live.init(), 5.0, {"ok": True})
+    tick = step_program({"held": ok.held_for(0.2), "ht": ok.held_time()}, inputs={"ok": ok}, schedule="tick")
+    s = tick.init()
+    for t in (5.0, 5.1, 5.2, 5.3):
+        s, out = tick.step(s, t, {"ok": True})
+    assert out["held"] is True and out["ht"] == pytest.approx(0.3)
+
+
+def test_a_schedule_without_a_time_between_steps_is_not_refused():
+    times = np.round(np.arange(6) * 0.1, 6)
+    slow = times[::2]
+    ok = Behavior.sampled(times, np.ones(6, dtype=bool))
+    prog = step_program({"fast": ok.held_time(), "slow": ok.on(slow).held_time()})
+    _, outs = prog.replay(times)                       # the union of both schedules
+    assert [o["slow"] for o in outs] == [ok.on(slow).held_time().at(t) for t in times]
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_step_times_must_be_finite(bad):
+    x = Behavior.sampled(np.array([0.0, 1.0, 2.0, 3.0]), [True] * 4)
+    prog = step_program({"h": x.held_time(), "a": x.accumulated_when()}, inputs={"x": x}, schedule="tick")
+    with pytest.raises(ValueError, match="finite"):
+        prog.step(prog.init(), bad, {"x": True})
+    s, _ = prog.step(prog.init(), 2.0, {"x": True})
+    with pytest.raises(ValueError, match="finite"):
+        prog.step(s, bad, {"x": True})
+    with pytest.raises(ValueError, match="finite"):
+        step_program(x.held_time()).replay([0.0, bad])
+
+
+def test_a_declared_input_that_no_output_reads_needs_no_column():
+    T = [0.0, 1.0]
+    x, y = Behavior.sampled(T, [True, True]), Behavior.sampled(T, [1.0, 1.0])
+    prog = step_program(x.held_time(), inputs={"x": x, "y": y}, schedule="tick")
+    _, out = prog.step(prog.init(), 0.0, {"x": True})
+    assert out == 0.0
+    with pytest.raises(KeyError, match="no column for input 'x'"):
+        prog.step(prog.init(), 0.0, {"y": 1.0})
+
+
+def test_selection_reductions_over_a_tuple_axis_match_offline():
+    T = np.array([0.0, 0.1, 0.2])
+    p = Behavior.sampled(T, np.arange(36.0).reshape(3, 4, 3))
+    pm = Behavior.sampled(T, np.array([[True, False, True, True]] * 3))
+    sel = p[pm]
+    outputs = {
+        "all01": (sel > 3).all(axis=(0, 1)), "any_last": (sel > 30).any(axis=(-1,)),
+        "any0": (sel > 30).any(axis=(0,)), "plain_all": (p > 3).all(axis=(0, 1)),
+    }
+    mismatches, first, _, outs = parity(outputs, T)
+    assert not mismatches, first
+    assert outs[0]["all01"] is False and outs[2]["any0"].tolist() == [True, True, True]
+    # Offline numeric reductions take an integer axis only; the step compiler refuses a tuple.
+    with pytest.raises(TypeError):
+        sel.sum(axis=(0, 1)).at(0.0)
+    with pytest.raises(StepCompileError, match="integer axis"):
+        step_program(sel.sum(axis=(0, 1)))
+
+
+def test_same_mask_selections_of_different_rank_broadcast_as_offline():
+    T = np.array([0.0, 0.1])
+    m = Behavior.sampled(T, np.array([[True, True, False, True]] * 2))
+    x1 = Behavior.sampled(T, np.arange(8.0).reshape(2, 4))
+    x = Behavior.sampled(T, np.arange(24.0).reshape(2, 4, 3))
+    mismatches, first, _, outs = parity({"sum": x1[m] + x[m], "same_rank": x1[m] * x1[m]}, T)
+    assert not mismatches, first
+    assert outs[0]["sum"].shape == (3, 3)
+
+
+def test_frozen_after_refuses_a_skipped_input_row_before_the_cutoff():
+    times = np.array([0.0, 0.5, 1.0, 1.5, 2.0])
+    x = Behavior.sampled(times, [1.0, 2.0, 3.0, 4.0, 5.0])
+    frz = x.frozen_after(1.2)
+    prog = step_program(frz, schedule="own")
+    _, outs = prog.replay(times)
+    assert outs == [frz.at(t) for t in times]
+    s = prog.init()
+    for t in (0.0, 0.5):
+        s, _ = prog.step(s, t, prog.read_inputs(t))
+    with pytest.raises(ValueError, match=r"frozen_after .* changes at 1\.0"):
+        prog.step(s, 1.5, prog.read_inputs(1.5))
+    late = step_program(frz)
+    with pytest.raises(ValueError, match="frozen_after"):           # first step after the cutoff
+        late.step(late.init(), 1.5, late.read_inputs(1.5))

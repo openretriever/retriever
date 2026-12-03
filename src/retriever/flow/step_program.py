@@ -2,10 +2,12 @@
 
     from retriever.flow.step_program import step_program
 
-    prog = step_program({"goal": goal, "held": held}, inputs={"ok": ok})
+    prog = step_program({"goal": goal, "held": held}, inputs={"ok": ok}, schedule="tick")
     state = prog.init()
-    for t, ok_now in samples:                       # times increase strictly
+    for t, ok_now in samples:                       # a live loop; times increase strictly
         state, out = prog.step(state, t, {"ok": ok_now})
+
+    _, outs = step_program({"goal": goal}).replay(recorded_times)   # replay on the recorded schedules
 
 ``step_program`` compiles the expressions (``Behavior.expr``) under its outputs into a list of
 nodes in topological order. Inputs are slots that the caller fills at each step; constants are
@@ -23,21 +25,28 @@ is reported as missing (``None`` or a masked element).
 
 Inputs. ``inputs`` maps names to the Behaviors that are filled from outside (``None`` takes every
 ``Behavior.sampled`` and ``Behavior.hold`` source under the outputs). The caller passes one
-column per input at each step: a value in the public form, or ``Masked(data, known)``. Nothing
+column per input that an output reads at each step: a value in the public form, or
+``Masked(data, known)``; a declared input that no output reads needs no column. Nothing
 below an input is compiled. Any other node the compiler cannot run raises
 :class:`StepCompileError`, which names the node and the path to it from an output; the program
 never falls back to offline sampling.
 
-Time. ``t`` is a float (float64). Times must increase strictly: a step at a time at or before
-the previous one raises ``ValueError`` (a live simulator never repeats a tick, so a repeat is a
-bug). :meth:`StepProgram.replay` reads recorded inputs and collapses repeated times, keeping the
+Time. ``t`` is a finite float (float64); NaN and infinite times raise ``ValueError``. Times
+must increase strictly: a step at a time at or before the previous one raises ``ValueError`` (a
+live simulator never repeats a tick, so a repeat is a bug). ``StepState.t`` is NaN before the
+first step. :meth:`StepProgram.replay` reads recorded inputs and collapses repeated times, keeping the
 last row, as offline sampling does.
 
-Schedules. A memory node updates only at the times of its own sampling schedule (the schedule
-the offline fold uses), so a program can hold memory nodes of several rates; it reads the
-schedule on the host at each step. With ``schedule="tick"`` every memory node updates at every
-step instead (a live loop that steps exactly on the shared schedule). ``step(..., fires=...)``
-overrides it per schedule (``prog.schedules``). Each memory node keeps its own previous update
+Schedules. With ``schedule="own"`` (the default) a memory node updates only at the times of its
+own sampling schedule (the schedule the offline fold uses), so a program can hold memory nodes
+of several rates; it reads the schedule on the host at each step. The caller must then step at
+every time of every schedule in ``prog.schedules`` (their union, as a replay of the recorded rows
+does): a step that passes over a schedule time raises ``ValueError``, since offline the fold
+would have updated there. A program whose inputs are placeholders for live values has
+schedules that do not describe the live times, so a live loop uses ``schedule="tick"``: every
+memory node updates at every step, and no schedule is checked. ``step(..., fires=...)``
+overrides the mode per schedule (``prog.schedules``), and a schedule given in ``fires`` is not
+checked. Each memory node keeps its own previous update
 time, so ``dt`` is 0 at its first update and ``t - t_prev`` after. ``held_time`` and
 ``held_for`` keep the run start ``since`` and compute ``t - since``, the same float operation as
 offline, so a hold flips at the same tick (a running sum of ``dt`` drifts).
@@ -45,8 +54,13 @@ offline, so a hold flips at the same tick (a running sum of ``dt`` drifts).
 ``frozen_after(T)`` is not a fold offline (it samples at ``min(t, origin + T)``). The step form
 keeps the operand's value at the last step at or before ``origin + T``. This equals offline when
 the operand changes only at step times (recorded and simulated inputs are sample-and-hold), so a
-replay must step at every input row up to the cutoff. An operand that depends on
-``Behavior.time()`` is refused.
+replay must step at every input row up to the cutoff. With ``schedule="own"``, the first step
+after the cutoff raises ``ValueError`` if an input the operand reads (through pointwise nodes)
+has a sample time after the last step and at or before the cutoff. With ``schedule="tick"``
+this is not checked. An operand that depends on ``Behavior.time()`` is refused. One case is not
+covered: if the first step is after the cutoff and no input has a time at or before it, the
+step form gives missing, while offline gives the operand's value with every input missing
+(which differs only for operands such as ``default`` or ``is_missing``).
 
 Masked selection. ``x[mask]`` with a Behavior bool mask over the first axis stays dense: the
 value keeps its full shape plus the mask (``sel``). ``.all()``, ``.any()`` and the integer and
@@ -56,7 +70,9 @@ selection missing. Other consumers (float sums, ``apply``, indexing, ``stack``) 
 selection on the host, as offline does.
 
 Host nodes. ``apply(fn, ...)`` and ``scan(initial, fn)`` call the user's Python function once
-per step on the public form of their operands; ``scan`` gets ``t`` and ``dt`` as Python floats.
+per step on the public form of their operands with the NaN rule applied (a NaN scalar is
+``None``, NaN array elements are masked), as offline; ``scan`` gets ``t`` and ``dt`` as Python
+floats.
 They are listed in ``prog.host_nodes``; a batched or device backend needs a batched form of each.
 
 The compiled program fits the ``Flow`` contract through :class:`StepFlow`: ``reset()`` runs
@@ -286,15 +302,16 @@ def _align(a: _V, b: _V) -> Tuple[_V, _V, Any]:
     """Operands of an elementwise operation and the dense selection the result keeps.
 
     A selection stays dense when the other operand is a scalar, broadcasts on the trailing axes
-    only, or is a selection with the same mask; otherwise both are compacted (offline shapes).
+    only, or is a selection with the same mask and the same rank; otherwise both are compacted,
+    so the result broadcasts as the compact (offline) values do.
     """
     sa, sb = a.sel, b.sel
     if sa is None and sb is None:
         return a, b, None
     np = _np()
     if sa is not None and sb is not None:
-        if sa is sb or (sa.shape == sb.shape and bool(np.array_equal(sa, sb))
-                        and a.d.shape[:1] == b.d.shape[:1]):
+        same_mask = sa is sb or (sa.shape == sb.shape and bool(np.array_equal(sa, sb)))
+        if same_mask and a.d.ndim == b.d.ndim and a.d.shape[:1] == b.d.shape[:1]:
             return a, b, sa
         return _compact(a), _compact(b), None
     s, other = (a, b) if sa is not None else (b, a)
@@ -391,7 +408,11 @@ def _sel_axis(v: _V, axis: Any) -> Tuple[Any, bool]:
     ax = None if v.d.ndim == 0 else axis
     if v.sel is None:
         return ax, False
-    return ax, ax is None or operator.index(ax) % v.d.ndim == 0
+    if ax is None:
+        return None, True
+    axes = tuple(ax) if isinstance(ax, (tuple, list)) else (ax,)
+    nd = v.d.ndim
+    return (axes if isinstance(ax, (tuple, list)) else ax), any(operator.index(a) % nd == 0 for a in axes)
 
 
 def _neutral(v: _V, fill: Any) -> Tuple[Any, Any]:
@@ -654,26 +675,41 @@ class _Schedule:
         self.edge_node = edge_node          # EventTimes of a compiled rising(): its edge is the update
         self._cache: Tuple[Any, Any] = (None, None)
 
-    def fires(self, t: float, values: List[Any]) -> bool:
-        if self.edge_node is not None:
-            v = values[self.edge_node]
-            return bool(v.d) if v.p else False
+    def _times(self) -> Any:
         times = self.schedule()
         if times is None:
             raise ValueError("step_program: a sampling schedule returned None (unknown)")
         np = _np()
-        if isinstance(times, np.ndarray):
-            k = int(times.searchsorted(t, side="left"))
-            return k < len(times) and float(times[k]) == t
         if isinstance(times, tuple):
             src, arr = self._cache
             if src is not times:
                 arr = np.asarray(times, dtype=float)
                 self._cache = (times, arr)
-            k = int(arr.searchsorted(t, side="left"))
-            return k < len(arr) and float(arr[k]) == t
+            return arr
+        return times
+
+    def fires(self, t: float, values: List[Any]) -> bool:
+        if self.edge_node is not None:
+            v = values[self.edge_node]
+            return bool(v.d) if v.p else False
+        times = self._times()
+        if isinstance(times, _np().ndarray):
+            k = int(times.searchsorted(t, side="left"))
+            return k < len(times) and float(times[k]) == t
         k = bisect.bisect_left(times, t)
         return k < len(times) and times[k] == t
+
+    def first_in(self, lo: float, hi: float, closed: bool = False) -> Optional[float]:
+        """The first schedule time in ``(lo, hi)`` (``(lo, hi]`` when ``closed``), or ``None``."""
+        times = self._times()
+        if isinstance(times, _np().ndarray):
+            k = int(times.searchsorted(lo, side="right"))
+        else:
+            k = bisect.bisect_right(times, lo)
+        if k >= len(times):
+            return None
+        tk = float(times[k])
+        return tk if (tk < hi or (closed and tk == hi)) else None
 
 
 def _describe(stream: Any) -> str:
@@ -703,6 +739,7 @@ class StepProgram:
         self.schedules: List[Any] = []
         self._groups: List[_Schedule] = []
         self.host_nodes: List[str] = []
+        self._frozen_sources: Dict[int, List[_Schedule]] = {}
         self._out_index = [self._compile(s, name) for name, s in zip(self._out_names, out_streams)]
         for name in self.inputs:
             if name not in self._input_nodes:
@@ -802,6 +839,7 @@ class StepProgram:
                 self._consts[idx] = self._consts[args[0]]
                 return
             node.slot = self._new_slot()
+            self._frozen_sources[idx] = self._sources(node)
             return
         if op in _FOLDS:
             if op == "hold":
@@ -814,6 +852,29 @@ class StepProgram:
             return
         raise StepCompileError(f"step_program: cannot compile {_describe(s)} at {path}: step evaluation "
                                "does not support this operation yet")
+
+    def _sources(self, node: _Node) -> List[_Schedule]:
+        """The schedules of the inputs under ``node`` that reach it through pointwise nodes only.
+
+        A memory node below is not followed: it changes only at its own schedule times, which the
+        step check of ``schedule="own"`` already covers."""
+        found: List[_Schedule] = []
+        todo = [self._nodes[a] for a in node.args]
+        seen = set()
+        while todo:
+            n = todo.pop()
+            if n.index in seen:
+                continue
+            seen.add(n.index)
+            if n.op == "input":
+                sched = getattr(n.stream, "schedule", None)
+                if sched is not None and not any(_bv.same_schedule(f.schedule, sched) for f in found):
+                    found.append(_Schedule(sched, None))
+                continue
+            if n.slot is not None:
+                continue
+            todo.extend(self._nodes[a] for a in n.args)
+        return found
 
     def _reads_time(self, node: _Node) -> bool:
         todo = [self._nodes[a] for a in node.args]
@@ -883,6 +944,9 @@ class StepProgram:
             node.run = lambda t, a, op=op: _k_all_any(op, a[0], axis)
         elif op in ("sum", "max", "min", "mean", "norm"):
             axis = p.get("axis")
+            if axis is not None and not isinstance(axis, int):
+                raise StepCompileError(f"step_program: {op} at {node.path} has axis={axis!r}; numeric "
+                                       "reductions take an integer axis or None (as offline)")
             node.run = lambda t, a, op=op: _k_reduce_num(op, a[0], axis)
         elif op == "single":
             node.run = lambda t, a: _k_single(a[0])
@@ -929,11 +993,14 @@ class StepProgram:
              fires: Optional[Mapping[int, bool]] = None) -> Tuple[StepState, Any]:
         """Advance one tick: ``(state, out)``; ``state`` is not changed.
 
-        ``columns`` maps every input name to its value at ``t`` (public form or ``Masked``).
+        ``columns`` maps every input name that an output reads to its value at ``t`` (public form or
+        ``Masked``).
         ``fires`` (optional) maps a schedule index (``prog.schedules``) to whether memory nodes on
         that schedule update at ``t``; others follow the program's ``schedule`` mode.
         """
         t = float(t)
+        if not math.isfinite(t):
+            raise ValueError(f"step_program: t must be a finite number (got {t!r})")
         if not math.isnan(state.t) and not t > state.t:
             raise ValueError(
                 f"step_program: times must increase strictly; got {t!r} after {state.t!r}. "
@@ -943,13 +1010,17 @@ class StepProgram:
         for idx, v in self._consts.items():
             values[idx] = v
         for name, idx in self._input_nodes.items():
+            if idx < 0:
+                continue                                # declared, but no output reads it
             if name not in columns:
                 raise KeyError(f"step_program: no column for input {name!r} at t={t!r}")
-            if idx >= 0:
-                values[idx] = _ingest(columns[name])
+            values[idx] = _ingest(columns[name])
         slots = list(state.slots)
         fired: Dict[int, bool] = {}
         tick_mode = self._schedule_mode == "tick"
+        prev = -math.inf if math.isnan(state.t) else state.t
+        if not tick_mode:
+            self._check_skipped(prev, t, fires)
         for node in self._nodes:
             i = node.index
             if values[i] is not None:
@@ -964,7 +1035,8 @@ class StepProgram:
                 values[i] = _nan_rule(node.run(t, args))
                 continue
             if op == _FROZEN:
-                v, slots[node.slot] = _frozen_after(node, t, args[0], slots[node.slot])
+                v, slots[node.slot] = _frozen_after(node, t, args[0], slots[node.slot],
+                                                    None if tick_mode else self._frozen_sources[i])
                 values[i] = v
                 continue
             g = node.group
@@ -986,6 +1058,23 @@ class StepProgram:
             return new_state, out
         return new_state, dict(zip(self._out_names, out))
 
+    def _check_skipped(self, prev: float, t: float, fires: Optional[Mapping[int, bool]]) -> None:
+        """Refuse a step that passes over a time of a memory node's schedule (``schedule="own"``).
+
+        Offline, a fold updates at every time of its schedule; a step program updates only at the
+        times it is stepped at, so a skipped time would change the result with no error."""
+        for g, grp in enumerate(self._groups):
+            if grp.edge_node is not None or (fires is not None and g in fires):
+                continue
+            missed = grp.first_in(prev, t)
+            if missed is not None:
+                raise ValueError(
+                    f"step_program: t={t!r} passes over time {missed!r} of schedule {g} "
+                    f"({self.schedules[g]!r}) after the previous step ({prev!r}). With schedule=\"own\" "
+                    "the caller must step at every time of every schedule in prog.schedules (their "
+                    "union). Step at that time, pass fires= for that schedule, or use schedule=\"tick\" "
+                    "when every memory node updates at every step.")
+
     def read_inputs(self, t: float) -> Dict[str, Any]:
         """Each input Behavior sampled at ``t`` (for replaying recorded inputs)."""
         return {name: b.at(t) for name, b in self.inputs.items()}
@@ -1000,6 +1089,8 @@ class StepProgram:
         last = None
         for t in times:
             t = float(t)
+            if not math.isfinite(t):
+                raise ValueError(f"StepProgram.replay: times must be finite numbers (got {t!r})")
             if last is not None and t == last:
                 continue
             if last is not None and t < last:
@@ -1164,12 +1255,28 @@ def _k_captured(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) ->
     return v, v
 
 
-def _frozen_after(node: _Node, t: float, v: _V, slot: Any) -> Tuple[_V, Any]:
+def _frozen_after(node: _Node, t: float, v: _V, slot: Any, sources: Optional[Sequence[Any]]) -> Tuple[_V, Any]:
+    """The operand's value at the last step at or before the cutoff; ``slot`` is ``(t_last, value)``.
+
+    ``sources`` are the schedules the operand's value changes at (``None``: not checked). On the
+    first step after the cutoff, a source time in ``(t_last, cutoff]`` means the operand may have
+    changed after the last step before the cutoff, so the step form would differ from offline."""
     p = node.params
-    if t <= p["origin"] + p["T"]:
+    cutoff = p["origin"] + p["T"]
+    if t <= cutoff:
         v = _copy(v)
-        return v, v
-    return (_missing() if slot is _START else slot), slot
+        return v, (t, v)
+    t_last, held = (-math.inf, _missing()) if slot is _START else slot
+    if t_last == math.inf:
+        return held, slot
+    for g in sources or ():
+        missed = g.first_in(t_last, cutoff, closed=True)
+        if missed is not None:
+            raise ValueError(
+                f"step_program: frozen_after at {node.path} keeps the operand's value at the last step at "
+                f"or before the cutoff {cutoff!r}, but its operand changes at {missed!r}, after that step "
+                f"({t_last!r}). Step at every input time up to the cutoff.")
+    return held, (math.inf, held)                      # checked once; t_last = inf marks it
 
 
 def _k_last_when(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tuple[_V, Any]:
@@ -1245,7 +1352,7 @@ def _k_scan(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tup
         t_prev, acc, out = slot
         if not fire:
             return out, slot
-    acc = node.params["fn"](acc, t, _dt(t_prev, t), _host(args[0]))
+    acc = node.params["fn"](acc, t, _dt(t_prev, t), _bv.nan_as_missing(_host(args[0])))
     out = _ingest(acc)
     return out, (t, acc, out)
 
