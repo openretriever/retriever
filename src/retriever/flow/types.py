@@ -307,11 +307,16 @@ class EventStream(Stream[T]):
     ``dtype`` and ``shape`` (optional, read-only) describe one event value;
     see :class:`Stream`. A ``TimedBuffer`` is a mutable list, so its
     metadata is always ``None``.
+
+    ``expr`` (optional, read-only) is the :class:`StreamExpr` of the built-in
+    operation that made the stream (``Behavior.rising`` records
+    ``("rising", (behavior,), {})``), else ``None``.
     """
 
     events: Callable[[], "TimedBuffer[T]"]
     dtype: Any = field(default=None, compare=False)
     shape: Optional[Tuple[int, ...]] = field(default=None, compare=False)
+    expr: Optional[StreamExpr] = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _normalize_meta(self, "EventStream")
@@ -2429,7 +2434,9 @@ class Behavior(Stream[T]):
             acc = tf.acc_at(math.inf)
             return TimedBuffer([(t, True) for t in list(acc[1])])
 
-        return EventStream(edges, dtype=_bv.named_dtype("bool"), shape=())
+        return EventStream(
+            edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), _params())
+        )
 
 
 def stream(
