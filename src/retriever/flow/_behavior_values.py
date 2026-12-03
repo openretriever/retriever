@@ -38,6 +38,26 @@ def np_module() -> Any:
     return numpy
 
 
+ARROW_INSTALL_HINT = (
+    "pyarrow is needed for Arrow storage (the retriever[arrow] extra). "
+    "Install it with `pip install 'retriever-core[arrow]'`."
+)
+
+
+def arrow_module() -> Any:
+    """Import pyarrow and ``pyarrow.ipc`` on first use with a clear error when absent.
+
+    Like :func:`np_module`, this keeps ``import retriever`` free of pyarrow:
+    the import happens only when Arrow storage is used.
+    """
+    try:
+        import pyarrow
+        import pyarrow.ipc  # noqa: F401  (registers the ipc submodule)
+    except ImportError as exc:
+        raise ImportError(ARROW_INSTALL_HINT) from exc
+    return pyarrow
+
+
 class StreamExpr(NamedTuple):
     """Read-only record of the built-in operation that made a ``Behavior``.
 

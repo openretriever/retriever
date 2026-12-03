@@ -63,6 +63,10 @@ recording = [
     "rerun-sdk>=0.21.0,<0.24",
 ]
 
+# Arrow storage (retriever.storage): IPC files, mmap and zero-copy sharing.
+# pyarrow 18+ for the arrow.bool8 extension type.
+arrow = ["pyarrow>=18", "numpy"]
+
 mcp = ["mcp>=1.25.0,<2"]
 
 docs = [
