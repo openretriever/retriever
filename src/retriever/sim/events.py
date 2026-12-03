@@ -38,7 +38,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import chain, compress
+from itertools import chain, compress, repeat
 import math
 import operator
 import sys
@@ -709,6 +709,7 @@ def _leaf_dtype(leaves: set, np: Any) -> Any:
 
 _JOIN_FROM = 1000                     # numpy's dtype == can join a time unit to another only from this multiple up
 _UNIT_CHUNK = 4096                    # list leaves read per step when their units are told apart (see _Units.of)
+_WITH_NAT = object()                  # time leaves of which one is NaT: the sequence equals nothing (see _Units.of)
 
 
 class _Units(NamedTuple):
@@ -728,37 +729,39 @@ class _Units(NamedTuple):
     units: list
 
     @classmethod
-    def of(cls, flat: Sequence, shape: tuple, np: Any) -> Optional["_Units"]:
-        """The leaves ``flat``; None for more than 16 units, or scalars that do not store 8 bytes each.
+    def of(cls, flat: Sequence, shape: tuple, np: Any) -> Any:
+        """The leaves ``flat``; ``_WITH_NAT`` when one is NaT; None for more than 16 units, or scalars that do
+        not store 8 bytes each.
 
-        The unit of the first leaf (or, when that is a NaT without a unit, of
-        the last or middle leaf) is matched with numpy's dtype ``==``, one
-        pass. That alone is not exact in general: numpy 1.26 to 2.5 give
-        ``u == v`` also when ``u``'s base is ``k`` (1 to 3) steps finer than
-        ``v``'s and ``u``'s multiple divided by ``v``'s, rounded down, is
-        ``1000**k`` (so ``M8[2001ms] == M8[2s]``, in that order only). A
-        ``u`` with a multiple below 1000 is never such a ``u``, so ``u == v``
-        then holds only for ``v == u`` exactly; later numpy gives ``==`` for
-        units of exactly one length, and a count read as stored then means
-        the same time in either unit. Leaves when that unit has a larger
-        multiple, and every leaf in another unit, are matched by
-        ``np.datetime_data`` instead: exact, one pass, and stopped at the
-        17th unit. A NaT without a unit equals nothing, as a NaT in any unit
-        does (:func:`_numpy_scalar_form`), so such NaTs are read as NaTs of
-        a unit that the other leaves have.
+        A NaT, in any unit or none, equals nothing (:func:`_numpy_scalar_form`),
+        so a sequence that holds one equals no value, whatever its units: no
+        unit is read then. Else the unit of the first leaf is matched with
+        numpy's dtype ``==``, one pass. That alone is not exact in general:
+        numpy 1.26 to 2.5 give ``u == v`` also when ``u``'s base is ``k`` (1
+        to 3) steps finer than ``v``'s and ``u``'s multiple divided by
+        ``v``'s, rounded down, is ``1000**k`` (so ``M8[2001ms] == M8[2s]``, in
+        that order only). A ``u`` with a multiple below 1000 is never such a
+        ``u``, so ``u == v`` then holds only for ``v == u`` exactly; for a
+        larger multiple ``v == u`` is checked too (both hold only for one
+        unit). Later numpy gives ``==`` for units of exactly one length, and
+        a count read as stored then means the same time in either unit.
+        Leaves in other units are matched by ``np.datetime_data``: exact, one
+        pass, and stopped at the 17th unit.
         """
         n = len(flat)
         raw = b"".join(flat)                          # each scalar's stored count (native byte order)
         if len(raw) != 8 * n:
             return None
         counts = np.frombuffer(raw, dtype=np.int64)
+        if bool((counts == _NAT).any()):
+            return _WITH_NAT
         unit = flat[0].dtype
-        if np.datetime_data(unit)[0] == "generic":    # a NaT without a unit, most likely: probe another leaf
-            unit = next((u for u in (flat[-1].dtype, flat[n // 2].dtype) if np.datetime_data(u)[0] != "generic"), unit)
+        joins = np.datetime_data(unit)[1] >= _JOIN_FROM
+        if all(map(unit.__eq__, map(_DTYPE, flat))) and (
+                not joins or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
+            return cls(shape, np.zeros(n, dtype=np.intp), counts, [unit])     # one unit, the common case
         items, rest, units = flat, None, []           # leaves whose unit is still to be found, and where they are
-        if np.datetime_data(unit)[1] < _JOIN_FROM:
-            if all(map(unit.__eq__, map(_DTYPE, flat))):     # one unit, the common case: one pass
-                return cls(shape, np.zeros(n, dtype=np.intp), counts, [unit])
+        if not joins:
             other = ~np.fromiter(map(unit.__eq__, map(_DTYPE, flat)), bool, n)
             units, rest = [unit], np.flatnonzero(other)
             items = list(compress(flat, other.tolist()))
@@ -775,28 +778,10 @@ class _Units(NamedTuple):
             keys += part
         found_codes = np.fromiter(map(found.__getitem__, keys), np.intp, len(keys))
         if rest is None:
-            codes = found_codes
-        else:
-            codes = np.zeros(n, dtype=np.intp)
-            codes[rest] = found_codes
-        return cls._nat_units_dropped(shape, codes, counts, units, np)
-
-    @classmethod
-    def _nat_units_dropped(cls, shape: tuple, codes: Any, counts: Any, units: list, np: Any) -> "_Units":
-        """The leaves with the generic unit read in the first other unit when every one of them is NaT."""
-        generic = [i for i, u in enumerate(units) if np.datetime_data(u)[0] == "generic"]
-        if not generic or len(generic) == len(units):
-            return cls(shape, codes, counts, units)
-        keep = np.ones(len(units), dtype=bool)
-        target = next(i for i in range(len(units)) if i not in generic)
-        for g in generic:
-            at = codes == g
-            if bool((counts[at] == _NAT).all()):      # NaTs only: each equals nothing, in any unit
-                codes[at] = target
-                keep[g] = False
-        if keep.all():
-            return cls(shape, codes, counts, units)
-        return cls(shape, (np.cumsum(keep) - 1)[codes], counts, [u for u, k in zip(units, keep, strict=True) if k])
+            return cls(shape, found_codes, counts, units)
+        codes = np.zeros(n, dtype=np.intp)
+        codes[rest] = found_codes
+        return cls(shape, codes, counts, units)
 
 
 def _units_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
@@ -845,7 +830,8 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
     of one type, or all datetime64 or all timedelta64 scalars), so a bool
     among numbers or an integer mixed with floats is left to the exact
     comparison. Datetime64 or timedelta64 leaves in several units give a
-    :class:`_Units` instead of an array (at most 16 units).
+    :class:`_Units` instead of an array (at most 16 units), and such leaves of
+    which one is NaT give ``_WITH_NAT``.
     """
     if kind == "array":
         dtype = x.dtype
@@ -882,7 +868,7 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
             units = _Units.of(flat, shape, np)        # each count as stored, in its own unit
             if units is None:
                 return None, None
-            if len(units.units) > 1:
+            if units is _WITH_NAT or len(units.units) > 1:
                 return units, levels
             arr = units.counts.view(units.units[0])   # one unit: the counts as they are
         else:
@@ -1206,7 +1192,11 @@ def _fast_same(xa: Any, ka: str, xb: Any, kb: str, tol: _Tol) -> Optional[bool]:
     x, lx = _fast_array(xa, ka, np)
     if x is None:
         return None
+    if x is _WITH_NAT:
+        return False                                  # a NaT leaf: equal to nothing
     y, ly = _fast_array(xb, kb, np)
+    if y is _WITH_NAT:
+        return False
     if y is None or (lx is not None and ly is not None and lx != ly):
         return None                                   # a list level against a tuple level: exact comparison
     if type(x) is _Units or type(y) is _Units:
