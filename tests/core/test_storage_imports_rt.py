@@ -11,6 +11,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 SRC = str(Path(__file__).resolve().parents[2] / "src")
 
 # A meta-path finder that makes the named top-level modules unimportable.
@@ -71,6 +73,7 @@ def test_without_pyarrow_arrow_files_raise_a_clear_import_error(tmp_path):
 
 
 def test_without_pyarrow_numpy_storage_still_works():
+    pytest.importorskip("numpy")
     out = _run(
         """
         import numpy as np

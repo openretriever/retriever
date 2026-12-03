@@ -43,3 +43,42 @@ jobs:
         run: pixi run -e docs docs-build
       - name: Package build
         run: pixi run build
+
+  # Storage and core logic under the three dependency sets of the optional
+  # extras: no numpy and no pyarrow (import plus pure tests), numpy only, and
+  # the arrow extra. Tests that need a missing package skip.
+  storage-deps:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        deps: [none, numpy, arrow]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          case "${{ matrix.deps }}" in
+            none) python -m pip install -e . pytest ;;
+            numpy) python -m pip install -e . pytest numpy ;;
+            arrow) python -m pip install -e ".[arrow]" pytest ;;
+          esac
+      - name: Check the installed dependency set
+        run: |
+          python - <<'PY'
+          import importlib.util, sys
+          want = {"none": set(), "numpy": {"numpy"}, "arrow": {"numpy", "pyarrow"}}["${{ matrix.deps }}"]
+          have = {m for m in ("numpy", "pyarrow") if importlib.util.find_spec(m)}
+          sys.exit(0 if have == want else f"expected {sorted(want)}, found {sorted(have)}")
+          PY
+      - name: Storage and logic tests
+        run: >-
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -rs
+          tests/core/test_storage_imports_rt.py
+          tests/core/test_storage_arrow_rt.py
+          tests/core/test_storage_review_rt.py
+          tests/core/test_behavior_nan_logic_rt.py
+          tests/core/test_behavior_sampled_rt.py
