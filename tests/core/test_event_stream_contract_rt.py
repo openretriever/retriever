@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from retriever import EventStream
+from retriever import Behavior, EventStream
 from retriever.flow.types import TimedBuffer
 
 
@@ -24,3 +24,9 @@ def test_timed_buffer_merge_with_a_buffer_is_eager():
     assert isinstance(merged, TimedBuffer)
     assert merged == [(0.0, "a"), (1.0, "b"), (2.0, "c")]
 
+
+def test_filter_map_events_are_a_timed_buffer():
+    stream = Behavior(lambda t: 2.0).filter_map(lambda v: v + 1.0)
+    events = stream.events()
+    assert isinstance(events, TimedBuffer)
+    assert [v for _, v in events.map(lambda v: v * 10.0)] == [30.0]

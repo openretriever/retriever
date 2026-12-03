@@ -1320,7 +1320,7 @@ class Behavior(Stream[T]):
                     buffer.append((now, result))
                     cutoff = now - 60.0
                     buffer[:] = TimedBuffer([(t, v) for t, v in buffer if t >= cutoff])
-                return list(buffer)
+                return TimedBuffer(buffer)
 
         return EventStream(event_generator)
 
