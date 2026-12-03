@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 
 import pytest
 
@@ -438,11 +439,24 @@ def test_datetimes_that_do_not_fit_the_common_unit_differ_and_never_raise():
     assert same(np.array([late]), np.array([late]).astype("datetime64[s]"))   # fits: equal
     assert same([late, late.astype("datetime64[s]")], np.array([late, late]))
     assert same(np.datetime64("2000-01-01", "D"), ns)
-    nat = np.datetime64("NaT")
+    nat = np.datetime64("NaT", "s")
     assert not same(nat, nat) and not same(np.array([nat]), np.array([nat]))  # NaT equals nothing
     assert not same(np.datetime64("NaT", "D"), np.datetime64("NaT", "ns"))
     assert not same(np.timedelta64(1, "D"), np.datetime64(1, "D"))
     assert not same(np.array([1], dtype="timedelta64[Y]"), np.array([365], dtype="timedelta64[D]"))
+
+
+def test_nat_without_a_unit_equals_nothing():
+    np = pytest.importorskip("numpy")
+    with warnings.catch_warnings():                   # numpy 2.5 deprecates the generic unit; only building warns
+        warnings.simplefilter("ignore", DeprecationWarning)
+        try:
+            nat = np.datetime64("NaT")
+            nats = np.array([nat, nat])
+        except (TypeError, ValueError):
+            pytest.skip("this numpy no longer builds NaT without a unit")
+    assert not same(nat, nat) and not same(nats, nats.copy()) and not same([nat], [nat])
+    assert not same(nat, np.datetime64("NaT", "s")) and not same(nats, np.array(["NaT", "NaT"], dtype="M8[s]"))
 
 
 def test_infinities_agree_only_with_the_same_infinity_for_any_tol():

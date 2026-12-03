@@ -38,7 +38,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import chain
+from itertools import chain, compress, repeat
 import math
 import operator
 import sys
@@ -707,6 +707,104 @@ def _leaf_dtype(leaves: set, np: Any) -> Any:
     return None
 
 
+def _in_unit(unit: Any, items: Sequence, np: Any) -> Any:
+    """Which of the datetime64 (or timedelta64) scalars ``items`` have the unit ``unit``: a bool array.
+
+    numpy's dtype ``==`` alone is not enough. numpy 1.26 to 2.5 also give
+    ``M8[2001ms] == M8[2s]``: ``a == b`` holds for a unit ``a`` whose
+    multiple is 1000 (or 10**6, 10**9) times that of ``b`` by integer
+    division and whose base is one (two, three) steps finer, in that
+    direction only, so a unit with the multiple 1 is never such an ``a``.
+    For a ``unit`` with another multiple the other direction is checked too;
+    both directions hold only for one unit. Later numpy gives
+    ``==`` (both ways) for units of exactly one length; a count, read as
+    stored (see :class:`_Units`), then means the same time in either unit.
+    """
+    n = len(items)
+    same = np.fromiter(map(unit.__eq__, map(_DTYPE, items)), bool, n)
+    if np.datetime_data(unit)[1] != 1:
+        same &= np.fromiter(map(operator.eq, map(_DTYPE, items), repeat(unit)), bool, n)
+    return same
+
+
+class _Units(NamedTuple):
+    """List leaves that are datetime64 (or timedelta64) scalars, read without any conversion.
+
+    ``counts`` holds each leaf's int64 count as the scalar stores it, in its
+    own unit, and ``codes`` the index of that unit in ``units`` (flat, in
+    leaf order). No unit change is made, so nothing can overflow or round
+    here: numpy's own conversion of a scalar to another unit can wrap
+    (``2**62`` seconds read as ``M8[1000ms]``). :func:`_units_compare`
+    compares the leaves unit pair by unit pair.
+    """
+
+    shape: tuple
+    codes: Any
+    counts: Any
+    units: list
+
+    @classmethod
+    def of(cls, flat: Sequence, shape: tuple, np: Any) -> Optional["_Units"]:
+        """The leaves ``flat``; None for more than 16 units, or scalars that do not store 8 bytes each."""
+        n = len(flat)
+        raw = b"".join(flat)                          # each scalar's stored count (native byte order)
+        if len(raw) != 8 * n:
+            return None
+        counts = np.frombuffer(raw, dtype=np.int64)
+        codes = np.zeros(n, dtype=np.intp)
+        unit = flat[0].dtype
+        if all(map(unit.__eq__, map(_DTYPE, flat))) and (
+                np.datetime_data(unit)[1] == 1 or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
+            return cls(shape, codes, counts, [unit])  # one unit, the common case: checked as _in_unit checks
+        units: list = []
+        items, idx = flat, np.arange(n)               # the leaves without a unit yet, and their positions
+        while True:
+            unit = items[0].dtype
+            mine = _in_unit(unit, items, np)
+            if not mine[0]:                           # the unit of its own scalar: always in it
+                return None
+            codes[idx[mine]] = len(units)
+            units.append(unit)
+            left = ~mine
+            if not left.any():
+                return cls(shape, codes, counts, units)
+            if len(units) == 16:
+                return None
+            idx = idx[left]
+            items = list(compress(items, left.tolist()))
+
+
+def _units_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
+    """Two fast-path values of one kind of leaf, at least one :class:`_Units`, compared unit pair by unit pair.
+
+    The leaves of each pair of units (one from each side) are compared by
+    :func:`_fast_compare`, which is exact. The sequences are equal when every
+    leaf is, so one pair that differs decides ``False``; otherwise a pair that
+    the exact comparison must decide gives None.
+    """
+    if x.shape != y.shape:
+        return False
+
+    def parts(v: Any) -> tuple:
+        if type(v) is _Units:
+            return v.codes, v.counts, v.units
+        flat = v.reshape(-1)
+        return np.zeros(flat.size, dtype=np.intp), flat, [None]       # an array: one part, its values as they are
+
+    (cx, vx, ux), (cy, vy, uy) = parts(x), parts(y)
+    pair = cx * len(uy) + cy
+    decided = True
+    for p in np.flatnonzero(np.bincount(pair)).tolist():      # the unit pairs that occur
+        i, j = divmod(p, len(uy))
+        at = pair == p
+        a, b = vx[at], vy[at]
+        result = _fast_compare(a if ux[i] is None else a.view(ux[i]), b if uy[j] is None else b.view(uy[j]), tol, np)
+        if result is False:
+            return False
+        decided = decided and result is not None
+    return True if decided else None
+
+
 def _fast_array(x: Any, kind: str, np: Any) -> tuple:
     """``(array, list levels)`` for the fast path, or ``(None, None)`` when it does not apply.
 
@@ -719,9 +817,10 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
     its leaves convert to an array without loss (all floats of up to 64 bits,
     all long doubles where their arrays qualify, all bools, all complex
     numbers, all Python ints of one 64-bit integer range, all numpy integers
-    of one type, or datetime64 or timedelta64 scalars that all have one unit),
-    so a bool among numbers or an integer mixed with floats is left to the
-    exact comparison.
+    of one type, or all datetime64 or all timedelta64 scalars), so a bool
+    among numbers or an integer mixed with floats is left to the exact
+    comparison. Datetime64 or timedelta64 leaves in several units give a
+    :class:`_Units` instead of an array (at most 16 units).
     """
     if kind == "array":
         dtype = x.dtype
@@ -755,10 +854,12 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
                     return None, None
         elif dtype is _TIME:
             flat = x if len(shape) == 1 else list(leaves_in_order())
-            unit = flat[0].dtype
-            if not all(map(unit.__eq__, map(_DTYPE, flat))):
-                return None, None                     # several units: no conversion is made here
-            arr = np.fromiter(flat, unit, n)          # one unit: the counts as they are
+            units = _Units.of(flat, shape, np)        # each count as stored, in its own unit
+            if units is None:
+                return None, None
+            if len(units.units) > 1:
+                return units, levels
+            arr = units.counts.view(units.units[0])   # one unit: the counts as they are
         else:
             arr = np.fromiter(leaves_in_order(), dtype, n)
     except (TypeError, ValueError, OverflowError):
@@ -970,8 +1071,8 @@ def _fast_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
             return _floats_equal(x, y, np)
         return _floats_close(x, y, tol, np)
     if group in "Mm":
-        if x.dtype != y.dtype:
-            return _times_equal(x, y, np)             # two units
+        if np.datetime_data(x.dtype) != np.datetime_data(y.dtype):
+            return _times_equal(x, y, np)             # two units (numpy's dtype == can join two: see _in_unit)
         xi, yi = x.view(np.int64), y.view(np.int64)   # native byte order (see _fast_array)
         return bool(np.all((xi == yi) & (xi != _NAT)))     # NaT equals nothing
     return bool(np.array_equal(x, y))                 # bools, complex numbers, strings, bytes: exact ==
@@ -1081,6 +1182,8 @@ def _fast_same(xa: Any, ka: str, xb: Any, kb: str, tol: _Tol) -> Optional[bool]:
     y, ly = _fast_array(xb, kb, np)
     if y is None or (lx is not None and ly is not None and lx != ly):
         return None                                   # a list level against a tuple level: exact comparison
+    if type(x) is _Units or type(y) is _Units:
+        return _units_compare(x, y, tol, np)
     return _fast_compare(x, y, tol, np)
 
 

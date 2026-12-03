@@ -40,6 +40,20 @@ def exact(v):
     return Fraction(int(v.numerator), int(v.denominator)) if isinstance(v, Fraction) else v
 
 
+def generic_time(make):
+    """``make()``: a value in numpy's generic time unit (deprecated since numpy 2.5), or None where numpy refuses it.
+
+    Only the construction is allowed to warn; the comparisons made with the
+    value run outside this block.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        try:
+            return make()
+        except (TypeError, ValueError):
+            return None
+
+
 def fast(a, b, tol=0.0):
     return payload_diff({"x": a}, {"x": b}, ("x",), tol=tol) == {}
 
@@ -592,7 +606,10 @@ def test_pandas_times_keep_nanoseconds_and_nat_equals_nothing():
     assert fast(ts, np.datetime64("2020-01-01T00:00:00.000000001"))
     assert not fast(ts, pd.Timestamp("2020-01-01"))
     assert fast(pd.Timedelta(1, "ns"), np.timedelta64(1, "ns"))
-    assert not fast(pd.NaT, pd.NaT) and not fast(pd.NaT, np.datetime64("NaT"))
+    assert not fast(pd.NaT, pd.NaT) and not fast(pd.NaT, np.datetime64("NaT", "ns"))
+    nat = generic_time(lambda: np.datetime64("NaT"))
+    if nat is not None:                               # numpy's NaT without a unit, where numpy still builds it
+        assert not fast(pd.NaT, nat)
 
 
 def test_durations_in_years_or_months_equal_only_the_same_unit_and_count():
@@ -602,9 +619,18 @@ def test_durations_in_years_or_months_equal_only_the_same_unit_and_count():
     assert not fast(np.timedelta64(1, "Y"), dt.timedelta(days=365))
     assert fast(np.array([3], dtype="m8[2M]")[0], np.timedelta64(6, "M"))     # count of whole months
     assert fast(np.array([1, 2], dtype="m8[M]"), [np.timedelta64(1, "M"), np.timedelta64(2, "M")])
-    assert fast(np.timedelta64(5), np.timedelta64(5))                          # no unit: the count only
-    assert not fast(np.timedelta64(5), np.timedelta64(5, "s"))
     assert fast(np.timedelta64(1, "W"), np.timedelta64(7 * 86400 * 10**6, "us"))
+
+
+def test_durations_without_a_unit_equal_only_the_same_count_without_a_unit():
+    five = generic_time(lambda: (np.timedelta64(5), np.timedelta64(5), np.array([5, 6], dtype="m8")))
+    if five is None:
+        pytest.skip("this numpy no longer builds timedelta64 values without a unit")
+    a, b, arr = five
+    assert fast(a, b)                                                       # no unit: the count only
+    assert not fast(a, np.timedelta64(5, "s")) and not fast(a, np.timedelta64(5, "D"))
+    assert fast(arr, [a, np.timedelta64(6, "s")]) is False
+    assert fast(arr, arr.copy()) and fast(arr, list(arr)) and not fast(arr, arr.astype("m8[s]"))
 
 
 def test_nat_equals_nothing_in_every_unit_and_container():
@@ -688,7 +714,10 @@ def test_payload_diff_never_raises():
     values = [Raises(), Broadcasts(), OneSided(), loop, deep, {Raises(): 1}, Decimal("sNaN"),
               dt.datetime(2020, 1, 1, tzinfo=BadZone()), np.array([Raises()], dtype=object), BadMapping(x=1),
               np.ma.masked, np.array([1, "a", None], dtype=object), np.zeros(3, dtype=[("a", "i4")]),
-              np.datetime64("NaT"), 10**5000, Fraction(1, 10**5000), float("nan"), [math.inf, -math.inf]]
+              np.datetime64("NaT", "s"), 10**5000, Fraction(1, 10**5000), float("nan"), [math.inf, -math.inf]]
+    nat = generic_time(lambda: np.datetime64("NaT"))
+    if nat is not None:                               # NaT without a unit, where numpy still builds it
+        values.append(nat)
     for a, b in itertools.product(values, repeat=2):
         payload_diff({"x": a}, {"x": b}, ("x",))
         payload_diff(BadMapping(x=a), {"x": b}, ("x", "x.y"), tol=1.0)
@@ -846,7 +875,86 @@ def test_lists_of_times_in_one_unit_take_the_fast_path(monkeypatch):
     assert path(list(d), list(d)) == (True, True)
     nat = np.datetime64("NaT", "s")
     assert path(list(d) + [nat], np.append(d, nat)) == (False, True)
-    assert path([np.datetime64(1, "s"), np.datetime64(1000, "ms")], np.array([1, 1], dtype="M8[s]")) == (True, False)
+    assert path([np.datetime64(1, "s"), np.datetime64(1000, "ms")], np.array([1, 1], dtype="M8[s]")) == (True, True)
+
+
+def test_lists_of_times_in_several_units_are_compared_unit_pair_by_unit_pair(monkeypatch):
+    path = _path(monkeypatch)
+    s = (np.arange(1000) + 1_700_000_000).astype("M8[s]")
+    mixed = [v if k % 2 else v.astype("M8[ms]") for k, v in enumerate(s)]
+    assert path(mixed, s) == (True, True) and path(s, mixed) == (True, True)
+    assert path(mixed, list(s)) == (True, True) and path(mixed, list(mixed)) == (True, True)
+    assert path(mixed, [v.astype("M8[us]") if k % 3 else v for k, v in enumerate(s)]) == (True, True)  # both mixed
+    off = list(mixed)
+    off[-1] = off[-1] + np.timedelta64(1, "ms")
+    assert path(off, s) == (False, True) and path(off[:-1], s) == (False, True)
+    assert path(mixed + [np.datetime64("NaT", "s")], np.append(s, np.datetime64("NaT", "s"))) == (False, True)
+    nested = [mixed[:500], mixed[500:]]
+    assert path(nested, s.reshape(2, 500)) == (True, True) and path(nested, s) == (False, True)
+    td = [np.timedelta64(k, "s") if k % 3 else np.timedelta64(k * 10**6, "us") for k in range(1000)]
+    assert path(td, (np.arange(1000) * 1000).astype("m8[ms]")) == (True, True)
+    assert path(td, s) == (False, True)                                     # durations are not instants
+    assert path(mixed, np.arange(1000.0)) == (False, True)
+    # years and months by the calendar; a duration in years equals no fixed length
+    assert path([np.datetime64(50, "Y"), np.datetime64(600, "M")], np.array(["2020-01-01"] * 2, "M8[D]")) == (True, True)
+    assert path([np.timedelta64(1, "Y"), np.timedelta64(365, "D")], np.array([365, 365], "m8[D]")) == (False, True)
+    # counts that do not fit a common unit: compared without overflow, never wrapped
+    big = np.datetime64(2**62, "s")
+    wrapped = np.datetime64((2**62 * 10**18 + 2**63) % 2**64 - 2**63, "as")    # 2**62 s in as, wrapped to 64 bits
+    assert path([big, np.datetime64(5, "as")], np.array([wrapped, np.datetime64(5, "as")])) == (False, True)
+    assert path([big, np.datetime64(5, "as")], [big, np.datetime64(5, "as")]) == (True, True)
+    # more than 16 units: the exact comparison decides
+    many = [np.datetime64(60 // m * m, f"{m}s") for m in range(1, 18)]
+    assert path(many, np.full(17, 60, dtype="M8[s]")) == (False, False)
+    rng = random.Random(9)
+    decided = 0
+    for _ in range(300):
+        kind = rng.choice(["datetime64", "timedelta64"])
+        units = rng.sample(UNITS, rng.randint(2, 4))
+        a = [getattr(np, kind)(rng.choice([0, 1, -1, rng.randint(-10**6, 10**6), 2**62, "NaT"]), rng.choice(units))
+             for _ in range(rng.randint(2, 12))]
+        b = [_in_unit(v, rng.choice(units)) if rng.random() < 0.5 else v for v in a]
+        if rng.random() < 0.5:
+            try:
+                b = np.array(b)                       # numpy's common unit (it may wrap)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        decided += path(a, b)[1]
+    assert decided > 200
+
+
+def test_units_that_numpy_dtype_equality_joins_are_kept_apart(monkeypatch):
+    path = _path(monkeypatch)
+    five = np.array([5, 5], dtype=np.int64)
+    a, b = five.view("M8[2001ms]"), five.view("M8[2s]")    # numpy 1.26 to 2.5: a.dtype == b.dtype, in that order
+    assert path(a, b) == (False, True) and path(a[:1], [b[0]]) == (False, True)
+    assert path([b[0], a[0]], b) == (False, True) and path([a[0], b[0]], a) == (False, True)
+    assert path(five.view("m8[3001us]"), five.view("m8[3ms]")) == (False, True)
+    big = np.array([2**62, 2**62], dtype=np.int64)
+    s, ms = big.view("M8[s]"), big.view("M8[1000ms]")      # one length; numpy's conversion of 2**62 s to 1000ms wraps
+    assert path([ms[0], s[0]], s) == (True, True) and path([s[0], ms[0]], [ms[0], s[0]]) == (True, True)
+    assert path(ms, s) == (True, True) and path(list(ms), s) == (True, True)
+    units = ["s", "2s", "1000ms", "2000ms", "2001ms", "1999ms", "ms", "1000us", "2001us", "2000001us", "us", "m", "60s"]
+    rng = random.Random(21)
+    for _ in range(300):
+        kind = rng.choice("Mm")
+        some = rng.sample(units, rng.randint(1, 3))
+        a = [np.array([rng.choice([0, 1, -1, 5, 2**62, -2**62])], np.int64).view(f"{kind}8[{rng.choice(some)}]")[0]
+             for _ in range(rng.randint(1, 6))]
+        b = [np.array([v.view(np.int64)]).view(f"{kind}8[{rng.choice(some)}]")[0] if rng.random() < 0.5 else v for v in a]
+        assert path(a, b)[1]                                # decided by the fast path, as the exact one decides it
+        if len({str(v.dtype) for v in b}) == 1:
+            assert path(a, np.array(b))[1]
+
+
+def _in_unit(v, unit):
+    """``v`` cast to ``unit`` by numpy (which may wrap), or ``v`` when numpy refuses the cast."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            return v.astype(f"{v.dtype.kind}8[{unit}]")
+        except (TypeError, ValueError, OverflowError):
+            return v
 
 
 @pytest.mark.parametrize("tol", [100.0, 128, 1000.0, 0.5, Fraction(1, 3)])
