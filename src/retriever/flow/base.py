@@ -57,7 +57,7 @@ class Flow(ABC, Generic[I, O]):
 
         return super().__class_getitem__(tuple(_normalize(arg) for arg in params))
 
-    def __init_subclass__(cls, **kwargs):
+    def __init_subclass__(cls, **kwargs: Any) -> None:
         """Extract type parameters from Flow[I, O] at class definition time."""
         super().__init_subclass__(**kwargs)
 
@@ -123,7 +123,7 @@ class Flow(ABC, Generic[I, O]):
         cls._validate_flow_io_types(cls._input_types, cls._output_types)
 
     @classmethod
-    def _find_flow_base(cls):
+    def _find_flow_base(cls) -> Optional[Any]:
         """Find Flow[I, O] in __orig_bases__, or None if not found."""
         if not hasattr(cls, "__orig_bases__"):
             return None
@@ -133,7 +133,7 @@ class Flow(ABC, Generic[I, O]):
         return None
 
     @classmethod
-    def _validate_flow_io_types(cls, input_types: Tuple[Type, ...], output_types: Tuple[Type, ...]):
+    def _validate_flow_io_types(cls, input_types: Tuple[Type, ...], output_types: Tuple[Type, ...]) -> None:
         """Validate that input/output types use @io decorator."""
         from retriever.flow.io import is_flow_io
 

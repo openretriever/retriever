@@ -84,6 +84,7 @@ from __future__ import annotations
 import bisect
 import math
 import operator
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever.flow import _behavior_values as _bv
@@ -628,7 +629,7 @@ def _k_apply(values: Sequence[_V], fn: Callable[..., Any], pass_missing: bool, m
 # The compiled program
 # ---------------------------------------------------------------------------
 
-_ARITH = {
+_ARITH: Dict[str, Callable[..., Any]] = {
     "add": operator.add,
     "sub": operator.sub,
     "mul": operator.mul,
@@ -642,7 +643,7 @@ _ARITH = {
     "maximum": _bv.maximum,
     "minimum": _bv.minimum,
 }
-_UNARY = {"neg": operator.neg, "abs": operator.abs}
+_UNARY: Dict[str, Callable[..., Any]] = {"neg": operator.neg, "abs": operator.abs}
 _POINTWISE = frozenset(_ARITH) | frozenset(_UNARY) | {
     "and", "or", "not", "between", "is_set", "is_missing", "sum", "max", "min", "mean", "norm", "all", "any",
     "clip", "default", "single", "stack", "getitem", "apply", "on",
@@ -893,7 +894,7 @@ class StepProgram:
         n = sum(1 for x in self._nodes if x.slot is not None)
         return n
 
-    def _group(self, s: Any, path: str, node: _Node) -> Optional[int]:
+    def _group(self, s: Any, path: str, node: _Node) -> int:
         if node.op == "rising":
             sched = s.expr.operands[0].schedule
         elif node.op == "hold":
@@ -1040,6 +1041,7 @@ class StepProgram:
                 values[i] = v
                 continue
             g = node.group
+            assert g is not None  # compile gives every fold node (a slot, not frozen) a group
             if g in fired:
                 fire = fired[g]
             elif fires is not None and g in fires:
@@ -1117,7 +1119,7 @@ def _op_name(s: Any) -> str:
 
 
 def _outputs(outputs: Any) -> Tuple[str, List[str], List[Any]]:
-    if isinstance(outputs, Stream) and not isinstance(outputs, list):
+    if not isinstance(outputs, list) and isinstance(outputs, Stream):
         return "single", ["out"], [outputs]
     if isinstance(outputs, Mapping):
         names = [str(k) for k in outputs]
@@ -1399,6 +1401,7 @@ class StepInput:
 
 
 @io
+@dataclass
 class StepOutput:
     """The outputs of one tick of :class:`StepFlow`."""
 
