@@ -1937,6 +1937,10 @@ class Behavior(Stream[T]):
 
         NaN is missing: ``fn`` gets a NaN scalar as ``None`` and the NaN
         elements of an array as masked elements (a ``numpy.ma.MaskedArray``).
+        ``numpy.ma`` reductions inside ``fn`` (``a.sum()``, ``np.mean(a)``)
+        skip masked elements, so they return a known value where the
+        built-in ``.sum()`` or ``.mean()`` returns missing. Use
+        ``missing="any"`` to keep "missing if any element is missing".
 
         Sampling schedule: the same rule as the other pointwise operations.
 
@@ -2070,6 +2074,10 @@ class Behavior(Stream[T]):
         ``acc`` after the last scheduled time ``<= t``; before the first it is
         ``initial``. ``fn`` should return a new accumulator, not mutate it.
 
+        Missing values: ``fn`` receives the value with the NaN rule applied,
+        as ``apply`` does: a missing or NaN scalar is ``None``, and NaN
+        elements of an array are masked.
+
         Raises ``ValueError`` if this behavior has no sampling schedule
         (call ``.on(...)`` first).
 
@@ -2077,10 +2085,13 @@ class Behavior(Stream[T]):
             # Seconds spent above 30 degrees
             hot_s = temperature.scan(0.0, lambda acc, t, dt, v: acc + (dt if v > 30 else 0.0))
         """
+        def step(acc: Any, t: float, dt: float, v: Any) -> Any:
+            return fn(acc, t, dt, _bv.nan_as_missing(v))
+
         return self._scheduled_fold(
             "scan",
             start=lambda: initial,
-            step=fn,
+            step=step,
             project=None,
             operands=(self,),
             params={"initial": initial, "fn": fn},

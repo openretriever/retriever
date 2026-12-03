@@ -190,7 +190,7 @@ ok.at(2.0)    # True
 
 ### Your own function: `apply`
 
-`b.apply(fn, *others, pass_missing=False)` is `fn(b.at(t), *(o.at(t) for o in others))` at each time, like `lift2`, but the result records its operands in `expr` (operation `"apply"`, with `fn` kept as a parameter), so the expression can still be inspected below it. `others` may be Behaviors or plain values. If any operand value is wholly missing (`None`), the result is missing and `fn` is not called (`missing="none"`, the default; an array with some masked elements is passed as it is; NaN is missing, so `fn` gets a NaN scalar as `None` and NaN array elements as masked elements). With `missing="any"`, an operand with any masked or NaN element also makes the result missing. With `pass_missing=True`, `fn` gets every value, including `None`. The schedule follows the pointwise rule (section 6).
+`b.apply(fn, *others, pass_missing=False)` is `fn(b.at(t), *(o.at(t) for o in others))` at each time, like `lift2`, but the result records its operands in `expr` (operation `"apply"`, with `fn` kept as a parameter), so the expression can still be inspected below it. `others` may be Behaviors or plain values. If any operand value is wholly missing (`None`), the result is missing and `fn` is not called (`missing="none"`, the default; an array with some masked elements is passed as it is; NaN is missing, so `fn` gets a NaN scalar as `None` and NaN array elements as masked elements). With `missing="any"`, an operand with any masked or NaN element also makes the result missing. Note that `numpy.ma` reductions inside `fn` (`a.sum()`, `np.mean(a)`) skip masked elements: `Behavior.constant(np.array([1.0, np.nan])).apply(np.mean)` is `1.0`, while `.mean()` is missing. Use `missing="any"` when one missing element should make the result missing. With `pass_missing=True`, `fn` gets every value, including `None`. The schedule follows the pointwise rule (section 6).
 
 ```python
 fahrenheit = temp.apply(lambda c: c * 9 / 5 + 32)
@@ -264,7 +264,7 @@ A value set at time `T` is visible at `T`: `hold`, `sampled` and the schedules a
 | `stream.fold_timed(initial, fn)` | `fn(acc, t, value)` | every event with timestamp `<= t`; equal timestamps in logged order |
 | `b.scan(initial, fn)` | `fn(acc, t, dt, value)` | each scheduled time `<= t` (equal times once), `value = b.at(t)` |
 
-`dt` is the time since the previous scheduled time, `0.0` at the first. Before the first event or scheduled time the value is `initial`. Between scheduled times the value is the one after the last scheduled time `<= t`.
+`dt` is the time since the previous scheduled time, `0.0` at the first. Before the first event or scheduled time the value is `initial`. `scan` hands `fn` the value with the NaN rule applied, as `apply` does: a missing or NaN scalar is `None` and NaN array elements are masked. `fold_timed` hands `fn` each event value as it was logged. Between scheduled times the value is the one after the last scheduled time `<= t`.
 
 ```python
 energy = temp.scan(0.0, lambda acc, t, dt, v: acc + v * dt)
