@@ -276,3 +276,97 @@ def test_array_and_mixed_sequence_keep_integer_precision():
     assert list(payload_diff({"x": [True, 0.5]}, {"x": np.array([1.0, 0.5])}, ("x",))) == ["x"]   # bool item
     pairs = pair_events([(1.0, {"x": [big + 1, 0.5]})], [(1.0, {"x": f})], Rule(fields=("x",)))
     assert statuses(pairs) == [DIFFER]
+
+
+def same(a, b, tol=0.0):
+    return payload_diff({"x": a}, {"x": b}, ("x",), tol=tol) == {}
+
+
+def test_non_real_numbers_never_equal_reals_and_compare_by_exact_equality():
+    np = pytest.importorskip("numpy")
+    from decimal import Decimal
+
+    assert same(Decimal("1"), complex(1))                       # two non-real values: exact ==
+    assert same(Decimal("0.5"), np.complex128(0.5))
+    assert same(complex(1, 2), np.complex128(1 + 2j))
+    assert not same(complex(1, 2), np.complex128(1 + 3j))
+    assert not same(Decimal("1.0"), Decimal("1.5"), tol=1.0)    # tol does not apply
+    assert not same(complex(1), 1.0)                            # never equal to a real number
+    assert not same(Decimal("1"), 1)
+    assert not same(np.complex128(1), np.float64(1))
+    assert not same(complex(1), True)                           # nor to a bool
+    assert not same(Decimal(1), True)
+    assert not same(np.bool_(True), complex(1))
+    assert same(np.bool_(True), True)
+    assert not same(np.array([1 + 0j, 2 + 0j]), np.array([1.0, 2.0]))     # complex vs real array
+    assert not same([1 + 0j, 2 + 0j], np.array([1.0, 2.0]))
+    assert same([1 + 0j, 2 + 1j], np.array([1 + 0j, 2 + 1j]))
+
+
+def test_list_vs_array_uses_the_vectorized_path_unless_items_are_mixed(monkeypatch):
+    np = pytest.importorskip("numpy")
+    import retriever.sim.events as events
+
+    big = 2**53
+    floats = [0.5 * i for i in range(1000)]
+    nested = [floats[i:i + 10] for i in range(0, 1000, 10)]
+    ints = list(range(1000))
+    one_by_one = []
+    real_items = events._items
+    monkeypatch.setattr(events, "_items", lambda x: one_by_one.append(x.dtype.kind) or real_items(x))
+
+    assert same(floats, np.array(floats))
+    assert same(np.array(floats) + 1e-9, floats, tol=1e-6)
+    assert not same(floats, np.array(floats) + 1e-3, tol=1e-6)
+    assert same(nested, np.array(floats).reshape(100, 10))
+    assert same(tuple(floats), np.array(floats, dtype=np.float32).astype(float))
+    assert same(ints, np.arange(1000))
+    assert not same(ints, np.arange(1, 1001))
+    assert same([2**63, 2**64 - 1], np.array([2**63, 2**64 - 1], dtype=np.uint64))
+    assert not same([2**63, 2**64 - 2], np.array([2**63, 2**64 - 1], dtype=np.uint64))
+    assert same([True, False], np.array([True, False]))
+    assert not same([True, False], np.array([1, 0]))
+    assert one_by_one == []                                     # none of these went one by one
+
+    assert same([2**64 - 1, 1], np.array([2**64 - 1, 1], dtype=np.uint64))   # asarray rounds: one by one
+    assert not same([2**64 - 2, 1], np.array([2**64 - 1, 1], dtype=np.uint64))
+
+    assert same([1, 0.5], np.array([1.0, 0.5]))                 # integers mixed with floats: one by one
+    assert not same([big + 1, 0.5], np.array([float(big), 0.5]))
+    assert same([big, 0.5], np.array([float(big), 0.5]))
+    assert same([1, 2], np.array([1, 2], dtype=np.int32))       # another integer dtype: one by one
+    assert not same([big + 1, 2], np.array([big, 2]).astype(np.float64))
+    assert len(one_by_one) == 14                                # 7 comparisons, both sides
+
+
+def test_datetime_and_timedelta_lists_equal_arrays_in_a_common_unit():
+    np = pytest.importorskip("numpy")
+    days = np.array(["2020-01-01", "2020-01-02"], dtype="datetime64[D]")
+    seconds = days.astype("datetime64[s]")
+    assert same([np.datetime64("2020-01-01"), np.datetime64("2020-01-02")], seconds)
+    assert same(list(seconds), days)
+    assert not same([np.datetime64("2020-01-01"), np.datetime64("2020-01-03")], seconds)
+    assert same([np.timedelta64(5, "s")], np.array([5000], dtype="timedelta64[ms]"))
+    assert not same([np.timedelta64(5, "s")], np.array([5001], dtype="timedelta64[ms]"))
+    assert not same([np.timedelta64(1, "D")], np.array(["1970-01-02"], dtype="datetime64[D]"))
+    assert not same([np.timedelta64(5, "s")], np.array([5]))     # a timedelta never equals a number
+    assert same(np.timedelta64(5, "s"), np.timedelta64(5000, "ms"))
+    assert not same(np.timedelta64(5, "s"), 5)
+    assert same([np.timedelta64(5, "s"), "a"], np.array([np.timedelta64(5000, "ms"), "a"], dtype=object))
+
+
+def test_equal_infinities_agree_and_other_infinities_differ():
+    np = pytest.importorskip("numpy")
+    inf = math.inf
+    assert same(inf, inf) and same(-inf, -inf)
+    assert same(np.float32(inf), inf)
+    assert not same(inf, -inf)
+    assert not same(inf, 1e308, tol=1.0)
+    assert not same(inf, 10**400)
+    assert same(np.array([inf, -inf, 1.0]), np.array([inf, -inf, 1.0]))
+    assert same([inf, -inf], np.array([inf, -inf]))
+    assert same([1, inf], np.array([1.0, inf]))                 # mixed list, one by one
+    assert not same(np.array([inf]), np.array([-inf]))
+    assert not same(np.array([inf]), np.array([1.0]), tol=1e9)
+    pairs = pair_events([(1.0, {"x": inf})], [(1.0, {"x": inf})], Rule(fields=("x",)))
+    assert statuses(pairs) == [AGREE]

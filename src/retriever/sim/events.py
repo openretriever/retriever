@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import sys
 from fractions import Fraction
 from numbers import Integral, Number, Rational, Real
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence, Union
@@ -163,8 +164,15 @@ def _field(payload: Any, name: str) -> Any:
 
 
 def _is_real(value: Any) -> bool:
-    """A real number that is not a bool (Python and numpy integers and floats)."""
-    return isinstance(value, Real) and not isinstance(value, bool)
+    """A real number that is not a bool (Python and numpy integers and floats).
+
+    A numpy timedelta64 is not one: numpy registers it as an integer type, but
+    its value depends on its unit, so it is compared by ``==`` (unit aware).
+    """
+    if not isinstance(value, Real) or isinstance(value, bool):
+        return False
+    np = sys.modules.get("numpy")
+    return np is None or not isinstance(value, np.timedelta64)
 
 
 def _exact(value: Any) -> Fraction:
@@ -172,6 +180,14 @@ def _exact(value: Any) -> Fraction:
     if isinstance(value, Integral):
         return Fraction(int(value))
     return Fraction(value) if isinstance(value, Rational) else Fraction(float(value))
+
+
+def _is_bool(value: Any) -> bool:
+    """A Python or numpy bool."""
+    if isinstance(value, bool):
+        return True
+    np = sys.modules.get("numpy")                     # no numpy bool can exist before numpy is imported
+    return np is not None and isinstance(value, np.bool_)
 
 
 def _same_number(a: Any, b: Any, tol: float) -> bool:
@@ -182,7 +198,7 @@ def _same_number(a: Any, b: Any, tol: float) -> bool:
         x, y = float(a), float(b)                     # two floats: within tol, NaN equals NaN
         if math.isnan(x) or math.isnan(y):
             return math.isnan(x) and math.isnan(y)
-        return abs(x - y) <= tol
+        return x == y or abs(x - y) <= tol            # x == y: equal infinities (inf - inf is NaN)
     f = b if isinstance(a, Integral) else a           # an integer and a float: exact difference within tol
     if not math.isfinite(float(f)):
         return False
@@ -193,40 +209,105 @@ def _is_array(value: Any) -> bool:
     return hasattr(value, "shape") and hasattr(value, "dtype") and getattr(value, "ndim", 0) > 0
 
 
+def _leaf_kinds(seq: Any, np: Any, out: set) -> None:
+    """Add to ``out`` one kind letter for each leaf type of a nested list or tuple.
+
+    ``b`` bool, ``i`` integer, ``f`` other real, ``c`` complex, ``M`` datetime64,
+    ``m`` timedelta64, ``O`` anything else; a nested array adds its dtype kind
+    (``u`` counts as ``i``).
+    """
+    for t in set(map(type, seq)):
+        if issubclass(t, (list, tuple)):
+            for item in seq:
+                if type(item) is t:
+                    _leaf_kinds(item, np, out)
+        elif issubclass(t, np.ndarray):
+            out.update("i" if item.dtype.kind == "u" else item.dtype.kind for item in seq if type(item) is t)
+        elif issubclass(t, (bool, np.bool_)):
+            out.add("b")
+        elif issubclass(t, np.datetime64):
+            out.add("M")
+        elif issubclass(t, np.timedelta64):           # before Integral: numpy makes it an integer type
+            out.add("m")
+        elif issubclass(t, Integral):
+            out.add("i")
+        elif issubclass(t, Real):
+            out.add("f")
+        elif issubclass(t, (complex, np.complexfloating)):
+            out.add("c")
+        else:
+            out.add("O")
+
+
+def _sequence_array(value: Any, other: Any, np: Any) -> Any:
+    """A list or tuple as an array, without rounding any item.
+
+    The native array is kept when it holds every item without loss: all items
+    are of one kind (floats, complex numbers, bools, datetimes or timedeltas),
+    or all are integers and the array has the dtype of the integer array
+    ``other`` (``None`` when the other side is not an array). Otherwise (integers mixed with floats, a large integer, or an
+    item of another type) the items are kept as Python objects (dtype=object)
+    and compared one by one.
+    """
+    if isinstance(value, (list, tuple)):
+        try:
+            native = np.asarray(value)
+        except (TypeError, ValueError, OverflowError):
+            native = None
+        if native is not None and native.dtype.kind in "biufcMm":
+            kind = "i" if native.dtype.kind == "u" else native.dtype.kind
+            leaves: set = set()
+            _leaf_kinds(value, np, leaves)
+            if leaves <= {kind} and (kind != "i" or (other is not None and native.dtype == other.dtype)):
+                return native
+    return np.asarray(value, dtype=object)
+
+
+def _items(x: Any) -> list:
+    """The elements of an array in order; numbers as Python numbers, other values as numpy scalars."""
+    return x.ravel().tolist() if x.dtype.kind in "biufc" else list(x.ravel())
+
+
 def _same_array(a: Any, b: Any, tol: float) -> bool:
     """Two arrays (or an array and a sequence) are equal: same shape, and equal element by element."""
     import numpy as np
 
     try:
-        # a list or tuple keeps its Python items (dtype=object): a plain asarray would turn
-        # a mix of integers and floats into float64 and round the integers
-        x, y = (np.asarray(v) if _is_array(v) else np.asarray(v, dtype=object) for v in (a, b))
+        xa = np.asarray(a) if _is_array(a) else None
+        ya = np.asarray(b) if _is_array(b) else None
+        x = xa if xa is not None else _sequence_array(a, ya, np)
+        y = ya if ya is not None else _sequence_array(b, xa, np)
     except (TypeError, ValueError):
         return False
     if x.shape != y.shape:
         return False
     if x.dtype.kind == "O" or y.dtype.kind == "O":
-        # a sequence or an object array: element by element by the scalar rules of _same
-        return all(_same(u, v, tol) for u, v in zip(x.ravel().tolist(), y.ravel().tolist()))
+        # a sequence of mixed items or an object array: element by element by the scalar rules of _same
+        return all(_same(u, v, tol) for u, v in zip(_items(x), _items(y)))
     kinds = x.dtype.kind + y.dtype.kind
     if kinds == "ff":
         both_nan = np.isnan(x) & np.isnan(y)
         with np.errstate(invalid="ignore"):
-            return bool(np.all(both_nan | (np.abs(x.astype(float) - y.astype(float)) <= tol)))
+            # x == y: equal infinities (inf - inf is NaN)
+            return bool(np.all(both_nan | (x == y) | (np.abs(x.astype(float) - y.astype(float)) <= tol)))
     if x.dtype.kind in "iu" and y.dtype.kind in "iu" and x.dtype == y.dtype:
         return bool(np.array_equal(x, y))             # integers: exact, no float conversion
     if x.dtype.kind in "iuf" and y.dtype.kind in "iuf":
         # integers of two dtypes, or integers and floats: element by element as Python numbers
         return all(_same_number(u, v, tol) for u, v in zip(x.ravel().tolist(), y.ravel().tolist()))
-    if x.dtype.kind != y.dtype.kind and "b" in kinds:
-        return False                                  # a bool array never equals a number array
+    if x.dtype.kind != y.dtype.kind and ("b" in kinds or "c" in kinds or kinds[0] in "Mm" or kinds[1] in "Mm"):
+        # a bool array never equals a number array, a complex array never equals a real array,
+        # and a datetime or timedelta array equals only an array of its own kind
+        return False
     try:
-        return bool(np.array_equal(x, y))
+        return bool(np.array_equal(x, y))             # datetimes and timedeltas in a common unit
     except (TypeError, ValueError):
         return False
 
 
 def _same(a: Any, b: Any, tol: float) -> bool:
+    if _is_bool(a) or _is_bool(b):
+        return _is_bool(a) and _is_bool(b) and bool(a) == bool(b)
     if _is_real(a) and _is_real(b):
         return _same_number(a, b, tol)
     x = a if _is_real(a) else None
@@ -238,7 +319,8 @@ def _same(a: Any, b: Any, tol: float) -> bool:
     if type(a) is type(b) and isinstance(a, dict):
         return a.keys() == b.keys() and all(_same(a[k], b[k], tol) for k in a)
     if not (type(a) is type(b) or (x is None and y is None)):
-        return False
+        return False                                  # a real number never equals a non-real value
+    # two values that are not real numbers (Decimal, complex, str, ...): exact ==, no tolerance
     try:
         return bool(a == b)
     except (TypeError, ValueError):                   # a comparison without one truth value
@@ -254,22 +336,31 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
 
     - two integers (Python or numpy) are equal only when they are equal
       exactly; ``tol`` does not apply;
-    - two floats are equal within ``tol`` (NaN equals NaN);
+    - two floats are equal within ``tol`` (NaN equals NaN, and an infinity
+      equals the infinity of the same sign);
     - an integer and a float are equal when the float is finite and the exact
       difference (no rounding of the integer) is at most ``tol``.
 
-    Only real numbers follow these rules. Another :class:`numbers.Number`,
-    such as :class:`decimal.Decimal` or :class:`complex`, is equal only to a
-    value of the same type, by exact ``==``; ``tol`` does not apply to it.
+    Only real numbers follow these rules. A non-real :class:`numbers.Number`,
+    such as :class:`decimal.Decimal` or :class:`complex` (Python or numpy),
+    never equals a real number. Against another non-real value it is compared
+    by exact ``==`` (so ``Decimal("1")`` equals ``complex(1)``); ``tol`` does
+    not apply.
 
-    Bools are equal only to bools; a bool never equals a number. Arrays are
-    equal when their shapes match and every element is equal by the same
-    rules (integer arrays element by element as integers). An array compared
-    with a list or tuple, or an object array, is compared element by element
-    with the Python items, so an integer in the list is never rounded. Lists, tuples and dicts are
-    equal when both have the same type, the same length or keys, and equal
-    items by these rules, at any depth. A value whose comparison has no single
-    truth value differs.
+    Bools (Python or numpy) are equal only to bools; a bool never equals a
+    number. Arrays are equal when their shapes match and every element is
+    equal by the same rules (integer arrays element by element as integers; a
+    complex array never equals a real array; datetime and timedelta arrays
+    equal only arrays of their own kind, compared in a common unit). An array
+    compared with a list or tuple uses the list as a numpy array when that
+    array holds every item without loss: all floats, all complex numbers, all
+    bools, all datetimes, all timedeltas, or all integers with the dtype of the
+    integer array. Otherwise (integers mixed with floats, or items of other
+    types) and for an object array, the elements are compared one by one with
+    the Python items, so an integer in the list is never rounded. Lists, tuples
+    and dicts are equal when both have the same type, the same length or keys,
+    and equal items by these rules, at any depth. A value whose comparison has
+    no single truth value differs.
     """
     diff = {}
     for name in fields:
