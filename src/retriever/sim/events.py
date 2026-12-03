@@ -19,11 +19,11 @@ reference events agrees::
 
     from retriever.sim.events import Rule, align, overall, summarize
 
-    reference = {"on": [(1.14, {"q": 0.8})], "off": []}
-    derived = {"on": [(1.14, {"q": 0.8})], "off": []}
-    pairs = align(reference, derived, {"on": Rule(tol=0.01, fields=("q",)), "off": Rule(tol=0.01)})
-    table = summarize(pairs, kinds=["on", "off"])
-    table["on"].status, table["off"].status, overall(table)   # "AGREE", "BLOCKED", "BLOCKED"
+    reference = {"a": [(2.0, {"x": 1})], "b": []}
+    derived = {"a": [(2.0, {"x": 1})], "b": []}
+    pairs = align(reference, derived, {"a": Rule(tol=0.01, fields=("x",)), "b": Rule(tol=0.01)})
+    table = summarize(pairs, kinds=["a", "b"])
+    table["a"].status, table["b"].status, overall(table)   # "AGREE", "BLOCKED", "BLOCKED"
 
 An event list is a sequence of ``(time, payload)`` pairs (a ``TimedBuffer``,
 an ``Events`` list, or a plain list), an ``EventStream``, or a sequence of
@@ -74,8 +74,10 @@ class Rule:
     ``latency``: the expected ``derived_t - reference_t`` in seconds.
     ``tol``: the allowed deviation from ``latency`` in seconds (inclusive).
     ``fields``: payload fields that must be equal; a dotted name reads a nested
-    mapping (``"travel.power"``). ``field_tol``: the allowed absolute difference
-    of two numeric field values. ``eps``: float slack added to ``tol``.
+    mapping (``"a.b"``). ``field_tol``: the allowed absolute difference of two
+    numeric field values (also element by element in two numeric arrays).
+    ``eps``: float slack added to ``tol``. The four numbers must be finite and
+    not bools.
     """
 
     latency: float = 0.0
@@ -87,7 +89,7 @@ class Rule:
     def __post_init__(self) -> None:
         for name in ("latency", "tol", "field_tol", "eps"):
             value = getattr(self, name)
-            if not isinstance(value, Number) or not math.isfinite(float(value)):
+            if isinstance(value, bool) or not isinstance(value, Number) or not math.isfinite(float(value)):
                 raise ValueError(f"Rule.{name} must be a finite number, got {value!r}")
         if self.tol < 0 or self.field_tol < 0 or self.eps < 0:
             raise ValueError("Rule.tol, Rule.field_tol and Rule.eps must be >= 0")
@@ -163,13 +165,47 @@ def _number(value: Any) -> Optional[float]:
     return float(value)
 
 
+def _is_array(value: Any) -> bool:
+    return hasattr(value, "shape") and hasattr(value, "dtype") and getattr(value, "ndim", 0) > 0
+
+
+def _same_array(a: Any, b: Any, tol: float) -> bool:
+    """Two arrays (or an array and a sequence) are equal: same shape, and equal element by element."""
+    import numpy as np
+
+    try:
+        x, y = np.asarray(a), np.asarray(b)
+    except (TypeError, ValueError):
+        return False
+    if x.shape != y.shape:
+        return False
+    if x.dtype.kind in "iuf" and y.dtype.kind in "iuf":
+        x, y = x.astype(float), y.astype(float)
+        both_nan = np.isnan(x) & np.isnan(y)
+        with np.errstate(invalid="ignore"):
+            return bool(np.all(both_nan | (np.abs(x - y) <= tol)))
+    if x.dtype.kind != y.dtype.kind and "b" in (x.dtype.kind, y.dtype.kind):
+        return False                                  # a bool array never equals a number array
+    try:
+        return bool(np.array_equal(x, y))
+    except (TypeError, ValueError):
+        return False
+
+
 def _same(a: Any, b: Any, tol: float) -> bool:
     x, y = _number(a), _number(b)
     if x is not None and y is not None:
         if math.isnan(x) or math.isnan(y):
             return math.isnan(x) and math.isnan(y)
         return abs(x - y) <= tol
-    return bool(a == b) if type(a) is type(b) or (x is None and y is None) else False
+    if _is_array(a) or _is_array(b):
+        return _same_array(a, b, tol)
+    if not (type(a) is type(b) or (x is None and y is None)):
+        return False
+    try:
+        return bool(a == b)
+    except (TypeError, ValueError):                   # a comparison without one truth value
+        return False
 
 
 def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float = 0.0) -> dict:
@@ -177,6 +213,9 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
 
     A field one side does not have shows as :data:`ABSENT` and always differs.
     Numbers (not bools) are equal within ``tol``; a bool never equals a number.
+    Arrays are equal when their shapes match and every element is equal
+    (numbers within ``tol``, NaN equal to NaN); a value whose comparison has no
+    single truth value differs.
     """
     diff = {}
     for name in fields:
@@ -227,13 +266,14 @@ def summarize(pairs: Iterable[Pair], kinds: Optional[Iterable[str]] = None,
               blocked: Optional[Mapping[str, str]] = None) -> dict[str, KindSummary]:
     """Count the pairs of each kind and give its status.
 
-    ``kinds`` lists the kinds to report (default: the kinds of ``pairs``); a
-    listed kind without pairs has 0 events on both sides and is ``BLOCKED``.
+    ``kinds`` lists kinds to report first (default: none); a listed kind
+    without pairs has 0 events on both sides and is ``BLOCKED``. Every kind
+    of ``pairs`` is reported too, listed or not, so no pair is dropped.
     ``blocked`` maps a kind to a reason it cannot be judged (for example, the
     reference was not recorded); such a kind is ``BLOCKED`` whatever its pairs.
     """
     pairs = list(pairs)
-    names = list(dict.fromkeys(list(kinds) if kinds is not None else [p.kind for p in pairs]))
+    names = list(dict.fromkeys(list(kinds or []) + [p.kind for p in pairs]))
     blocked = dict(blocked or {})
     for kind in blocked:
         if kind not in names:

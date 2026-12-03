@@ -42,12 +42,12 @@ def test_empty_inputs_give_no_pairs_and_a_blocked_kind():
 
 
 def test_equal_lists_agree_and_pair_in_order():
-    ref = [(1.0, {"q": 0.8}), (2.0, {"q": 0.0}), (3.0, {"q": 0.8})]
-    pairs = pair_events(ref, list(ref), Rule(tol=0.0, fields=("q",)), kind="on")
+    ref = [(1.0, {"x": 1}), (2.0, {"x": 0}), (3.0, {"x": 1})]
+    pairs = pair_events(ref, list(ref), Rule(tol=0.0, fields=("x",)), kind="on")
     assert statuses(pairs) == [AGREE] * 3
     assert [p.k for p in pairs] == [0, 1, 2]
     assert [p.dt for p in pairs] == [0.0, 0.0, 0.0]
-    assert pairs[0].reference == {"q": 0.8} and pairs[0].derived == {"q": 0.8}
+    assert pairs[0].reference == {"x": 1} and pairs[0].derived == {"x": 1}
     table = summarize(pairs)
     assert table["on"] == table["on"]._replace(n_reference=3, n_derived=3, agree=3, status=AGREE)
     assert overall(table) == AGREE
@@ -88,11 +88,11 @@ def test_ordinal_pairing_shifts_after_an_early_extra_event():
 
 def test_tolerance_edges_are_inclusive_with_float_slack():
     rule = Rule(latency=0.0, tol=0.02)
-    assert statuses(pair_events([1.14], [1.16], rule)) == [AGREE]          # 0.020000000000000018 within eps
-    assert statuses(pair_events([1.14], [1.12], rule)) == [AGREE]          # early by tol
+    assert statuses(pair_events([2.5], [2.52], rule)) == [AGREE]           # 0.020000000000000018 within eps
+    assert statuses(pair_events([2.5], [2.48], rule)) == [AGREE]           # early by tol
     assert statuses(pair_events([1.0], [1.02 + 1e-6], rule)) == [DIFFER]
     assert statuses(pair_events([1.0], [1.02 + 1e-6], Rule(tol=0.02, eps=1e-5))) == [AGREE]
-    assert statuses(pair_events([1.14], [1.16], Rule(tol=0.02, eps=0.0))) == [DIFFER]
+    assert statuses(pair_events([2.5], [2.52], Rule(tol=0.02, eps=0.0))) == [DIFFER]
     assert statuses(pair_events([1.0], [1.0], Rule(tol=0.0))) == [AGREE]
 
 
@@ -104,17 +104,17 @@ def test_latency_is_the_expected_offset_and_dt_is_raw():
 
 
 def test_ties_at_equal_times_pair_in_given_order():
-    ref = [(1.0, {"who": "door"}), (1.0, {"who": "tray"})]
-    same = pair_events(ref, [(1.0, {"who": "door"}), (1.0, {"who": "tray"})], Rule(fields=("who",)))
+    ref = [(1.0, {"who": "a"}), (1.0, {"who": "b"})]
+    same = pair_events(ref, [(1.0, {"who": "a"}), (1.0, {"who": "b"})], Rule(fields=("who",)))
     assert statuses(same) == [AGREE, AGREE]
-    swapped = pair_events(ref, [(1.0, {"who": "tray"}), (1.0, {"who": "door"})], Rule(fields=("who",)))
+    swapped = pair_events(ref, [(1.0, {"who": "b"}), (1.0, {"who": "a"})], Rule(fields=("who",)))
     assert statuses(swapped) == [DIFFER, DIFFER]
-    assert swapped[0].payload_diff == {"who": ["door", "tray"]}
+    assert swapped[0].payload_diff == {"who": ["a", "b"]}
 
 
 def test_payload_fields_numbers_bools_nested_and_absent():
-    assert payload_diff({"q": 0.8}, {"q": 0.8000001}, ("q",)) == {"q": [0.8, 0.8000001]}
-    assert payload_diff({"q": 0.8}, {"q": 0.8000001}, ("q",), tol=1e-6) == {}
+    assert payload_diff({"x": 0.5}, {"x": 0.5000001}, ("x",)) == {"x": [0.5, 0.5000001]}
+    assert payload_diff({"x": 0.5}, {"x": 0.5000001}, ("x",), tol=1e-6) == {}
     assert payload_diff({"on": True}, {"on": 1}, ("on",)) == {"on": [True, 1]}     # a bool is not a number
     assert payload_diff({"on": True}, {"on": True}, ("on",)) == {}
     assert payload_diff({"a": {"b": 1}}, {"a": {"b": 2}}, ("a.b",)) == {"a.b": [1, 2]}
@@ -122,14 +122,14 @@ def test_payload_fields_numbers_bools_nested_and_absent():
     assert payload_diff(None, None, ("a",)) == {"a": [ABSENT, ABSENT]}             # absent on both sides differs
     assert payload_diff({"x": math.nan}, {"x": math.nan}, ("x",)) == {}
     assert list(payload_diff({"x": math.nan}, {"x": 1.0}, ("x",))) == ["x"]
-    assert payload_diff({"s": "on"}, {"s": "on"}, ("s",)) == {}
-    assert payload_diff({"s": "on"}, {"s": "off"}, ()) == {}                       # no field compared
+    assert payload_diff({"s": "u"}, {"s": "u"}, ("s",)) == {}
+    assert payload_diff({"s": "u"}, {"s": "v"}, ()) == {}                          # no field compared
 
 
 def test_payload_difference_alone_makes_a_pair_differ():
-    pairs = pair_events([(1.0, {"setpoint": 170.0})], [(1.0, {"setpoint": 180.0})], Rule(fields=("setpoint",)))
+    pairs = pair_events([(1.0, {"x": 1.0})], [(1.0, {"x": 2.0})], Rule(fields=("x",)))
     assert statuses(pairs) == [DIFFER]
-    assert pairs[0].payload_diff == {"setpoint": [170.0, 180.0]}
+    assert pairs[0].payload_diff == {"x": [1.0, 2.0]}
 
 
 def test_align_takes_rules_per_kind_and_keeps_kind_order():
@@ -159,7 +159,7 @@ def test_event_streams_events_lists_and_bare_times_are_accepted():
     pairs = pair_events([1.0, 3.0], up)
     assert statuses(pairs) == [AGREE, AGREE]
     assert pairs[0].derived is True
-    pairs = pair_events(Events([(1.0, {"q": 1})], "events/x/on"), [(1.0, {"q": 1})], Rule(fields=("q",)))
+    pairs = pair_events(Events([(1.0, {"x": 1})], "events/d/on"), [(1.0, {"x": 1})], Rule(fields=("x",)))
     assert statuses(pairs) == [AGREE]
 
 
@@ -175,4 +175,37 @@ def test_bad_events_and_rules_raise():
     with pytest.raises(ValueError, match="finite"):
         Rule(latency=math.inf)
     with pytest.raises(TypeError, match="tuple"):
-        Rule(fields="q")
+        Rule(fields="x")
+    for name in ("latency", "tol", "field_tol", "eps"):
+        with pytest.raises(ValueError, match=f"Rule.{name}"):
+            Rule(**{name: True})                       # a bool is not a number of seconds
+
+
+def test_summarize_never_drops_pairs_of_kinds_it_was_not_given():
+    pairs = align({"on": [1.0]}, {"on": [1.0], "extra": [2.0]})
+    table = summarize(pairs, kinds=["on"])
+    assert list(table) == ["on", "extra"]
+    assert table["extra"].status == FAIL and table["extra"].missing_reference == 1
+    assert overall(table) == FAIL
+    assert list(summarize(pairs, kinds=["off"])) == ["off", "on", "extra"]
+
+
+def test_array_payload_fields_compare_element_by_element():
+    np = pytest.importorskip("numpy")
+    a, b = np.array([1.0, 2.0]), np.array([1.0, 2.0])
+    assert payload_diff({"v": a}, {"v": b}, ("v",)) == {}
+    assert list(payload_diff({"v": a}, {"v": np.array([1.0, 2.5])}, ("v",))) == ["v"]
+    assert payload_diff({"v": a}, {"v": np.array([1.0, 2.0 + 1e-9])}, ("v",), tol=1e-6) == {}
+    assert list(payload_diff({"v": a}, {"v": np.array([1.0, 2.0, 3.0])}, ("v",))) == ["v"]   # shape differs
+    assert payload_diff({"v": np.array([np.nan])}, {"v": np.array([np.nan])}, ("v",)) == {}
+    assert list(payload_diff({"v": np.array([True])}, {"v": np.array([1])}, ("v",))) == ["v"]
+    assert payload_diff({"v": np.array(["u", "w"])}, {"v": np.array(["u", "w"])}, ("v",)) == {}
+    assert list(payload_diff({"v": a}, {"v": 1.0}, ("v",))) == ["v"]
+    pairs = pair_events([(1.0, {"v": a})], [(1.0, {"v": np.array([0.0, 2.0])})], Rule(fields=("v",)))
+    assert statuses(pairs) == [DIFFER]                  # not a crash on an ambiguous truth value
+
+    class NoTruth:
+        def __eq__(self, other):
+            raise ValueError("no single truth value")
+
+    assert list(payload_diff({"v": NoTruth()}, {"v": NoTruth()}, ("v",))) == ["v"]
