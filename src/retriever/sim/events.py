@@ -710,6 +710,7 @@ def _leaf_dtype(leaves: set, np: Any) -> Any:
 _JOIN_FROM = 1000                     # numpy's dtype == can join a time unit to another only from this multiple up
 _EQ_UNITS = 3                         # units told apart by dtype ==, one pass each (see _Units.of)
 _UNIT_CHUNK = 4096                    # list leaves read per step when their units are told apart (see _Units.of)
+_NAT_FIRST = 128                      # time leaves from which a list is checked for NaT before its units (_Units.of)
 _WITH_NAT = object()                  # time leaves of which one is NaT: the sequence equals nothing (see _Units.of)
 
 
@@ -731,82 +732,94 @@ class _Units(NamedTuple):
 
     @classmethod
     def of(cls, flat: Sequence, shape: tuple, np: Any) -> Any:
-        """The leaves ``flat``; ``_WITH_NAT`` when one is NaT and they have several units; None for more than
-        16 units, or scalars that do not store 8 bytes each.
+        """The leaves ``flat``; ``_WITH_NAT`` when one is NaT (see below); None for more than 16 units, or
+        scalars that do not store 8 bytes each.
+
+        A NaT, in any unit or none, equals nothing (:func:`_numpy_scalar_form`),
+        so leaves of which one is NaT equal no value. For ``_NAT_FIRST`` or
+        more leaves the stored counts are checked for NaT before any unit is
+        read (one array pass, short against reading each unit), and a first
+        leaf that is NaT is found before any count is read. Fewer leaves are
+        checked for NaT only when they are not all in one unit; in one unit
+        they are returned with their NaTs, which equal nothing where the
+        arrays are compared (:func:`_fast_compare`).
 
         The unit of the first leaf is matched with numpy's dtype ``==``, one
-        pass. That alone is not exact in general: numpy 1.26 to 2.5 give
-        ``u == v`` also when ``u``'s base is ``k`` (1 to 3) steps finer than
-        ``v``'s and ``u``'s multiple divided by ``v``'s, rounded down, is
-        ``1000**k`` (so ``M8[2001ms] == M8[2s]``, in that order only). A ``u`` with a multiple below 1000 is never such a
-        ``u``, so ``u == v`` then holds only for ``v == u`` exactly; for a
-        larger multiple ``v == u`` is checked too (both hold only for one
-        unit). Later numpy gives ``==`` for units of exactly one length, and
-        a count read as stored then means the same time in either unit.
-        Leaves in that one unit give ``codes`` None: as an array of that unit
-        their NaTs equal nothing (:func:`_fast_compare`). A NaT, in any unit
-        or none, equals nothing (:func:`_numpy_scalar_form`), so leaves in
-        several units of which one is NaT equal no value: their units are not
-        read then (nor their counts, for a first leaf that is NaT). Else
-        each leaf's dtype is read once, and leaves in a second (third) unit
-        are matched in the same way, one more pass over the dtypes left;
-        leaves in other units are matched by ``np.datetime_data``: exact,
-        one pass, and stopped at the 17th unit.
+        pass; leaves in that one unit give ``codes`` None. That alone is not
+        exact in general: numpy 1.26 to 2.5 give ``u == v`` also when ``u``'s
+        base is ``k`` (1 to 3) steps finer than ``v``'s and ``u``'s multiple
+        divided by ``v``'s, rounded down, is ``1000**k`` (so
+        ``M8[2001ms] == M8[2s]``, in that order only). A ``u`` with a
+        multiple below 1000 is never such a ``u``, so ``u == v`` then holds
+        only for ``v == u`` exactly; for a larger multiple ``v == u`` is
+        checked too (both hold only for one unit). Later numpy gives ``==``
+        for units of exactly one length, and a count read as stored then
+        means the same time in either unit. Else the leaves are read in
+        steps of ``_UNIT_CHUNK`` (:func:`_unit_step`): each leaf's dtype is
+        read once, leaves in the first three units are matched in the same
+        way, one pass per unit over the dtypes left, and leaves in other
+        units by ``np.datetime_data``: exact, and stopped at the 17th unit.
         """
         n = len(flat)
-        unit = flat[0].dtype
-        one = all(map(unit.__eq__, map(_DTYPE, flat))) and (
-            np.datetime_data(unit)[1] < _JOIN_FROM or all(map(operator.eq, map(_DTYPE, flat), repeat(unit))))
-        if not one and np.isnat(flat[0]):
+        long = n >= _NAT_FIRST
+        if long and np.isnat(flat[0]):
             return _WITH_NAT                          # a NaT first: no count is read
         raw = b"".join(flat)                          # each scalar's stored count (native byte order)
         if len(raw) != 8 * n:
             return None
         counts = np.frombuffer(raw, dtype=np.int64)
-        if one:
-            return cls(shape, None, counts, [unit])   # one unit, the common case: NaT is read where compared
-        if counts.min() == _NAT:                      # the least int64 is NaT
+        if long and counts.min() == _NAT:             # the least int64 is NaT
             return _WITH_NAT
-        dtypes = list(map(_DTYPE, flat))              # each leaf's dtype, read once
-        rest, units = np.arange(n), []                # where the leaves whose unit is still to be found are
-        codes = np.zeros(n, dtype=np.intp)
-        while len(units) < _EQ_UNITS:                 # the first units by dtype ==, one pass each
-            unit = dtypes[0]
-            mine = np.fromiter(map(unit.__eq__, dtypes), bool, len(dtypes))
-            if np.datetime_data(unit)[1] >= _JOIN_FROM:       # == can join: both directions hold for one unit only
-                mine &= np.fromiter(map(operator.eq, dtypes, repeat(unit)), bool, len(dtypes))
-            codes[rest[mine]] = len(units)
-            units.append(unit)
-            if mine.all():
-                return cls(shape, codes, counts, units)
-            other = ~mine
-            rest = rest[other]
-            dtypes = list(compress(dtypes, other.tolist()))
-        left = _unit_codes(dtypes, units, np)
-        if left is None:
-            return None
-        codes[rest] = left
+        unit = flat[0].dtype
+        if all(map(unit.__eq__, map(_DTYPE, flat))) and (
+                np.datetime_data(unit)[1] < _JOIN_FROM or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
+            return cls(shape, None, counts, [unit])   # one unit, the common case
+        if not long and counts.min() == _NAT:
+            return _WITH_NAT
+        codes = np.empty(n, dtype=np.intp)
+        units: list = []
+        found: dict = {}                              # np.datetime_data of a unit past the first ones -> its index
+        for start in range(0, n, _UNIT_CHUNK):        # in steps: a 17th unit stops the reading at once
+            if not _unit_step(flat[start:start + _UNIT_CHUNK], start, codes, units, found, np):
+                return None
         return cls(shape, codes, counts, units)
 
 
-def _unit_codes(dtypes: Sequence, units: list, np: Any) -> Any:
-    """The index in ``units`` of each time dtype's unit, by ``np.datetime_data``; None past 16 units.
+def _unit_step(part: Sequence, start: int, codes: Any, units: list, found: dict, np: Any) -> bool:
+    """The unit codes of the time leaves ``part``, written to ``codes`` from ``start``; False at a 17th unit.
 
-    A unit not yet in ``units`` is appended. The dtypes are read in steps,
-    so a 17th unit stops the reading at once.
+    Each leaf's dtype is read once. Leaves are matched to each of the first
+    ``_EQ_UNITS`` units by numpy's dtype ``==``, one pass over the dtypes
+    left per unit (both directions for a multiple of 1000 or more: see
+    :meth:`_Units.of`); while there are fewer such units, the first leaf
+    left starts the next one. Leaves in none of them are matched by
+    ``np.datetime_data`` (``found``); a new unit is appended to ``units``.
     """
-    found: dict = {}                                  # np.datetime_data of a unit -> its index in units
-    keys: list = []
-    for start in range(0, len(dtypes), _UNIT_CHUNK):
-        part = list(map(np.datetime_data, dtypes[start:start + _UNIT_CHUNK]))
-        for key in dict.fromkeys(part):
-            if key not in found:
-                if len(units) == 16:
-                    return None
-                found[key] = len(units)
-                units.append(dtypes[start + part.index(key)])
-        keys += part
-    return np.fromiter(map(found.__getitem__, keys), np.intp, len(keys))
+    dtypes = list(map(_DTYPE, part))
+    rest = np.arange(start, start + len(dtypes))     # where the leaves whose unit is still to be found are
+    for k in range(_EQ_UNITS):
+        if k == len(units):
+            units.append(dtypes[0])
+        unit = units[k]
+        mine = np.fromiter(map(unit.__eq__, dtypes), bool, len(dtypes))
+        if np.datetime_data(unit)[1] >= _JOIN_FROM:   # == can join: both directions hold for one unit only
+            mine &= np.fromiter(map(operator.eq, dtypes, repeat(unit)), bool, len(dtypes))
+        codes[rest[mine]] = k
+        if mine.all():
+            return True
+        if mine.any():
+            other = ~mine
+            rest = rest[other]
+            dtypes = list(compress(dtypes, other.tolist()))
+    keys = list(map(np.datetime_data, dtypes))
+    for key in dict.fromkeys(keys):
+        if key not in found:
+            if len(units) == 16:
+                return False
+            found[key] = len(units)
+            units.append(dtypes[keys.index(key)])
+    codes[rest] = np.fromiter(map(found.__getitem__, keys), np.intp, len(keys))
+    return True
 
 
 def _units_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
@@ -855,9 +868,9 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
     of one type, or all datetime64 or all timedelta64 scalars), so a bool
     among numbers or an integer mixed with floats is left to the exact
     comparison. Datetime64 or timedelta64 leaves in several units give a
-    :class:`_Units` instead of an array (at most 16 units), and such leaves of
-    which one is NaT give ``_WITH_NAT``; leaves in one unit give an array of
-    that unit, also with a NaT.
+    :class:`_Units` instead of an array (at most 16 units), and leaves of
+    which one is NaT give ``_WITH_NAT`` (a short list in one unit gives its
+    array, NaT included: see :meth:`_Units.of`).
     """
     if kind == "array":
         dtype = x.dtype
