@@ -273,18 +273,33 @@ def _is_constant(entry: Any) -> bool:
     return isinstance(entry, Constant) or not isinstance(entry, (Sparse, list, tuple, np.ndarray))
 
 
+def _row_indices(what: str, rows: Any, n_rows: int) -> Any:
+    """``rows`` as a 1-D ``int64`` array of row indices in ``[0, n_rows)``; checked before any cast.
+
+    An index is an integer, or a float that is finite and exactly integral
+    (``2.0``). A bool, a fractional or non-finite float, a negative index (it
+    would count from the end) and an index ``>= n_rows`` raise ``ValueError``.
+    """
+    array = np.asarray(rows)
+    if array.ndim != 1 or (array.size and array.dtype.kind not in "iuf"):
+        raise ValueError(f"{what} must be a 1-D array of row indices")
+    if array.dtype.kind == "f" and array.size:
+        if not np.all(np.isfinite(array)):
+            raise ValueError(f"{what} must be row indices, got a non-finite value")
+        if np.any(array != np.floor(array)):
+            raise ValueError(f"{what} must be row indices, got a fractional value")
+    if array.size and (array.min() < 0 or array.max() >= n_rows):
+        raise ValueError(f"{what} must be indices of the {n_rows} times (0 to {n_rows - 1})")
+    return array.astype(np.int64)
+
+
 def _sorted_sparse(path: str, entry: Sparse, n_rows: int) -> Sparse:
     """``entry`` with its rows sorted (values move with them); rows must be distinct indices below ``n_rows``."""
     if len(entry.rows) != len(entry.values):
         raise ValueError(f"{path}: {len(entry.values)} values for {len(entry.rows)} rows")
-    rows = np.asarray(entry.rows)
-    if rows.ndim != 1 or (rows.size and (rows.dtype.kind not in "iuf" or np.any(rows != np.round(rows)))):
-        raise ValueError(f"{path}: Sparse rows must be a 1-D array of row indices")
-    rows = rows.astype(np.int64)
-    if rows.size and (rows.min() < 0 or rows.max() >= n_rows):
-        raise ValueError(f"{path}: Sparse rows must be indices of the {n_rows} times")
+    rows = _row_indices(f"{path}: Sparse rows", entry.rows, n_rows)
     if np.all(rows[1:] > rows[:-1]):
-        return entry
+        return Sparse(rows, entry.values)
     order = np.argsort(rows, kind="stable")
     rows = rows[order]
     if np.any(rows[1:] == rows[:-1]):
@@ -399,6 +414,11 @@ class Binding:
 
     A :class:`Sparse` entry may list its rows in any order; they are sorted
     with their values. Its rows must be distinct indices of ``times``.
+
+    A row index (in ``frame_rows`` or :class:`Sparse` rows) is an integer, or
+    a finite float that is exactly integral, in ``[0, len(times))``. A
+    negative, fractional, non-finite or out-of-range index, or a bool, raises
+    ``ValueError`` before any conversion, so ``-1`` never selects the last row.
     """
 
     def __init__(self, times: Any, series: Mapping[str, Any], on: Any = "rows", *,
@@ -429,7 +449,7 @@ class Binding:
         if frame_rows is None:
             sparse = [np.asarray(e.rows) for e in self._series.values() if isinstance(e, Sparse)]
             frame_rows = np.unique(np.concatenate(sparse)) if sparse else None
-        self.frame_rows = None if frame_rows is None else np.asarray(frame_rows, dtype=np.int64)
+        self.frame_rows = None if frame_rows is None else _row_indices("frame_rows", frame_rows, len(self.rows))
         self.frames = None if self.frame_rows is None else self.rows[self.frame_rows]
         """Times of the rows that hold sparse values."""
         self._unavailable = tuple(unavailable)
@@ -473,7 +493,7 @@ class Binding:
         sparse = set(sparse)
         if sparse and frame_rows is None:
             raise ValueError("from_storage: sparse columns need frame_rows")
-        rows = None if frame_rows is None else np.asarray(frame_rows, dtype=np.int64)
+        rows = None if frame_rows is None else _row_indices("frame_rows", frame_rows, len(store.times))
         series: dict = {}
         for name in store.names:
             if name == store.time_name:

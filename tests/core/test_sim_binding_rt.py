@@ -335,3 +335,27 @@ def test_reads_frames_counts_sparse_leaves_of_this_binding_only():
     assert not a.reads_frames(a.joint("j1").q > 0)
     assert not a.reads_frames(b.body("b1").x > 0)     # another binding's sparse leaf
     assert b.reads_frames(b.body("b1").x > 0)
+
+
+def test_frame_rows_are_checked_before_any_integer_conversion():
+    times = np.array([0.0, 1.0])
+    assert list(Binding(times, {}, frame_rows=[1]).frames) == [1.0]
+    ok = Binding(times, {}, frame_rows=np.array([0.0, 1.0]))            # exactly integral floats are indices
+    assert ok.frame_rows.dtype == np.int64 and list(ok.frames) == [0.0, 1.0]
+    for bad, match in (([-1], "indices of the 2 times"),               # never counts from the end
+                       ([0.5], "fractional"),
+                       ([2], "indices of the 2 times"),                # len(rows) is out of range
+                       ([np.nan], "non-finite"),
+                       ([np.inf], "non-finite"),
+                       ([True], "row indices"),
+                       ([[0]], "1-D")):
+        with pytest.raises(ValueError, match=match):
+            Binding(times, {}, frame_rows=bad)
+    store = Storage.from_numpy(times, {"body.b1.x": np.array([1.0, 2.0])})
+    with pytest.raises(ValueError, match="fractional"):
+        Binding.from_storage(store, frame_rows=[0.5], sparse=["body.b1.x"])
+    with pytest.raises(ValueError, match="indices of the 2 times"):
+        Binding.from_storage(store, frame_rows=[-1])
+    with pytest.raises(ValueError, match="non-finite"):
+        Binding.from_series(times, {"body/b1/x": Sparse([np.nan], np.zeros(1))})
+    assert list(Binding.from_series(times, {"body/b1/x": Sparse([1.0], np.zeros(1))}).frame_rows) == [1]
