@@ -25,7 +25,7 @@ import math
 import operator
 import threading
 from collections.abc import Sequence
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, NoReturn, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Mapping, NamedTuple, NoReturn, Optional, Tuple, Union
 
 
 def np_module() -> Any:
@@ -552,7 +552,7 @@ def default(value: Any, fill: Any, dtype: Any = None, shape: Optional[Tuple[int,
     raw = np.ma.getdata(fill) if isinstance(fill, np.ma.MaskedArray) else fill
     fill_arr = np.asarray(raw, dtype=dtype)
     if shaped:
-        fill_arr = np.broadcast_to(fill_arr, shape)  # type: ignore[arg-type]
+        fill_arr = np.broadcast_to(fill_arr, shape)
     if not isinstance(ok, np.ndarray):
         if ok:
             return value
@@ -1439,7 +1439,9 @@ def holds(value: Any, dtype: Any) -> bool:
         return False
     if back == value:
         return True
-    nan = lambda v: v != v  # noqa: E731 - NaN (or a complex with a NaN part)
+    def nan(v: Any) -> Any:  # NaN (or a complex with a NaN part)
+        return v != v
+
     return isinstance(value, (float, complex)) and nan(value) and nan(back)
 
 
@@ -1561,7 +1563,7 @@ def _probe(fn: Callable[..., Any], metas: Sequence[Meta]) -> Any:
     return None if found is NO_VALUE else found
 
 
-_ARITH = {
+_ARITH: Dict[str, Callable[..., Any]] = {
     "add": operator.add,
     "sub": operator.sub,
     "mul": operator.mul,
@@ -1647,7 +1649,9 @@ def stack_meta(metas: Sequence[Meta], shape: Optional[Tuple[int, ...]]) -> Tuple
     elif any(s is None for s in shapes) or len(set(shapes)) != 1:
         out_shape = None
     else:
-        out_shape = (n,) + tuple(shapes[0])
+        first = shapes[0]
+        assert first is not None  # the branch above takes any None shape
+        out_shape = (n,) + tuple(first)
     if n == 0:
         dtype = np.dtype(np.float64)
     elif any(m.dtype is None for m in metas):

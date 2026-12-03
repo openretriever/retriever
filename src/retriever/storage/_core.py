@@ -394,7 +394,7 @@ class Storage:
         if time is not None and time not in base:
             raise KeyError(f"time column {time!r} is not a column")
         if check and time is not None:
-            _check_times(self._time_values(), "Storage")
+            _check_times(self._time_values(time), "Storage")
 
     # -- construction --------------------------------------------------------
 
@@ -689,6 +689,7 @@ class Storage:
                 base[name] = pa.concat_arrays([arr]) if len(arr) else arr
             elif self.backend == "numpy":
                 values = self._numpy(name)
+                assert np is not None  # set above for every backend but "python"
                 base[name] = np.ma.copy(values) if np.ma.isMaskedArray(values) else np.array(values, copy=True)
             else:
                 base[name] = list(self._base[name][self._start:self._stop])
@@ -736,10 +737,10 @@ class Storage:
             return arr
         return arr.slice(self._start, self.num_rows)
 
-    def _time_values(self) -> Any:
+    def _time_values(self, time: str) -> Any:
         if self.backend == "python":
-            return self._base[self._time][self._start:self._stop]
-        return self._numpy(self._time)
+            return self._base[time][self._start:self._stop]
+        return self._numpy(time)
 
     def _numpy(self, name: str) -> Any:
         key = "col:" + name
