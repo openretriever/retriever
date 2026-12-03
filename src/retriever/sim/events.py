@@ -198,11 +198,16 @@ def _same_array(a: Any, b: Any, tol: float) -> bool:
     import numpy as np
 
     try:
-        x, y = np.asarray(a), np.asarray(b)
+        # a list or tuple keeps its Python items (dtype=object): a plain asarray would turn
+        # a mix of integers and floats into float64 and round the integers
+        x, y = (np.asarray(v) if _is_array(v) else np.asarray(v, dtype=object) for v in (a, b))
     except (TypeError, ValueError):
         return False
     if x.shape != y.shape:
         return False
+    if x.dtype.kind == "O" or y.dtype.kind == "O":
+        # a sequence or an object array: element by element by the scalar rules of _same
+        return all(_same(u, v, tol) for u, v in zip(x.ravel().tolist(), y.ravel().tolist()))
     kinds = x.dtype.kind + y.dtype.kind
     if kinds == "ff":
         both_nan = np.isnan(x) & np.isnan(y)
@@ -253,9 +258,15 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
     - an integer and a float are equal when the float is finite and the exact
       difference (no rounding of the integer) is at most ``tol``.
 
+    Only real numbers follow these rules. Another :class:`numbers.Number`,
+    such as :class:`decimal.Decimal` or :class:`complex`, is equal only to a
+    value of the same type, by exact ``==``; ``tol`` does not apply to it.
+
     Bools are equal only to bools; a bool never equals a number. Arrays are
     equal when their shapes match and every element is equal by the same
-    rules (integer arrays element by element as integers). Lists, tuples and dicts are
+    rules (integer arrays element by element as integers). An array compared
+    with a list or tuple, or an object array, is compared element by element
+    with the Python items, so an integer in the list is never rounded. Lists, tuples and dicts are
     equal when both have the same type, the same length or keys, and equal
     items by these rules, at any depth. A value whose comparison has no single
     truth value differs.

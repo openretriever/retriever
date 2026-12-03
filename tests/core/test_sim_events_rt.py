@@ -229,7 +229,7 @@ def test_lists_tuples_and_dicts_holding_arrays_compare_item_by_item():
 
 
 def test_integer_payloads_compare_exactly_and_floats_within_tolerance():
-    big = 2**53                                                 # the first integer a float cannot follow
+    big = 2**53                                                 # big + 1 is the first integer a float cannot hold
     assert list(payload_diff({"id": big}, {"id": big + 1}, ("id",))) == ["id"]
     assert payload_diff({"id": big + 1}, {"id": big + 1}, ("id",)) == {}
     assert list(payload_diff({"id": 5}, {"id": 6}, ("id",), tol=2.0)) == ["id"]    # tol is for floats only
@@ -257,4 +257,22 @@ def test_integer_array_payloads_compare_exactly():
     assert list(payload_diff({"v": a}, {"v": a.astype(float)}, ("v",))) == ["v"]     # big + 1 is rounded in a float
     assert payload_diff({"v": np.array([1, 2])}, {"v": np.array([1.0, 2.0 + 1e-9])}, ("v",), tol=1e-6) == {}
     pairs = pair_events([(1.0, {"v": a})], [(1.0, {"v": np.array([big, big, 7])})], Rule(fields=("v",)))
+    assert statuses(pairs) == [DIFFER]
+
+
+def test_array_and_mixed_sequence_keep_integer_precision():
+    np = pytest.importorskip("numpy")
+    big = 2**53
+    f = np.array([float(big), 0.5])
+    assert list(payload_diff({"x": [big + 1, 0.5]}, {"x": f}, ("x",))) == ["x"]       # list vs array
+    assert list(payload_diff({"x": f}, {"x": (big + 1, 0.5)}, ("x",))) == ["x"]       # array vs tuple
+    assert payload_diff({"x": [big + 1, 0.5]}, {"x": f}, ("x",), tol=1.0) == {}
+    assert payload_diff({"x": [big, 0.5]}, {"x": f}, ("x",)) == {}                    # equal mixed list
+    assert payload_diff({"x": [[1, 0.5], [2, 3]]}, {"x": np.array([[1.0, 0.5], [2.0, 3.0]])}, ("x",)) == {}
+    assert list(payload_diff({"x": [1, 0.5]}, {"x": np.array([1.0, 0.5, 2.0])}, ("x",))) == ["x"]   # shape
+    obj = np.array([big + 1, 0.5], dtype=object)
+    assert list(payload_diff({"x": obj}, {"x": f}, ("x",))) == ["x"]                  # object array
+    assert payload_diff({"x": obj}, {"x": obj.copy()}, ("x",)) == {}
+    assert list(payload_diff({"x": [True, 0.5]}, {"x": np.array([1.0, 0.5])}, ("x",))) == ["x"]   # bool item
+    pairs = pair_events([(1.0, {"x": [big + 1, 0.5]})], [(1.0, {"x": f})], Rule(fields=("x",)))
     assert statuses(pairs) == [DIFFER]
