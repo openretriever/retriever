@@ -947,6 +947,54 @@ def test_units_that_numpy_dtype_equality_joins_are_kept_apart(monkeypatch):
             assert path(a, np.array(b))[1]
 
 
+def test_numpy_dtype_equality_from_a_multiple_below_1000_holds_only_for_that_unit_or_its_length():
+    """The fast path matches the first leaf's unit by numpy's ``u == v`` alone when ``u``'s multiple is below 1000."""
+    fine = {"W": 604800 * 10**18, "D": 86400 * 10**18, "h": 3600 * 10**18, "m": 60 * 10**18, "s": 10**18,
+            "ms": 10**15, "us": 10**12, "ns": 10**9, "ps": 10**6, "fs": 10**3, "as": 1}
+    for kind in "Mm":
+        for ub in UNITS:
+            for un in (1, 2, 3, 7, 10, 60, 999):
+                u = np.dtype(f"{kind}8[{un}{ub}]")
+                nums = {max(1, un * 1000**k + d) for k in range(4) for d in (-1, 0, 1)}
+                nums |= {max(1, un // 1000**k + d) for k in range(4) for d in (-1, 0, 1)}
+                nums = {vn for vn in nums if vn < 2**31}          # numpy keeps a multiple in 32 bits
+                for vb in UNITS:
+                    for vn in nums:
+                        v = np.dtype(f"{kind}8[{vn}{vb}]")
+                        if (ub, un) == (vb, vn):
+                            assert u == v
+                        elif u == v:                    # numpy's join: only units of one length
+                            assert ub in fine and vb in fine and fine[ub] * un == fine[vb] * vn, (u, v)
+
+
+def test_nat_without_a_unit_among_times_in_a_unit_takes_the_fast_path(monkeypatch):
+    path = _path(monkeypatch)
+    nat = generic_time(lambda: np.datetime64("NaT"))
+    tnat = generic_time(lambda: np.timedelta64("NaT"))
+    if nat is None or tnat is None:
+        pytest.skip("this numpy no longer builds NaT without a unit")
+    s = np.arange(100).astype("M8[s]")
+    for at in (0, 7, 99):
+        x = list(s)
+        x[at] = nat
+        assert path(x, s) == (False, True) and path(x, list(s)) == (False, True) and path(x, list(x)) == (False, True)
+        y = s.copy()
+        y[at] = np.datetime64("NaT", "s")
+        assert path(x, y) == (False, True)                     # NaT equals nothing, in any unit or none
+        mixed = [v if k % 2 else v.astype("M8[ms]") for k, v in enumerate(x)]
+        mixed[at] = nat
+        assert path(mixed, s) == (False, True) and path(mixed, y) == (False, True)
+    td = list(np.arange(100).astype("m8[us]"))
+    td[3] = tnat
+    assert path(td, np.arange(100).astype("m8[us]")) == (False, True)
+    assert path([nat, nat], s[:2]) == (False, True) and path([nat], [nat]) == (False, True)
+    assert path(np.array([nat, nat]), s[:2]) == (False, True)  # an array of NaTs without a unit
+    five = generic_time(lambda: np.timedelta64(5))
+    if five is not None:                                       # a count without a unit is not a NaT: kept apart
+        assert path([five, tnat], [five, tnat])[0] is False
+        assert path([five, np.timedelta64(1, "s")], [five, np.timedelta64(1, "s")]) == (True, True)
+
+
 def _in_unit(v, unit):
     """``v`` cast to ``unit`` by numpy (which may wrap), or ``v`` when numpy refuses the cast."""
     with warnings.catch_warnings():

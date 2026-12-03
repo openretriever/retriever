@@ -38,7 +38,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import chain, compress, repeat
+from itertools import chain, compress
 import math
 import operator
 import sys
@@ -707,24 +707,8 @@ def _leaf_dtype(leaves: set, np: Any) -> Any:
     return None
 
 
-def _in_unit(unit: Any, items: Sequence, np: Any) -> Any:
-    """Which of the datetime64 (or timedelta64) scalars ``items`` have the unit ``unit``: a bool array.
-
-    numpy's dtype ``==`` alone is not enough. numpy 1.26 to 2.5 also give
-    ``M8[2001ms] == M8[2s]``: ``a == b`` holds for a unit ``a`` whose
-    multiple is 1000 (or 10**6, 10**9) times that of ``b`` by integer
-    division and whose base is one (two, three) steps finer, in that
-    direction only, so a unit with the multiple 1 is never such an ``a``.
-    For a ``unit`` with another multiple the other direction is checked too;
-    both directions hold only for one unit. Later numpy gives
-    ``==`` (both ways) for units of exactly one length; a count, read as
-    stored (see :class:`_Units`), then means the same time in either unit.
-    """
-    n = len(items)
-    same = np.fromiter(map(unit.__eq__, map(_DTYPE, items)), bool, n)
-    if np.datetime_data(unit)[1] != 1:
-        same &= np.fromiter(map(operator.eq, map(_DTYPE, items), repeat(unit)), bool, n)
-    return same
+_JOIN_FROM = 1000                     # numpy's dtype == can join a time unit to another only from this multiple up
+_UNIT_CHUNK = 4096                    # list leaves read per step when their units are told apart (see _Units.of)
 
 
 class _Units(NamedTuple):
@@ -745,33 +729,74 @@ class _Units(NamedTuple):
 
     @classmethod
     def of(cls, flat: Sequence, shape: tuple, np: Any) -> Optional["_Units"]:
-        """The leaves ``flat``; None for more than 16 units, or scalars that do not store 8 bytes each."""
+        """The leaves ``flat``; None for more than 16 units, or scalars that do not store 8 bytes each.
+
+        The unit of the first leaf (or, when that is a NaT without a unit, of
+        the last or middle leaf) is matched with numpy's dtype ``==``, one
+        pass. That alone is not exact in general: numpy 1.26 to 2.5 give
+        ``u == v`` also when ``u``'s base is ``k`` (1 to 3) steps finer than
+        ``v``'s and ``u``'s multiple divided by ``v``'s, rounded down, is
+        ``1000**k`` (so ``M8[2001ms] == M8[2s]``, in that order only). A
+        ``u`` with a multiple below 1000 is never such a ``u``, so ``u == v``
+        then holds only for ``v == u`` exactly; later numpy gives ``==`` for
+        units of exactly one length, and a count read as stored then means
+        the same time in either unit. Leaves when that unit has a larger
+        multiple, and every leaf in another unit, are matched by
+        ``np.datetime_data`` instead: exact, one pass, and stopped at the
+        17th unit. A NaT without a unit equals nothing, as a NaT in any unit
+        does (:func:`_numpy_scalar_form`), so such NaTs are read as NaTs of
+        a unit that the other leaves have.
+        """
         n = len(flat)
         raw = b"".join(flat)                          # each scalar's stored count (native byte order)
         if len(raw) != 8 * n:
             return None
         counts = np.frombuffer(raw, dtype=np.int64)
-        codes = np.zeros(n, dtype=np.intp)
         unit = flat[0].dtype
-        if all(map(unit.__eq__, map(_DTYPE, flat))) and (
-                np.datetime_data(unit)[1] == 1 or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
-            return cls(shape, codes, counts, [unit])  # one unit, the common case: checked as _in_unit checks
-        units: list = []
-        items, idx = flat, np.arange(n)               # the leaves without a unit yet, and their positions
-        while True:
-            unit = items[0].dtype
-            mine = _in_unit(unit, items, np)
-            if not mine[0]:                           # the unit of its own scalar: always in it
-                return None
-            codes[idx[mine]] = len(units)
-            units.append(unit)
-            left = ~mine
-            if not left.any():
-                return cls(shape, codes, counts, units)
-            if len(units) == 16:
-                return None
-            idx = idx[left]
-            items = list(compress(items, left.tolist()))
+        if np.datetime_data(unit)[0] == "generic":    # a NaT without a unit, most likely: probe another leaf
+            unit = next((u for u in (flat[-1].dtype, flat[n // 2].dtype) if np.datetime_data(u)[0] != "generic"), unit)
+        items, rest, units = flat, None, []           # leaves whose unit is still to be found, and where they are
+        if np.datetime_data(unit)[1] < _JOIN_FROM:
+            if all(map(unit.__eq__, map(_DTYPE, flat))):     # one unit, the common case: one pass
+                return cls(shape, np.zeros(n, dtype=np.intp), counts, [unit])
+            other = ~np.fromiter(map(unit.__eq__, map(_DTYPE, flat)), bool, n)
+            units, rest = [unit], np.flatnonzero(other)
+            items = list(compress(flat, other.tolist()))
+        found: dict = {}                              # np.datetime_data of a unit -> its index in units
+        keys: list = []
+        for start in range(0, len(items), _UNIT_CHUNK):
+            part = list(map(np.datetime_data, map(_DTYPE, items[start:start + _UNIT_CHUNK])))
+            for key in dict.fromkeys(part):
+                if key not in found:
+                    if len(units) == 16:
+                        return None
+                    found[key] = len(units)
+                    units.append(items[start + part.index(key)].dtype)
+            keys += part
+        found_codes = np.fromiter(map(found.__getitem__, keys), np.intp, len(keys))
+        if rest is None:
+            codes = found_codes
+        else:
+            codes = np.zeros(n, dtype=np.intp)
+            codes[rest] = found_codes
+        return cls._nat_units_dropped(shape, codes, counts, units, np)
+
+    @classmethod
+    def _nat_units_dropped(cls, shape: tuple, codes: Any, counts: Any, units: list, np: Any) -> "_Units":
+        """The leaves with the generic unit read in the first other unit when every one of them is NaT."""
+        generic = [i for i, u in enumerate(units) if np.datetime_data(u)[0] == "generic"]
+        if not generic or len(generic) == len(units):
+            return cls(shape, codes, counts, units)
+        keep = np.ones(len(units), dtype=bool)
+        target = next(i for i in range(len(units)) if i not in generic)
+        for g in generic:
+            at = codes == g
+            if bool((counts[at] == _NAT).all()):      # NaTs only: each equals nothing, in any unit
+                codes[at] = target
+                keep[g] = False
+        if keep.all():
+            return cls(shape, codes, counts, units)
+        return cls(shape, (np.cumsum(keep) - 1)[codes], counts, [u for u, k in zip(units, keep, strict=True) if k])
 
 
 def _units_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
@@ -1072,7 +1097,7 @@ def _fast_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
         return _floats_close(x, y, tol, np)
     if group in "Mm":
         if np.datetime_data(x.dtype) != np.datetime_data(y.dtype):
-            return _times_equal(x, y, np)             # two units (numpy's dtype == can join two: see _in_unit)
+            return _times_equal(x, y, np)             # two units (numpy's dtype == can join two: see _Units.of)
         xi, yi = x.view(np.int64), y.view(np.int64)   # native byte order (see _fast_array)
         return bool(np.all((xi == yi) & (xi != _NAT)))     # NaT equals nothing
     return bool(np.array_equal(x, y))                 # bools, complex numbers, strings, bytes: exact ==
@@ -1141,14 +1166,16 @@ def _times_equal(x: Any, y: Any, np: Any) -> Optional[bool]:
     unit they are first turned into days by the calendar. A timedelta64 in
     years or months equals only one in the same calendar unit (in whole years
     or months); against any other duration every element differs. NaT equals
-    nothing. None (the exact comparison decides) for a calendar count beyond
-    ``2**54`` against a unit of fixed length, or a generic unit.
+    nothing, also a NaT without a unit: a side in the generic unit that holds
+    only NaTs differs. None (the exact comparison decides) for a calendar
+    count beyond ``2**54`` against a unit of fixed length, or another value
+    in a generic unit.
     """
     (ux, mx), (uy, my) = np.datetime_data(x.dtype), np.datetime_data(y.dtype)
-    if ux == "generic" or uy == "generic":
-        return None
     cx, cy = x.view(np.int64), y.view(np.int64)
     nx, ny = cx == _NAT, cy == _NAT
+    if ux == "generic" or uy == "generic":
+        return False if (ux == "generic" and nx.all()) or (uy == "generic" and ny.all()) else None
     calendar = ("Y", "M")
     if x.dtype.kind == "m":
         if ux in calendar or uy in calendar:

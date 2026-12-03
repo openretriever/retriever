@@ -42,6 +42,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from fractions import Fraction
+from itertools import islice
 import math
 from numbers import Integral, Rational, Real
 import operator
@@ -68,6 +69,7 @@ _EXACT_FLOATS = frozenset({float, np.float64, np.float32, np.float16}      # flo
 _INT_EXACT = 2.0 ** 53                            # a float64 below this size holds an integer exactly
 _NARROW_FLOATS = (np.float32, np.float16)
 _DTYPE = operator.attrgetter("dtype")
+_STEP = 4096                                      # items checked per step where a check may stop early
 
 
 def _shown(x: Any, text: Any = repr) -> str:
@@ -198,9 +200,13 @@ def _stacked_reals(arrays: Any) -> Optional[np.ndarray]:
     up to 64 bits as float64, other numbers in their native type (native
     byte order).
     """
-    d0 = arrays[0].dtype
-    if d0.kind not in "iuf" or operator.countOf(map(_DTYPE, arrays), d0) != len(arrays):
+    d0, n = arrays[0].dtype, len(arrays)
+    if d0.kind not in "iuf" or arrays[-1].dtype != d0:
         return None
+    dtypes = map(_DTYPE, arrays)
+    for start in range(0, n, _STEP):                  # stops at the first step that holds another dtype
+        if operator.countOf(islice(dtypes, _STEP), d0) != min(_STEP, n - start):
+            return None
     try:
         arr = np.array(arrays, dtype=d0)              # every item has this dtype: nothing is cast
     except (TypeError, ValueError):                   # arrays of several shapes
@@ -232,9 +238,9 @@ def _list_reals(name: str, values: Any, noun: str, shape: Optional[tuple] = None
     if any(map(_is_container, types)):
         if all(isinstance(v, np.ndarray) and v.ndim == 0 for v in values if _is_container(type(v))):
             scalars = [v[()] if isinstance(v, np.ndarray) else v for v in values]
-            left = {type(v).__name__ for v in scalars if isinstance(v, np.ndarray)}    # a masked element stays one
-            if left:
-                raise ValueError(f"{name} must be {noun}, got {', '.join(sorted(left))}")
+            left = sorted(t.__name__ for t in set(map(type, scalars)) if issubclass(t, np.ndarray))
+            if left:                                  # a masked element stays an array
+                raise ValueError(f"{name} must be {noun}, got {', '.join(left)}")
             return _list_reals(name, scalars, noun, shape, floats)
         _check_types(name, _leaf_types(values, types), noun)    # a bool at any depth raises
         try:
