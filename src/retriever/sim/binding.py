@@ -1,0 +1,681 @@
+"""Simulator values bound as Retriever streams: :class:`Binding`.
+
+A binding maps *series paths* to leaf streams. A program reads a binding only
+through named accessors, so the same program runs on an in-memory series dict
+(:meth:`Binding.from_series`) and on a :class:`~retriever.storage.Storage`
+(:meth:`Binding.from_storage`)::
+
+    sim = Binding.from_series(times, {"joint/lid/q": q, "body/box/pose": pose})
+    sim = Binding.from_storage(store)                 # columns "joint.lid.q", "body.box.pose", ...
+
+    lifted = sim.joint("lid").q > 0.5                 # a Behavior on the binding's schedule
+    above = pos(sim.body("box").pose)[2] > 0.1
+
+Accessors and their series paths (``/`` for :meth:`~Binding.from_series`;
+:meth:`~Binding.from_storage` uses the storage's dotted column names):
+
+| Accessor | Series path |
+|---|---|
+| ``sim.device(name).<key>`` | ``device/<name>/<key>`` |
+| ``sim.device(name).items(key, names, field=None, default=None)`` | ``device/<name>/<key>``, one dict per time |
+| ``sim.device(name).events(kind, optional=False)`` | ``events/<name>/<kind>`` |
+| ``sim.events(devices=None, kinds=None, optional=False)`` | every ``events/...`` path, merged |
+| ``sim.object(name).pose`` | ``object/<name>/pose`` |
+| ``sim.body(name).pose`` / ``.vel`` | ``body/<name>/pose``, ``body/<name>/vel`` |
+| ``sim.lot(name).<key>`` (a group of particles) | ``lot/<name>/<key>`` |
+| ``sim.joint(name).q`` / ``.qd`` | ``joint/<name>/q``, ``joint/<name>/qd`` |
+| ``sim.contact(a, b).force`` | ``contact/<a>|<b>/force`` |
+| ``sim.observer(name).<key>`` | ``observer/<name>/<key>`` |
+| ``sim.reduced(name)`` | ``reduced/<name>`` (no key) |
+
+A name or key that the binding does not have raises :class:`UnknownName` at
+once, with the valid names of that kind.
+
+Values. A series is an array with a leading time axis (one entry per time), a
+:class:`Sparse` ``(rows, values)`` for a value recorded only at some rows
+(missing at the other rows), a scalar or :class:`Constant` for a constant, or a
+list of ``(time, payload)`` pairs for events. Every leaf reads its values from
+a storage column, so the missing-value rule is the one of
+:meth:`Storage.behavior <retriever.storage.Storage.behavior>`: NaN in a float
+array and null (masked) elements are missing. A pose is a 7-vector
+``(px, py, pz, qx, qy, qz, qw)`` (scalar-last quaternion); a velocity is a
+6-vector ``(vx, vy, vz, wx, wy, wz)`` (linear first). :func:`pos`,
+:func:`quat`, :func:`lin` and :func:`ang` take their parts.
+
+Device state keyed by item. A device key whose value at each time is a dict
+keyed by an item name (optionally a dict of fields per item) is read with
+:meth:`Group.items`: the signal has a leading item axis in the order of
+``names``. An absent item (or field) gives ``default`` (``None``: missing); a
+``None`` value is missing; a time with no dict makes every item missing.
+
+Event logs. ``events(kind)`` raises :class:`UnknownName` when the kind never
+fired; with ``optional=True`` it gives an empty stream (the device must
+exist). ``sim.events(...)`` merges several devices and kinds into one stream of
+``(time, LogEvent(device, kind, payload))`` in emit order: by time, then by the
+recorded order (``event_order``), else by the order of the event paths in the
+series dict and the order within each list.
+
+One evaluation schedule. ``on`` chooses the times at which every leaf of the
+binding is scheduled, that is, when memory operations (``held_for``,
+``latch``, ...) sample: ``"rows"`` (every time), ``"frames"`` (the rows that
+hold sparse values) or a sorted array of times. Values do not depend on
+``on``: the value at time ``t`` is the entry of the last row at or before
+``t`` (missing for a sparse value if that row has none).
+
+Sources. Every leaf records its series path in ``expr.params["source"]``
+(:meth:`Group.items` also records ``items`` and ``field``; a sparse leaf
+records ``sparse=True``), and an event list (:class:`Events`) has
+``.source``. :func:`retriever.storage.sources` lists the paths an expression
+reads; :meth:`Binding.reads_frames` tells whether it reads a sparse value.
+A kind listed in ``unavailable`` binds every path of that kind to an input
+that raises :class:`InputNotAvailable` when it is sampled.
+
+The binding needs numpy.
+"""
+
+from __future__ import annotations
+
+from types import MappingProxyType
+from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
+
+import numpy as np
+
+import retriever
+from retriever.flow.types import Behavior, StreamExpr, TimedBuffer
+from retriever.storage import Storage
+
+__all__ = [
+    "Binding",
+    "Constant",
+    "Events",
+    "Group",
+    "InputNotAvailable",
+    "KINDS",
+    "KEYLESS",
+    "LogEvent",
+    "Sparse",
+    "UnknownName",
+    "ang",
+    "lin",
+    "pos",
+    "quat",
+]
+
+
+# -- pose and velocity parts ---------------------------------------------------
+
+
+def pos(pose: Any) -> Any:
+    """Position ``(px, py, pz)`` of a pose 7-vector."""
+    return pose[0:3]
+
+
+def quat(pose: Any) -> Any:
+    """Quaternion ``(qx, qy, qz, qw)``, scalar last, of a pose 7-vector."""
+    return pose[3:7]
+
+
+def lin(vel: Any) -> Any:
+    """Linear velocity ``(vx, vy, vz)`` of a velocity 6-vector."""
+    return vel[0:3]
+
+
+def ang(vel: Any) -> Any:
+    """Angular velocity ``(wx, wy, wz)`` of a velocity 6-vector."""
+    return vel[3:6]
+
+
+# -- errors and series entries ---------------------------------------------------
+
+
+class UnknownName(KeyError, AttributeError):
+    """A name that the binding does not have. The message lists the valid names."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+
+class InputNotAvailable(LookupError):
+    """A value that this binding does not contain (for example a kind listed as unavailable)."""
+
+
+class Sparse(NamedTuple):
+    """A value recorded only at some rows: ``values[k]`` belongs to row ``rows[k]``."""
+
+    rows: Any
+    values: Any
+
+
+class Constant(NamedTuple):
+    """A constant series entry (an array or dict too): the same value at every time."""
+
+    value: Any
+
+
+class LogEvent(NamedTuple):
+    """One entry of a merged event log (:meth:`Binding.events`)."""
+
+    device: str
+    kind: str
+    payload: Any
+
+
+class Events(TimedBuffer):
+    """An event list (``TimedBuffer``) that records where its events come from.
+
+    ``source`` is the event path (``events/<device>/<kind>``), or a tuple of
+    paths for a merged log. ``map`` and ``filter`` keep the source; the events
+    themselves are unchanged.
+    """
+
+    def __init__(self, data: Any = None, source: Any = None) -> None:
+        super().__init__(data)
+        object.__setattr__(self, "source", source)
+
+    def map(self, fn: Any) -> "Events":  # type: ignore[override]
+        return Events(super().map(fn), self.source)
+
+    def filter(self, pred: Any) -> "Events":  # type: ignore[override]
+        return Events(super().filter(pred), self.source)
+
+
+KINDS = ("device", "events", "object", "body", "lot", "joint", "contact", "observer", "reduced")
+"""Series path kinds. A path is ``<kind>/<name>/<key>``; a kind in :data:`KEYLESS` has no key."""
+
+KEYLESS = ("reduced",)
+"""Kinds whose path is ``<kind>/<name>`` (one value per name, no key)."""
+
+_ABSENT = object()
+
+
+# -- helpers -----------------------------------------------------------------------
+
+
+def _sourced(value: Behavior, source: str, **extra: Any) -> Behavior:
+    """``value`` with ``source`` (and ``extra``) recorded in its expression's params.
+
+    The sample function and the schedule object are kept, so values and
+    schedules do not change; so are the operation, the operands, ``dtype``
+    and ``shape``.
+    """
+    e = value.expr
+    params = dict(e.params) if e is not None else {}
+    params.update(source=source, **extra)
+    expr = StreamExpr(e.op if e is not None else "input", e.operands if e is not None else (),
+                      MappingProxyType(params), dtype=value.dtype, shape=value.shape)
+    return Behavior(value.sample, schedule=value.schedule, expr=expr, dtype=value.dtype, shape=value.shape)
+
+
+def _item_value(entry: Any, name: str, field: Optional[str], default: Any) -> Any:
+    value = entry.get(name, _ABSENT)
+    if field is not None and value is not _ABSENT:
+        value = value.get(field, _ABSENT) if isinstance(value, dict) else _ABSENT
+    return default if value is _ABSENT else value
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_))
+
+
+def _item_array(rows: list) -> Any:
+    """Per-time lists of item values as one array ``[times, items, ...]``; ``None`` is masked.
+
+    Bools give a bool array, numbers (and equal-shape numeric lists) a float
+    array, anything else an object array with ``None`` kept.
+    """
+    present = [v for row in rows for v in row if v is not None]
+    n = len(rows[0]) if rows else 0
+    if not present:
+        return np.ma.masked_all((len(rows), n))
+    missing = np.array([[v is None for v in row] for row in rows], dtype=bool).reshape(len(rows), n)
+    if all(isinstance(v, (bool, np.bool_)) for v in present):
+        data = np.array([[bool(v) if v is not None else False for v in row] for row in rows], dtype=bool)
+        return np.ma.array(data, mask=missing) if missing.any() else data
+    shape = np.shape(present[0])
+    numeric = all(_is_number(v) for v in present) or (
+        shape != () and all(np.shape(v) == shape for v in present)
+        and all(np.asarray(v).dtype.kind in "biuf" for v in present))
+    if numeric:
+        blank = np.full(shape, np.nan)
+        data = np.array([[blank if v is None else np.asarray(v, dtype=float) for v in row] for row in rows],
+                        dtype=float).reshape((len(rows), n) + shape)
+        return _values(data)
+    data = np.empty((len(rows), n), dtype=object)
+    for k, row in enumerate(rows):
+        for i, v in enumerate(row):
+            data[k, i] = v
+    return data
+
+
+def _values(array: Any) -> Any:
+    """Series values: NaN in a float array becomes masked; a masked array keeps its mask."""
+    if isinstance(array, np.ma.MaskedArray):
+        return np.ma.masked_invalid(array) if array.dtype.kind == "f" else array
+    array = np.asarray(array)
+    if array.dtype.kind == "f" and np.isnan(array).any():
+        return np.ma.masked_invalid(array)
+    return array
+
+
+def _is_constant(entry: Any) -> bool:
+    """A constant series entry (scalar, :class:`Constant`, or a non-series value such as a dict)."""
+    return isinstance(entry, Constant) or not isinstance(entry, (Sparse, list, tuple, np.ndarray))
+
+
+def _check_name(name: str, valid: Any, what: str) -> None:
+    if name not in valid:
+        raise UnknownName(f"unknown {what} {name!r} in this binding. Valid names: {sorted(valid)}")
+
+
+def _readonly_times(times: Any) -> Any:
+    t = np.asarray(times, dtype=float).view()
+    t.flags.writeable = False
+    return t
+
+
+def _column(times: Any, path: str, values: Any) -> Behavior:
+    """The sampled leaf of one column: ``Storage.behavior`` over ``times`` (records ``source``).
+
+    A series path always holds a separator, so it never clashes with the time column ``"time"``.
+    """
+    return Storage.from_numpy(times, {path: values}, time="time").behavior(path)
+
+
+def reads_sparse(value: Any) -> bool:
+    """True when ``value`` reads a leaf marked ``sparse`` (it walks ``expr.operands``)."""
+    seen: set = set()
+    todo = [value]
+    while todo:
+        b = todo.pop()
+        if id(b) in seen:
+            continue
+        seen.add(id(b))
+        e = getattr(b, "expr", None)
+        if e is None:
+            continue
+        if e.params.get("sparse") is True:
+            return True
+        todo.extend(e.operands)
+    return False
+
+
+# -- binding -----------------------------------------------------------------------
+
+
+class Group:
+    """The values of one named thing (a device, body, lot, ...): ``group.<key>`` or ``group[key]``."""
+
+    def __init__(self, sim: "Binding", kind: str, name: str, keys: Any) -> None:
+        self._sim, self._kind, self._name, self._keys = sim, kind, name, keys
+
+    @property
+    def keys(self) -> list:
+        return sorted(self._keys)
+
+    def __getitem__(self, key: str) -> Behavior:
+        if self._keys is not None:
+            _check_name(key, self._keys, f"key of {self._kind} {self._name!r}")
+        return self._sim._signal(self._sim._join(self._kind, self._name, key))
+
+    def __getattr__(self, key: str) -> Behavior:
+        if key.startswith("_"):
+            raise AttributeError(key)
+        return self[key]
+
+    def items(self, key: str, names: Iterable[str], field: Optional[str] = None, default: Any = None) -> Behavior:
+        """A per-item value as a signal with a leading item axis, in the order of ``names``.
+
+        ``key`` names a value whose entry at each time is a dict keyed by item
+        name. With ``field``, each item's value is itself a dict and ``field``
+        is read from it. An absent item (or field) gives ``default``
+        (``None``: missing); a ``None`` value is missing; a time with no dict
+        makes every item missing.
+        """
+        if self._keys is not None:
+            _check_name(key, self._keys, f"key of {self._kind} {self._name!r}")
+        return self._sim._items(self._sim._join(self._kind, self._name, key), tuple(names), field, default)
+
+    def events(self, kind: str, optional: bool = False) -> Events:
+        """The events of this kind as ``(time, payload)`` pairs, in time order (devices only).
+
+        A kind that never fired raises :class:`UnknownName`; with
+        ``optional=True`` it gives an empty stream.
+        """
+        events = self._sim._tree.get("events", {}).get(self._name, {})
+        source = self._sim._join("events", self._name, kind)
+        if optional and kind not in events:
+            return Events([], source)
+        _check_name(kind, events, f"event kind of {self._name!r}")
+        return Events(events[kind], source)
+
+
+class Binding:
+    """Simulator values as leaf streams on one evaluation schedule (see the module text).
+
+    ``times`` is the sorted row clock and ``series`` maps paths to entries.
+    ``frame_rows`` are the rows that hold sparse values (default: the union of
+    the :class:`Sparse` rows). ``unavailable`` lists kinds whose values this
+    binding lacks. ``event_order`` gives, per event path, the recorded index of
+    each event (for merging). ``body_roster`` names every body of the scene,
+    also those not in ``series``. ``reset_time`` is the episode origin
+    (default: the first row). ``sep`` separates the parts of a path.
+    """
+
+    def __init__(self, times: Any, series: Mapping[str, Any], on: Any = "rows", *,
+                 frame_rows: Any = None, unavailable: Sequence[str] = (),
+                 event_order: Optional[Mapping[str, Sequence[int]]] = None,
+                 body_roster: Any = None, reset_time: Optional[float] = None, sep: str = "/") -> None:
+        self.rows = np.asarray(times, dtype=float)
+        if self.rows.ndim != 1 or (self.rows.size > 1 and not np.all(self.rows[1:] >= self.rows[:-1])):
+            raise ValueError("times must be a sorted 1-D array")
+        self.sep = sep
+        self.body_roster = None if body_roster is None else frozenset(body_roster)
+        self._reset_time = reset_time
+        self._times = _readonly_times(self.rows)
+        self._series = dict(series)
+        self._tree: dict = {}
+        for path, entry in self._series.items():
+            kind, name, key = self._split(path)
+            self._tree.setdefault(kind, {}).setdefault(name, {})[key] = entry
+            if isinstance(entry, Sparse):
+                if len(entry.rows) != len(entry.values):
+                    raise ValueError(f"{path}: {len(entry.values)} values for {len(entry.rows)} rows")
+            elif kind != "events" and not _is_constant(entry) and len(entry) != len(self.rows):
+                raise ValueError(f"{path}: leading length {len(entry)}, expected {len(self.rows)} (one per time)")
+        if frame_rows is None:
+            sparse = [np.asarray(e.rows) for e in self._series.values() if isinstance(e, Sparse)]
+            frame_rows = np.unique(np.concatenate(sparse)) if sparse else None
+        self.frame_rows = None if frame_rows is None else np.asarray(frame_rows, dtype=np.int64)
+        self.frames = None if self.frame_rows is None else self.rows[self.frame_rows]
+        """Times of the rows that hold sparse values."""
+        self._unavailable = tuple(unavailable)
+        self.on = on if isinstance(on, str) else "times"
+        self.schedule = self._schedule_times(on)
+        """The evaluation schedule: the times at which every leaf of this binding is scheduled."""
+        self._clock = retriever.stream(np.zeros(len(self.schedule)), times=self.schedule, kind="behavior")
+        self._signals: dict = {}
+        self._store: Optional[Storage] = None
+        if event_order is None:                    # dict order of the event paths, then list order
+            event_order, seq = {}, 0
+            for path, entry in self._series.items():
+                if self._split(path)[0] == "events":
+                    event_order[path] = list(range(seq, seq + len(entry)))
+                    seq += len(entry)
+        self._event_order = dict(event_order)
+
+    # Construction ------------------------------------------------------------------
+
+    @classmethod
+    def from_series(cls, times: Any, series: Mapping[str, Any], on: Any = "rows", **options: Any) -> "Binding":
+        """An in-memory binding: ``series`` maps ``/`` paths to entries over ``times``."""
+        return cls(times, series, on, **options)
+
+    @classmethod
+    def from_storage(cls, store: Storage, on: Any = "rows", *, frame_rows: Any = None,
+                     sparse: Iterable[str] = (), events: Optional[Mapping[str, Any]] = None,
+                     constants: Optional[Mapping[str, Any]] = None, **options: Any) -> "Binding":
+        """A binding over the columns of ``store``, whose names are dotted paths.
+
+        Every column except the time column is one series path
+        (``device.<name>.<key>``, ``body.<name>.pose``, ...). A column named in
+        ``sparse`` holds values only at ``frame_rows`` (the other rows are
+        missing). ``events`` maps ``events.<device>.<kind>`` paths to
+        ``(time, payload)`` lists, and ``constants`` maps paths to constant
+        values. Each leaf's ``expr.params["source"]`` is its column name.
+        """
+        sparse = set(sparse)
+        if sparse and frame_rows is None:
+            raise ValueError("from_storage: sparse columns need frame_rows")
+        rows = None if frame_rows is None else np.asarray(frame_rows, dtype=np.int64)
+        series: dict = {}
+        for name in store.names:
+            if name == store.time_name:
+                continue
+            values = store.column(name).numpy()
+            series[name] = Sparse(rows, values[rows]) if name in sparse else values
+        missing = sparse - set(series)
+        if missing:
+            raise KeyError(f"from_storage: no columns {sorted(missing)}")
+        series.update({k: Constant(v) for k, v in (constants or {}).items()})
+        series.update(events or {})
+        binding = cls(store.times, series, on, frame_rows=rows, sep=".", **options)
+        binding._store = store
+        return binding
+
+    # Paths and schedule ---------------------------------------------------------------
+
+    def _split(self, path: str) -> tuple:
+        """``kind<sep>name<sep>key`` (a name may contain ``sep``); a keyless kind has key ``""``."""
+        kind, _, rest = path.partition(self.sep)
+        if kind not in KINDS or not rest:
+            raise ValueError(f"series path {path!r}: expected <kind>{self.sep}<name>{self.sep}<key> "
+                             f"with kind in {KINDS}")
+        if kind in KEYLESS:
+            return kind, rest, ""
+        name, _, key = rest.rpartition(self.sep)
+        if not name or not key:
+            raise ValueError(f"series path {path!r}: expected {kind}{self.sep}<name>{self.sep}<key>")
+        return kind, name, key
+
+    def _join(self, kind: str, name: str, key: str = "") -> str:
+        return self.sep.join((kind, name)) if kind in KEYLESS else self.sep.join((kind, name, key))
+
+    def _schedule_times(self, on: Any) -> Any:
+        if isinstance(on, str):
+            if on == "rows":
+                return self.rows
+            if on == "frames":
+                if self.frames is None:
+                    raise InputNotAvailable("on='frames' needs values recorded at frames (sparse values)")
+                return self.frames
+            raise ValueError(f"on must be 'rows', 'frames' or an array of times (got {on!r})")
+        times = np.asarray(on, dtype=float)
+        if times.ndim != 1 or (times.size > 1 and not np.all(times[1:] >= times[:-1])):
+            raise ValueError("on: an array of times must be 1-D and sorted")
+        return times
+
+    # Episode origin --------------------------------------------------------------------
+
+    def reset_reference(self) -> tuple:
+        """The episode origin and the evidence for it: ``(time, text)``."""
+        if self._reset_time is not None:
+            return float(self._reset_time), "given reset_time"
+        return (float(self.rows[0]) if len(self.rows) else 0.0), "first row"
+
+    @property
+    def reset_time(self) -> float:
+        """The episode origin, in the same clock as ``rows``."""
+        return self.reset_reference()[0]
+
+    def at_reset(self, value: Behavior) -> Behavior:
+        """``value`` captured at the reset row only. A later row cannot replace it.
+
+        The capture is missing when no row is at the origin, or when the
+        origin is only assumed (its evidence text starts with ``"assumed"``).
+        """
+        origin, evidence = self.reset_reference()
+        ticks = self.rows[self.rows == origin] if not evidence.startswith("assumed") else self.rows[:0]
+        return value.on(ticks).captured_at(0.0, origin=origin)
+
+    # Accessors --------------------------------------------------------------------------
+
+    def names(self, kind: str) -> list:
+        """The names this binding has for one kind (``device`` includes devices with events only)."""
+        names = set(self._tree.get(kind, {}))
+        if kind == "device":
+            names |= set(self._tree.get("events", {}))
+        return sorted(names)
+
+    def group(self, kind: str, name: str) -> Group:
+        """The :class:`Group` of one name of one kind."""
+        if kind in self._unavailable:
+            return Group(self, kind, name, None)
+        _check_name(name, self.names(kind), kind)
+        return Group(self, kind, name, self._tree.get(kind, {}).get(name, {}))
+
+    def device(self, name: str) -> Group:
+        return self.group("device", name)
+
+    def has_device(self, name: str, key: Optional[str] = None) -> bool:
+        """True when device ``name`` (and state ``key``, if given) is in this binding."""
+        dev = self._tree.get("device", {}).get(name)
+        if dev is None:
+            return False
+        return True if key is None else key in dev
+
+    def object(self, name: str) -> Group:
+        return self.group("object", name)
+
+    def body(self, name: str) -> Group:
+        return self.group("body", name)
+
+    def lot(self, name: str) -> Group:
+        return self.group("lot", name)
+
+    def joint(self, name: str) -> Group:
+        return self.group("joint", name)
+
+    def contact(self, a: str, b: str) -> Group:
+        return self.group("contact", f"{a}|{b}")
+
+    def observer(self, name: str) -> Group:
+        return self.group("observer", name)
+
+    def reduced(self, name: str) -> Behavior:
+        if "reduced" not in self._unavailable:
+            _check_name(name, self.names("reduced"), "reduced value")
+        return self._signal(self._join("reduced", name))
+
+    def events(self, devices: Optional[Iterable[str]] = None, kinds: Optional[Iterable[str]] = None,
+               optional: bool = False) -> Events:
+        """One merged event log: ``(time, LogEvent(device, kind, payload))`` in emit order.
+
+        ``devices`` and ``kinds`` (``None``: all) choose the events. An unknown
+        device raises :class:`UnknownName`; so does a kind that never fired on
+        any chosen device, unless ``optional=True``.
+        """
+        tree = self._tree.get("events", {})
+        chosen = self.names("device") if devices is None else list(devices)
+        for name in chosen:
+            _check_name(name, self.names("device"), "device")
+        fired = {kind for name in chosen for kind in tree.get(name, {})}
+        if kinds is not None and not optional:
+            for kind in kinds:
+                _check_name(kind, fired, f"event kind of {chosen}")
+        wanted = None if kinds is None else set(kinds)
+        log, source = [], []
+        for name in chosen:
+            for kind, entries in tree.get(name, {}).items():
+                if wanted is not None and kind not in wanted:
+                    continue
+                path = self._join("events", name, kind)
+                source.append(path)
+                order = self._event_order.get(path) or range(len(entries))
+                log.extend((t, seq, LogEvent(name, kind, payload)) for (t, payload), seq in zip(entries, order))
+        log.sort(key=lambda e: (e[0], e[1]))
+        return Events([(t, event) for t, _, event in log], tuple(source))
+
+    # Leaves ---------------------------------------------------------------------------------
+
+    def scheduled(self, value: Behavior) -> Behavior:
+        """``value`` on this binding's evaluation schedule (unchanged if it is already on it).
+
+        For an evaluator: a value on another schedule (an event fold) or on
+        none (a mix of schedules) is put on the binding's schedule. Values do
+        not change.
+        """
+        mine = self._clock.schedule
+        if value.schedule is not None and (value.schedule is mine or value.schedule == mine):
+            return value
+        return value.on(self._clock)
+
+    def reads_frames(self, value: Behavior) -> bool:
+        """True when ``value`` reads a sparse value (recorded only at frames, or unavailable).
+
+        It walks the recorded expression; an opaque function (``map``,
+        ``lift2``) hides its inputs, so build programs with operators and
+        ``apply``.
+        """
+        return reads_sparse(value)
+
+    def _signal(self, path: str) -> Behavior:
+        if path not in self._signals:
+            kind = self._split(path)[0]
+            if kind in self._unavailable:
+                self._signals[path] = self._sparse_leaf(self._missing_input(path), path)
+            else:
+                self._signals[path] = self._bind(self._series[path], path)
+        return self._signals[path]
+
+    def _bind(self, entry: Any, path: str) -> Behavior:
+        """The leaf of one series path; its expression records the path (``source``)."""
+        if isinstance(entry, Sparse):
+            return self._sparse_leaf(self._at_rows_of(entry, path), path)
+        if _is_constant(entry):
+            value = entry.value if isinstance(entry, Constant) else entry
+            return _sourced(retriever.stream(value, kind="behavior"), path)      # a constant: no schedule
+        if self._store is not None and path in self._store:
+            leaf = self._store.behavior(path)
+        else:
+            leaf = _column(self._times, path, _values(entry))
+        return _sourced(leaf.on(self._clock), path)
+
+    def _items(self, path: str, names: tuple, field: Optional[str], default: Any) -> Behavior:
+        entry = self._series[path]
+        constant = _is_constant(entry)
+        entries = [entry.value if isinstance(entry, Constant) else entry] if constant else entry
+        rows = [[None] * len(names) if not isinstance(d, dict) else
+                [_item_value(d, name, field, default) for name in names] for d in entries]
+        values = _item_array(rows)
+        if constant:
+            return _sourced(retriever.stream(values[0], kind="behavior"), path, items=len(names), field=field)
+        return _sourced(_column(self._times, path, values).on(self._clock), path, items=len(names), field=field)
+
+    def _at_rows_of(self, entry: Sparse, path: str) -> Behavior:
+        """The entry of the last row at or before ``t`` when that row has one, else missing.
+
+        The values are a storage column over the times of the entry's rows
+        (sorted); a gate on the binding's rows makes the rows without an entry
+        missing.
+        """
+        rows = self.rows
+        kept = np.asarray(entry.rows, dtype=np.int64)
+        has_entry = np.zeros(len(rows), dtype=bool)
+        has_entry[kept] = True
+        leaf = _column(_readonly_times(rows[kept]), path, _values(entry.values))
+
+        def sample(t: float) -> Any:
+            r = int(rows.searchsorted(t, side="right")) - 1
+            return leaf.at(t) if r >= 0 and has_entry[r] else None
+
+        return Behavior(sample)
+
+    @staticmethod
+    def _missing_input(path: str) -> Behavior:
+        def sample(t: float) -> Any:
+            raise InputNotAvailable(f"{path} is not in this binding")
+
+        return Behavior(sample)
+
+    def _sparse_leaf(self, raw: Behavior, path: str) -> Behavior:
+        return _sourced(raw.on(self._clock), path, sparse=True)
+
+    # Clocks -------------------------------------------------------------------------------------
+
+    def clock(self, rate: float, on: Any = None, *, after: Optional[float] = None, tol: float = 1e-9) -> Any:
+        """Times of a clock that runs at ``rate`` seconds over the rows.
+
+        The first row is a tick; then a row at time ``t`` is a tick when
+        ``t + tol >= next`` and sets ``next = t + rate``. ``tol`` absorbs
+        float error in row times. With ``on`` (sorted times), only the ticks
+        in ``on`` are kept. With ``after``, the clock starts strictly after
+        that time.
+        """
+        ticks, next_t = [], -np.inf
+        start = 0 if after is None else int(self.rows.searchsorted(after, side="right"))
+        for k, t in enumerate(self.rows[start:], start=start):
+            if t + tol >= next_t:
+                ticks.append(k)
+                next_t = t + rate
+        times = self.rows[np.asarray(ticks, dtype=np.int64)]
+        return times if on is None else times[np.isin(times, on)]
