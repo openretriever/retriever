@@ -4,9 +4,10 @@ payload_diff compares numeric arrays and lists with a vectorized fast path. The
 reference (``events._same(a, b, tol, fast=False)``) is the exact comparison
 alone. A seeded generator draws pairs of related payloads of every kind (0-d
 arrays, numpy scalars, lists against arrays, mixed lists, every datetime and
-timedelta unit, NaN and infinities, integers beyond 64 bits) and checks that
-payload_diff equals the reference, both ways round. Numeric pairs are also
-checked against a separate rule written here with fractions.
+timedelta unit, both byte orders, NaN and infinities, integers beyond 64 bits,
+fractions holding numpy integers) and checks that payload_diff equals the
+reference, both ways round. Numeric pairs are also checked against a separate
+rule written here with fractions.
 """
 
 from __future__ import annotations
@@ -28,8 +29,15 @@ from retriever.sim.events import payload_diff  # noqa: E402
 
 UNITS = ("Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns", "ps", "fs", "as")
 INT_TYPES = (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64)
-TOLS = (0, 0.0, 1e-9, 1e-6, 0.5, 1.0, 1e3, 10**400, 2**1024 + 1, 2**1025, math.inf, Fraction(1, 3))
+TOLS = (0, 0.0, 1e-9, 1e-6, 0.5, 1.0, 1e3, 10**400, 2**1024 + 1, 2**1025, math.inf, Fraction(1, 3),
+        Fraction(np.uint64(7)))
 N_PAIRS = 24000
+ARRAY_ERRORS = (TypeError, ValueError, OverflowError, np.ma.MaskError)   # np.array of generated items may raise
+
+
+def exact(v):
+    """A Fraction as a Fraction of Python ints (``Fraction(np.uint64(7))`` keeps the numpy integer); else ``v``."""
+    return Fraction(int(v.numerator), int(v.denominator)) if isinstance(v, Fraction) else v
 
 
 def fast(a, b, tol=0.0):
@@ -55,7 +63,7 @@ def _number(v):
     if isinstance(v, (int, np.integer)):
         return ("num", Fraction(int(v)), True)
     if isinstance(v, Fraction):
-        return ("num", v, False)
+        return ("num", exact(v), False)
     if np.isnan(v):
         return ("nan",)
     if np.isinf(v):
@@ -89,7 +97,7 @@ def numeric_rule(a, b, tol):
         elif p[1] != q[1]:
             if (p[2] and q[2]) or tol == 0:
                 return False
-            if tol != math.inf and abs(p[1] - q[1]) > Fraction(tol):
+            if tol != math.inf and abs(p[1] - q[1]) > Fraction(exact(tol)):
                 return False
     return True
 
@@ -123,6 +131,7 @@ class Gen:
     def int_repr(self, v):
         options = [v, v, Fraction(v)]
         options += [t(v) for t in INT_TYPES if np.iinfo(t).min <= v <= np.iinfo(t).max]
+        options += [Fraction(t(v)) for t in (np.int64, np.uint64) if np.iinfo(t).min <= v <= np.iinfo(t).max]
         if abs(v) <= 2**53:
             options.append(float(v))
         return self.pick(options)
@@ -158,6 +167,7 @@ class Gen:
         """``f`` moved by about ``tol`` (or one float step), to land near the ``|a - b| <= tol`` boundary."""
         if not math.isfinite(f):
             return f
+        tol = exact(tol)
         t = float(tol) if isinstance(tol, (int, float, Fraction)) and tol < 1e300 else 1.0
         g = self.pick([f, f, math.nextafter(f, math.inf), math.nextafter(f, -math.inf), f + t, f - t,
                        f + math.nextafter(t, 0.0), f + math.nextafter(t, math.inf), f + 2 * t, f * (1 + 2**-52)])
@@ -201,7 +211,10 @@ class Gen:
                 y = x.astype(f"{x.dtype.kind}8[{unit}]")
             except (TypeError, ValueError, OverflowError):
                 return x
-        return y if r.random() < 0.7 else y + self.pick([np.timedelta64(1, unit), np.timedelta64(-1, unit)])
+        if r.random() < 0.7 or np.isnat(y):
+            return y
+        count = int(y.astype(np.int64)) + self.pick([1, -1])    # one unit more or less: kept in int64, off NaT
+        return np.array(count, dtype=np.int64).view(y.dtype)[()] if -2**63 < count < 2**63 else y
 
     def python_time(self):
         r = self.r
@@ -253,12 +266,19 @@ class Gen:
         if isinstance(x, (float, np.floating)):
             return self.float_repr(self.nudge_float(float(x), tol))
         if isinstance(x, Fraction):
-            return self.pick([x, float(x) if abs(x) < 1e300 else x, x + Fraction(1, 10**30)])
+            c = exact(x)
+            return self.pick([x, c, float(c) if abs(c) < 1e300 else c, c + Fraction(1, 10**30)])
         return self.pick([x, self.other_scalar()])
 
     # arrays and lists
 
     def array(self):
+        x = self.native_array()
+        if x.dtype.kind in "iufcMm" and self.r.random() < 0.15:
+            x = x.astype(x.dtype.newbyteorder("S"))     # the same values in the other byte order
+        return x
+
+    def native_array(self):
         r = self.r
         shape = self.pick([(), (0,), (1,), (3,), (5,), (2, 3), (0, 2), (4, 1), (48,)])
         size = math.prod(shape)
@@ -291,7 +311,7 @@ class Gen:
     def array_twin(self, x, tol):
         r = self.r
         variant = self.pick(["copy", "list", "list", "tuple", "nested_tuple", "astype", "perturb", "replace",
-                             "reshape", "object", "nan", "masked", "zero_d", "int_float"])
+                             "reshape", "object", "nan", "masked", "zero_d", "int_float", "byte_order", "unit"])
         if variant == "copy":
             return x.copy()
         if variant == "list":
@@ -338,6 +358,15 @@ class Gen:
         if variant == "int_float" and x.dtype.kind in "iu":
             with np.errstate(all="ignore"):
                 return x.astype(np.float64)
+        if variant == "byte_order" and x.dtype.kind in "biufcMm":
+            return x.astype(x.dtype.newbyteorder("S"))
+        if variant == "unit" and x.dtype.kind in "Mm":
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                try:
+                    return x.astype(f"{x.dtype.kind}8[{self.pick(UNITS)}]")
+                except (TypeError, ValueError, OverflowError):
+                    return x
         return x.copy()
 
     def mixed_list(self):
@@ -377,7 +406,7 @@ class Gen:
             if r.random() < 0.2:
                 try:
                     return np.array(items)
-                except (TypeError, ValueError, OverflowError):
+                except ARRAY_ERRORS:
                     pass
             container = type(v) if r.random() < 0.9 else (tuple if isinstance(v, list) else list)
             return container(items)
@@ -398,7 +427,7 @@ class Gen:
             if r.random() < 0.3:
                 try:
                     b = np.array(b)
-                except (TypeError, ValueError, OverflowError):
+                except ARRAY_ERRORS:
                     pass
         else:
             a = self.value()
@@ -406,13 +435,14 @@ class Gen:
         if r.random() < 0.1 and not isinstance(a, np.ndarray):
             try:
                 a = np.array(a, dtype=object)             # an object array (0-d for a scalar)
-            except (TypeError, ValueError):
+            except ARRAY_ERRORS:
                 pass
         return a, b, tol
 
 
-def test_payload_diff_equals_the_exact_reference_on_random_pairs(monkeypatch):
-    gen = Gen(20261203)
+@pytest.mark.parametrize("seed", [20261203, 303])
+def test_payload_diff_equals_the_exact_reference_on_random_pairs(monkeypatch, seed):
+    gen = Gen(seed)
     used = []
     real_fast_same = events._fast_same
 
@@ -719,3 +749,145 @@ def test_uniform_lists_take_the_fast_path_and_mixed_lists_the_exact_one(monkeypa
     assert path([True, 2.0], np.array([1.0, 2.0])) == (False, False)
     assert path([-1, 2**63], np.array([-1, 2**63], dtype=object)) == (True, False)
     assert path([[1.0, 2.0]], [(1.0, 2.0)]) == (False, False)          # a list row against a tuple row
+
+
+def _path(monkeypatch):
+    """``path(a, b, tol)``: payload_diff's result and whether the fast path decided it (not the exact one)."""
+    results = []
+    real_fast_same = events._fast_same
+    monkeypatch.setattr(events, "_fast_same", lambda *a: results.append(real_fast_same(*a)) or results[-1])
+
+    def path(a, b, tol=0.0):
+        results.clear()
+        out = fast(a, b, tol)
+        assert fast(b, a, tol) == out == reference(a, b, tol) == reference(b, a, tol), (a, b, tol)
+        return out, results[0] is not None
+
+    return path
+
+
+def test_fractions_holding_numpy_integers_are_compared_by_exact_value():
+    f7 = Fraction(np.uint64(7))                           # Fraction keeps the numpy integer as its numerator
+    assert type(f7.numerator) is np.uint64
+    for other in (7, 7.0, Fraction(7), np.int64(7), np.float32(7), Fraction(np.int64(7)), f7):
+        assert fast(f7, other) and fast(other, f7) and reference(f7, other)
+    assert not fast(f7, [7]) and not fast(f7, 7.5) and fast(f7, 7.5, tol=0.5)
+    assert fast([f7, 1.0], np.array([7.0, 1.0])) and fast({f7: 1}, {7: 1})
+    big = Fraction(np.uint64(2**64 - 1))
+    assert fast(big, 2**64 - 1) and not fast(big, float(2**64 - 1))      # 2**64 - 1 is not a float
+    assert fast(1.0, 8.0, tol=f7) and not fast(1.0, 8.5, tol=f7)
+    assert fast(np.array([1.0]), np.array([8.0]), tol=Fraction(np.int64(7)))
+    assert fast(np.array([2**62], dtype=np.int64), np.array([2.0**62 + 1024]), tol=Fraction(np.uint64(1024)))
+    rule = events.Rule(fields=("v",), field_tol=f7)
+    pairs = events.align({"a": [(0.0, {"v": 1.0})]}, {"a": [(0.0, {"v": 8.0})]}, rule)
+    assert pairs[0].status == "AGREE"
+    with pytest.raises(ValueError, match="tol"):
+        payload_diff({"x": 1}, {"x": 1}, ("x",), tol=Fraction(np.int64(-1)))
+
+
+@pytest.mark.parametrize("code", [">M8[ns]", "<M8[ns]", ">m8[s]", "<m8[s]", ">M8[D]", ">m8[us]"])
+def test_datetime_arrays_in_either_byte_order_follow_the_reference(monkeypatch, code):
+    path = _path(monkeypatch)
+    order = code[0]
+    values = np.array([128, 5, 7], dtype=np.int64).astype(order + "i8").view(code)    # 128 swapped reads as NaT
+    nat = np.array([128, -2**63], dtype=np.int64).astype(order + "i8").view(code)
+    assert not np.isnat(values).any() and np.isnat(nat[1])
+    swapped = values.astype(values.dtype.newbyteorder("S"))
+    assert path(values, values.copy()) == (True, True) and path(values, swapped) == (True, True)
+    assert path(values, list(values)) == (True, True)
+    assert path(nat, nat.copy()) == (False, True)                          # NaT equals nothing
+    both = np.array(["NaT", "NaT"], dtype=code)
+    assert path(both, both.copy()) == (False, True)
+    assert path(values, np.array([128, 5, 8], dtype=np.int64).view(code[1:])) == (False, True)
+
+
+@pytest.mark.parametrize("code", [">i8", "<i8", ">u8", ">i4", ">f8", "<f8", ">f4"])
+def test_numeric_arrays_in_either_byte_order_follow_the_reference(monkeypatch, code):
+    path = _path(monkeypatch)
+    a = np.array([128, 5, 2**20 + 1], dtype=code)
+    assert path(a, a.copy()) == (True, True) and path(a, a.astype(a.dtype.newbyteorder("S"))) == (True, True)
+    assert path(a, a.tolist()) == (True, True) and path(a, a.astype(np.float64) + 0.25, 0.5) == (True, True)
+    assert path(a, a.astype(np.float64) + 0.75, 0.5) == (False, True)
+    if a.dtype.kind == "f":
+        b = np.array([np.nan, 1.5], dtype=code)
+        assert path(b, b.copy()) == (True, True) and path(b, [math.nan, 1.5]) == (True, True)
+
+
+@pytest.mark.parametrize("code", ["M8", "m8"])
+def test_time_arrays_in_two_units_are_compared_exactly_on_the_fast_path(monkeypatch, code):
+    path = _path(monkeypatch)
+    counts = np.array([0, 1, -1, 7, 1000, -1000, 2**40], dtype=np.int64)
+    for u, v in itertools.product(UNITS + ("3M", "2Y", "7D", "10ms"), repeat=2):
+        a, b = counts.view(f"{code}[{u}]"), counts.view(f"{code}[{v}]")
+        with_nat = a.copy()
+        with_nat[2] = np.array("NaT", dtype=a.dtype)
+        for x, y in ((a, b), (with_nat, b), (with_nat, with_nat.copy())):
+            assert path(x, y)[1], (u, v)                                     # decided without fractions
+    assert path(np.array([1], "M8[s]"), np.array([10**6], "M8[us]")) == (True, True)
+    assert path(np.array([1], "M8[s]"), np.array([10**6 + 1], "M8[us]")) == (False, True)
+    assert path(np.array([1], "M8[Y]"), np.array([365 * 86400], "M8[s]")) == (True, True)    # 1971-01-01
+    assert path(np.array([1], "m8[Y]"), np.array([12], "m8[M]")) == (False, True)            # calendar durations
+    big = np.array([2**62], dtype="m8[s]")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            wrapped = big.astype("m8[ns]")                # 2**62 s is beyond int64 in ns: numpy wraps or raises
+        except (OverflowError, ValueError):
+            wrapped = None
+    if wrapped is not None:
+        assert path(big, wrapped) == (False, True)
+
+
+def test_lists_of_times_in_one_unit_take_the_fast_path(monkeypatch):
+    path = _path(monkeypatch)
+    d = (np.arange(1000) + 1_700_000_000).astype("M8[s]")
+    td = np.arange(1000).astype("m8[ms]")
+    assert path(list(d), d) == (True, True) and path(list(td), td) == (True, True)
+    assert path(list(d), list(d)) == (True, True)
+    nat = np.datetime64("NaT", "s")
+    assert path(list(d) + [nat], np.append(d, nat)) == (False, True)
+    assert path([np.datetime64(1, "s"), np.datetime64(1000, "ms")], np.array([1, 1], dtype="M8[s]")) == (True, False)
+
+
+@pytest.mark.parametrize("tol", [100.0, 128, 1000.0, 0.5, Fraction(1, 3)])
+def test_large_integers_against_floats_near_tol_need_no_fraction_per_element(monkeypatch, tol):
+    rng = np.random.default_rng(3)
+    ns = (rng.integers(0, 10**9, 20000) + 1_700_000_000 * 10**9).astype(np.int64)
+    f = ns.astype(np.float64)                         # rounded by up to 128: many elements at |a - b| == tol
+    big = (rng.integers(0, 10**6, 20000) + 10**15).astype(np.int64)
+    want = [reference(a, b, tol) for a, b in ((ns, f), (ns.astype(np.uint64), f), (big, big + 0.5))]
+    built = []
+    real_new = Fraction.__new__
+
+    def counting_new(cls, *args, **kwargs):
+        built.append(1)
+        return real_new(cls, *args, **kwargs)
+
+    monkeypatch.setattr(Fraction, "__new__", counting_new)
+    got = [fast(a, b, tol) for a, b in ((ns, f), (ns.astype(np.uint64), f), (big, big + 0.5))]
+    assert got == want and len(built) < 100, (got, want, len(built))
+    seen = len(built)
+    assert fast([2**70, 0.5], [2**70, 0.75], tol) and len(built) > seen    # the exact path: the count sees it
+
+
+def test_integers_just_beyond_two_to_the_53_are_not_rounded_away():
+    for v in (2**53 + 1, 2**53 + 3, -(2**53) - 1, 2**63 - 1):
+        x = np.array([v, 5], dtype=np.int64)
+        f = np.array([float(v), 5.0])                     # v rounded to the float next to it
+        for tol in (0.5, 1, 1.5):
+            want = abs(Fraction(v) - Fraction(float(v))) <= Fraction(tol)
+            assert fast(x, f, tol) is want and fast(f, x, tol) is want and reference(x, f, tol) is want, (v, tol)
+
+
+@pytest.mark.skipif(not events._extended_exact(np), reason="long double is not wider than a float64 here")
+def test_long_double_arrays_at_tol_zero_take_the_fast_path(monkeypatch):
+    path = _path(monkeypatch)
+    one = np.longdouble(1)
+    x = np.array([one + np.ldexp(one, -60), 2, -0.5], dtype=np.longdouble)
+    assert path(x, x.copy()) == (True, True) and path(x, list(x)) == (True, True)
+    assert path(x, x.astype(np.float64)) == (False, True)                 # 1 + 2**-60 is not a float64
+    assert path(x[1:], np.array([2, -0.5])) == (True, True)
+    u = np.array([2**63 + 1, 2**64 - 1], dtype=np.uint64)
+    assert path(u.astype(np.longdouble), u) == (True, True)
+    assert path(u.astype(np.longdouble), u - np.uint64(1)) == (False, True)
+    assert path(x, x.copy(), 1e-6) == (True, False)                        # within a tol: the exact comparison

@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import chain
 import math
+import operator
 import sys
 from numbers import Integral, Number, Rational, Real
 from typing import Any, Iterable, NamedTuple, Optional, Sequence, Union
@@ -162,11 +163,21 @@ def _is_bool(value: Any) -> bool:
     return np is not None and isinstance(value, np.bool_)
 
 
+def _fraction(x: Any) -> Fraction:
+    """A rational number as a Fraction of two Python ints.
+
+    A Fraction can hold numpy integers (``Fraction(np.uint64(7))`` keeps the
+    numpy numerator), and arithmetic on them can leave the integers.
+    ``operator.index`` gives the exact Python int of every integer type.
+    """
+    return Fraction(operator.index(x.numerator), operator.index(x.denominator))
+
+
 def _finite_float(value: Any, what: str) -> float:
     """``value`` as a float; ``ValueError`` unless it is a real number (not a bool) that is finite as a float."""
     if _is_real(value):
         try:
-            x = float(value)
+            x = float(_fraction(value) if isinstance(value, Rational) and not isinstance(value, Integral) else value)
         except (OverflowError, ValueError, TypeError):  # an integer too large for a float
             x = math.inf
         if math.isfinite(x):
@@ -248,7 +259,10 @@ def _tolerance(tol: Any) -> _Tol:
     if isinstance(t, Integral):
         q = int(t)
     elif isinstance(t, Rational):
-        q = Fraction(t.numerator, t.denominator)
+        try:
+            q = _fraction(t)
+        except (TypeError, ValueError, ZeroDivisionError):
+            raise bad from None
     else:
         if t != t:                                    # NaN
             raise bad
@@ -438,7 +452,7 @@ def _other_form(x: Any) -> tuple:
     if isinstance(x, float):
         return _float_form(float(x))
     if isinstance(x, Rational):
-        return ("real", Fraction(x.numerator, x.denominator), False)
+        return ("real", _fraction(x), False)
     if isinstance(x, complex):
         return _complex_form(x.real, x.imag)
     dec = sys.modules.get("decimal")
@@ -620,6 +634,32 @@ def _same(a: Any, b: Any, tol: _Tol, fast: bool = True) -> bool:
 _GROUP = {"b": "b", "i": "r", "u": "r", "f": "r", "c": "c", "M": "M", "m": "m", "U": "U", "S": "S"}
 _BAND = 2.0 ** -51                    # 4 units of float64 rounding (see _floats_close)
 _TINY = 2.0 ** -1073                  # 2 subnormal steps
+_INT_SLACK = 2.0 ** -41               # 2**12 units of float64 rounding of 1: the error terms of a rounded integer
+_I64_MAX = 2 ** 63 - 1
+_TIME = object()                      # list leaves that are datetime64 or timedelta64 scalars (see _fast_array)
+_DTYPE = operator.attrgetter("dtype")
+_AS = {"W": 604800 * 10 ** 18, "D": 86400 * 10 ** 18, "h": 3600 * 10 ** 18, "m": 60 * 10 ** 18,
+       "s": 10 ** 18, "ms": 10 ** 15, "us": 10 ** 12, "ns": 10 ** 9, "ps": 10 ** 6, "fs": 10 ** 3, "as": 1}
+_CALENDAR_SPAN = 2 ** 54              # years or months a datetime64 count may hold for the int64 calendar
+_extended: list = []                  # [bool], once known: long double compares exactly (see _extended_exact)
+
+
+def _extended_exact(np: Any) -> bool:
+    """numpy's long double is an IEEE extended or quadruple float.
+
+    Its 64 or more significand bits hold every float64 and every 64-bit
+    integer, so numpy's ``==`` on long double arrays (and on a long double
+    array against a float64 or 64-bit integer array, which numpy converts to
+    long double first) is exact. A double-double long double is not one.
+    """
+    if not _extended:
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            info = np.finfo(np.longdouble)
+        _extended.append(bool(info.nexp == 15 and info.nmant >= 63))
+    return _extended[0]
 
 
 def _scan(x: Any) -> Any:
@@ -646,7 +686,8 @@ def _scan(x: Any) -> Any:
 
 
 def _leaf_dtype(leaves: set, np: Any) -> Any:
-    """A dtype that holds list leaves of these types without loss; ``int`` for Python ints; None when none does."""
+    """A dtype that holds list leaves of these types without loss; ``int`` for Python ints, ``_TIME`` for
+    datetime64 or timedelta64 scalars (their unit decides); None when none does."""
     if not leaves or leaves <= {float, np.float64, np.float32, np.float16}:
         return np.float64                             # every float16, float32 and float64 is a float64
     if leaves <= {bool, np.bool_}:
@@ -657,25 +698,36 @@ def _leaf_dtype(leaves: set, np: Any) -> Any:
         (t,) = leaves
         if t is int:
             return int
-        if issubclass(t, np.integer) and not issubclass(t, np.timedelta64):
+        if issubclass(t, (np.datetime64, np.timedelta64)):   # before np.integer: numpy makes timedelta64 one
+            return _TIME
+        if issubclass(t, np.integer):
             return np.dtype(t)
+        if issubclass(t, np.floating) and (np.dtype(t).itemsize <= 8 or _extended_exact(np)):
+            return np.dtype(t)                        # one long double type, as its arrays (see _fast_array)
     return None
 
 
 def _fast_array(x: Any, kind: str, np: Any) -> tuple:
     """``(array, list levels)`` for the fast path, or ``(None, None)`` when it does not apply.
 
-    An array qualifies when it holds bools, integers, floats of at most 64
-    bits, complex numbers, datetimes, timedeltas, strings or bytes. A list or
-    tuple qualifies when it is regular (no ragged level), every level is a list
-    or every level is a tuple, and its leaves convert to an array without loss
-    (all floats, all bools, all complex numbers, all Python ints of one 64-bit
-    integer range, or all numpy integers of one type), so a bool among numbers
-    or an integer mixed with floats is left to the exact comparison.
+    An array qualifies when it holds bools, integers, floats, complex numbers,
+    datetimes, timedeltas, strings or bytes; a float wider than 64 bits only
+    where numpy compares it exactly (:func:`_extended_exact`). An array in a
+    non-native byte order is converted to the native one first, so its values
+    can be read as int64 counts. A list or tuple qualifies when it is regular
+    (no ragged level), every level is a list or every level is a tuple, and
+    its leaves convert to an array without loss (all floats of up to 64 bits,
+    all long doubles where their arrays qualify, all bools, all complex
+    numbers, all Python ints of one 64-bit integer range, all numpy integers
+    of one type, or datetime64 or timedelta64 scalars that all have one unit),
+    so a bool among numbers or an integer mixed with floats is left to the
+    exact comparison.
     """
     if kind == "array":
-        dk = x.dtype.kind
-        return (x, None) if dk in _GROUP and not (dk == "f" and x.dtype.itemsize > 8) else (None, None)
+        dtype = x.dtype
+        if dtype.kind not in _GROUP or (dtype.kind == "f" and dtype.itemsize > 8 and not _extended_exact(np)):
+            return None, None
+        return (x if dtype.isnative else x.astype(dtype.newbyteorder("="))), None
     if type(x) is not list and type(x) is not tuple:
         return None, None
     scanned = _scan(x)
@@ -701,6 +753,12 @@ def _fast_array(x: Any, kind: str, np: Any) -> tuple:
                 arr = np.asarray(x)
                 if arr.dtype.kind not in "iu":
                     return None, None
+        elif dtype is _TIME:
+            flat = x if len(shape) == 1 else list(leaves_in_order())
+            unit = flat[0].dtype
+            if not all(map(unit.__eq__, map(_DTYPE, flat))):
+                return None, None                     # several units: no conversion is made here
+            arr = np.fromiter(flat, unit, n)          # one unit: the counts as they are
         else:
             arr = np.fromiter(leaves_in_order(), dtype, n)
     except (TypeError, ValueError, OverflowError):
@@ -729,7 +787,11 @@ def _int_float_equal(i: Any, f: Any, np: Any) -> Any:
 
 
 def _floats_equal(x: Any, y: Any, np: Any) -> bool:
-    """Two float arrays of one shape are equal exactly (float64 equality is exact); NaN equals NaN."""
+    """Two float arrays of one shape are equal exactly; NaN equals NaN.
+
+    numpy's float ``==`` is exact, also between two widths: it converts the
+    narrower float to the wider one, which holds it exactly.
+    """
     eq = x == y
     if eq.all():
         return True
@@ -737,17 +799,42 @@ def _floats_equal(x: Any, y: Any, np: Any) -> bool:
     return bool(np.all(np.isnan(x[ne]) & np.isnan(y[ne])))
 
 
+def _rounding(v: Any, vf: Any, np: Any) -> Any:
+    """``v - vf`` exactly, as a float64 array: what converting the 64-bit integer array ``v`` to ``vf`` rounded.
+
+    Above ``2**53`` a float64 rounds a 64-bit integer by at most ``2**10``, so
+    the error itself is exact in a float64. It is computed in the integer
+    type: ``vf`` is an integer value and converts back exactly, except where it
+    rounded up to ``2**63`` (``int64``) or ``2**64`` (``uint64``), which that
+    type does not hold; there the error is ``v - 2**63`` or ``v - 2**64``.
+    """
+    signed = v.dtype.kind == "i"
+    over = vf >= (2.0 ** 63 if signed else 2.0 ** 64)
+    wrap = bool(over.any())
+    err = v - (np.where(over, 0.0, vf) if wrap else vf).astype(v.dtype)   # small, or right modulo 2**64 (uint64)
+    if not signed:
+        err = err.view(np.int64)
+    if wrap:
+        err = np.where(over, (v - 2 ** 62) - 2 ** 62 if signed else -((~v).view(np.int64) + 1), err)
+    return err.astype(np.float64)
+
+
 def _floats_close(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
     """Two real arrays of one shape (at least one of floats) are within ``tol > 0``, decided exactly.
 
-    Floats of up to 64 bits convert to float64 exactly, so the float64
-    difference ``d`` of an element differs from the exact difference by at most
-    ``u * d`` (``u = 2**-53``, one rounding of the subtraction), plus ``u * |v|``
-    for each 64-bit integer ``v`` (rounded once when converted, above
-    ``2**53``). The float64 ``tol`` differs from the exact one by at most
-    ``u * tol``, or half a subnormal step. An element whose ``|d - tol|`` is
-    within twice those bounds is decided again with exact fractions; any other
-    element is decided by ``d <= tol``, which then gives the exact result.
+    Floats of up to 64 bits convert to float64 exactly, and so do integers of
+    at most ``2**53``. The float64 difference ``d`` of an element differs from
+    the exact difference ``D`` by at most ``u * |D|`` (``u = 2**-53``, one
+    rounding), plus ``u * |v|`` for a 64-bit integer ``v`` beyond ``2**53``
+    (rounded once when converted). The float64 ``tol`` differs from the exact
+    one by at most ``u * tol``, or half a subnormal step. An element whose
+    ``|d - tol|`` is within those bounds (with margin) is near ``tol``; any
+    other element is decided by ``d <= tol``, which then gives the exact
+    result. When large integers put elements near ``tol``, their exact rounding
+    errors (:func:`_rounding`, at most ``2**10``) are added back,
+    ``d = |(vf - f) + e|``, which narrows the bound to
+    ``u * (2 * |D| + 3 * 2**10)``. The elements still near ``tol`` are decided
+    again exactly (:func:`_near_within`).
     """
     wide = tol.infinite or tol.exact >= 2 ** 1025      # wider than any two finite values here can differ
     if not wide and tol.t64 == _INF:
@@ -765,23 +852,95 @@ def _floats_close(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
         if wide:
             return True                               # two finite numbers are within an infinite tol
         t = tol.t64
+        side = 1 if x.dtype.kind in "iu" and x.dtype.itemsize == 8 else -1 if (
+            y.dtype.kind in "iu" and y.dtype.itemsize == 8) else 0    # a 64-bit integer side (int-int never here)
+        v, vf = (x, xf) if side == 1 else (y, yf)
+        rounded = side != 0 and v.size and (vf.max() >= 2.0 ** 53 or vf.min() <= -2.0 ** 53)   # |v| > 2**53 rounds
         ok = d <= t
         scale = d + t
-        for v, vf in ((x, xf), (y, yf)):
-            if v.dtype.kind in "iu" and v.dtype.itemsize == 8:
-                scale += np.abs(vf)
+        if rounded:
+            scale += np.abs(vf)
         scale *= _BAND
         scale += _TINY
         near = np.abs(d - t) <= scale
+        if rounded and near.any():                    # add back the rounding of the integers: a narrow band
+            d = np.subtract(xf, yf)
+            d += side * _rounding(v, vf, np)
+            np.abs(d, out=d)
+            ok = d <= t
+            scale = d + t
+            scale *= _BAND
+            scale += _TINY + _INT_SLACK
+            near = np.abs(d - t) <= scale
     if near.any():
+        if not (ok | near).all():
+            return False                              # an element is decided not within: the near ones cannot help
         idx = np.flatnonzero(near)
         ok = ok.reshape(-1)
-        # exact Python ints and floats: float() of a float of up to 64 bits is exact, and a long double of
-        # 64 bits gives numpy scalars from tolist(), which Fraction does not take
-        xs, ys = ((v.reshape(-1)[idx].tolist() if v.dtype.kind in "iu" else map(float, vf.reshape(-1)[idx].tolist()))
-                  for v, vf in ((x, xf), (y, yf)))
-        ok[idx] = [abs(Fraction(a) - Fraction(b)) <= tol.exact for a, b in zip(xs, ys)]
+        ok[idx] = _near_within(*(v.reshape(-1)[idx] for v in (x, y, xf, yf)), tol, np)
     return bool(ok.all())
+
+
+def _two_sum(a: Any, b: Any) -> tuple:
+    """``(s, e)`` with ``s = fl(a + b)`` and ``s + e == a + b`` exactly (an error-free sum of float64 arrays)."""
+    s = a + b
+    bb = s - a
+    return s, (a - (s - bb)) + (b - bb)
+
+
+def _near_within(x: Any, y: Any, xf: Any, yf: Any, tol: _Tol, np: Any) -> Any:
+    """``|x - y| <= tol``, decided exactly element by element, for 1-D arrays of the elements near ``tol``.
+
+    With a ``tol`` that is a float64 value, the exact difference ``D`` is
+    written as ``s + e`` (:func:`_two_sum`), so ``s`` is ``D`` rounded and
+    ``D <= tol`` exactly when ``s < tol``, or ``s == tol`` and ``e <= 0`` (and
+    so for ``-tol``). Two floats give ``D = x - y`` directly. A 64-bit integer
+    ``v`` against a float ``f`` is split first, both parts exact:
+    ``v - f = (v - trunc(f)) - (f - trunc(f))``, an int64 difference ``K``
+    and a fraction below 1; ``|K| > 2**53`` puts ``|D|`` beyond any
+    ``tol < 2**52``. Elements not reached so (a ``tol`` such as ``1/3``, a
+    float beyond ``2**63``, a ``uint64`` above ``2**63``) are decided with
+    fractions.
+    """
+    t = tol.t64
+    ok = np.zeros(x.shape, dtype=bool)
+    rest = np.ones(x.shape, dtype=bool)
+    if Fraction(t) == tol.exact:                      # tol is a float64 value
+        if x.dtype.kind in "iu" and x.dtype.itemsize == 8:
+            iv, f, flip = x, yf, False
+        elif y.dtype.kind in "iu" and y.dtype.itemsize == 8:
+            iv, f, flip = y, xf, True                 # D = x - y = -(v - f)
+        else:
+            iv = f = flip = None
+        with np.errstate(over="ignore", invalid="ignore"):
+            if iv is None:                            # floats of up to 64 bits, held exactly by xf and yf
+                s, e = _two_sum(xf, -yf)
+                done = np.isfinite(s)
+            else:
+                whole = np.trunc(f)
+                usable = np.abs(f) < 2.0 ** 63
+                if iv.dtype.kind == "u":
+                    usable &= iv < 2 ** 63
+                    iv = iv.view(np.int64)
+                w = np.where(usable, whole, 0.0).astype(np.int64)
+                k = iv - w                            # K = v - trunc(f), exact unless it wraps (|K| >= 2**63)
+                far = usable & ((((iv ^ w) & (iv ^ k)) < 0) | (k > 2 ** 53) | (k < -(2 ** 53)))
+                done = usable & ~far
+                s, e = _two_sum(np.where(done, k, 0).astype(np.float64), whole - f)   # K - frac(f)
+                if flip:
+                    s, e = -s, -e
+                if t < 2.0 ** 52:                     # |D| > |K| - 1 >= 2**53 > tol: not within (ok stays False)
+                    rest &= ~far
+            le = (s < t) | ((s == t) & (e <= 0))      # D <= tol
+            ge = (s > -t) | ((s == -t) & (e >= 0))    # D >= -tol
+        ok[done] = (le & ge)[done]
+        rest &= ~done
+    if rest.any():
+        r = np.flatnonzero(rest)
+        # exact Python ints and floats: float() of a float of up to 64 bits is exact
+        xs, ys = ((v[r].tolist() if v.dtype.kind in "iu" else map(float, vf[r].tolist())) for v, vf in ((x, xf), (y, yf)))
+        ok[r] = [abs(Fraction(a) - Fraction(b)) <= tol.exact for a, b in zip(xs, ys)]
+    return ok
 
 
 def _fast_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
@@ -797,6 +956,12 @@ def _fast_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
     if group == "r":
         if kx in "iu" and ky in "iu":
             return _ints_equal(x, y, np)              # two integers: exact, tol does not apply
+        if (kx == "f" and x.dtype.itemsize > 8) or (ky == "f" and y.dtype.itemsize > 8):
+            if not tol.zero:
+                return None                           # extended precision within a tol: exact comparison
+            if kx in "iu" or ky in "iu":              # numpy converts the integers to long double: exact
+                return bool(np.all(x == y))           # (NaN and infinities equal no integer)
+            return _floats_equal(x, y, np)
         if tol.zero:
             if kx in "iu":
                 return bool(_int_float_equal(x, y, np).all())
@@ -806,10 +971,103 @@ def _fast_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
         return _floats_close(x, y, tol, np)
     if group in "Mm":
         if x.dtype != y.dtype:
-            return None                               # two units: the exact comparison converts them
-        xi, yi = x.view(np.int64), y.view(np.int64)
+            return _times_equal(x, y, np)             # two units
+        xi, yi = x.view(np.int64), y.view(np.int64)   # native byte order (see _fast_array)
         return bool(np.all((xi == yi) & (xi != _NAT)))     # NaT equals nothing
     return bool(np.array_equal(x, y))                 # bools, complex numbers, strings, bytes: exact ==
+
+
+def _calendar_days(counts: Any, nat: Any, unit: str, mult: int, np: Any) -> Any:
+    """Days since 1970-01-01 of datetime64 counts of years or months, or None when a count is too large.
+
+    The proleptic Gregorian calendar of :func:`_days_from_civil`, on int64
+    arrays: counts of at most ``2**54`` years or months keep every step below
+    the int64 range. NaT counts are left out (their days are not used).
+    """
+    c = np.where(nat, 0, counts) if nat.any() else counts
+    if max(-int(c.min()), int(c.max())) > _CALENDAR_SPAN // mult:
+        return None
+    n = c * np.int64(mult)
+    if unit == "Y":                                   # January 1: in the year before, counted from March
+        y = n + 1969
+        doy = 306
+    else:
+        q = np.floor_divide(n, 12)
+        m = n - 12 * q + 1                            # the month, 1 to 12
+        y = q + 1970 - (m <= 2)
+        doy = (153 * np.where(m > 2, m - 3, m + 9) + 2) // 5
+    era = np.floor_divide(y, 400)
+    yoe = y - 400 * era
+    return era * 146097 + yoe * 365 + yoe // 4 - yoe // 100 + doy - 719468
+
+
+def _multiples_equal(cx: Any, fx: int, cy: Any, fy: int, nat: Any, np: Any) -> bool:
+    """``cx * fx == cy * fy`` for every element, exactly in int64; never at a NaT position.
+
+    When the counts are small enough that neither product can leave the int64
+    range (checked on the largest count), both sides are scaled to the finer
+    unit and compared. Otherwise, as ``fx`` and ``fy`` are positive and
+    coprime, the products are equal exactly when ``fy`` divides ``cx``, ``fx``
+    divides ``cy`` and ``cx / fy == cy / fx``: no product is formed, so
+    nothing can overflow. A factor beyond the int64 range has no multiple in
+    it but 0.
+    """
+    has_nat = bool(nat.any())
+    if fx > _I64_MAX or fy > _I64_MAX:
+        eq = (cx == 0) & (cy == 0)
+    else:
+        if has_nat:
+            cx, cy = np.where(nat, 0, cx), np.where(nat, 0, cy)   # NaT counts: never equal (masked below)
+        if (max(-int(cx.min()), int(cx.max())) <= _I64_MAX // fx
+                and max(-int(cy.min()), int(cy.max())) <= _I64_MAX // fy):
+            eq = (cx if fx == 1 else cx * np.int64(fx)) == (cy if fy == 1 else cy * np.int64(fy))
+        else:
+            eq = (cx if fy == 1 else cx // np.int64(fy)) == (cy if fx == 1 else cy // np.int64(fx))
+            if fy != 1:
+                eq &= cx % np.int64(fy) == 0
+            if fx != 1:
+                eq &= cy % np.int64(fx) == 0
+    return bool(np.all(eq & ~nat)) if has_nat else bool(eq.all())
+
+
+def _times_equal(x: Any, y: Any, np: Any) -> Optional[bool]:
+    """Two datetime64 (or two timedelta64) arrays of one shape in two units, compared exactly in int64.
+
+    Every unit from weeks to attoseconds is a whole number of attoseconds, and
+    two counts are compared as multiples of those lengths
+    (:func:`_multiples_equal`). Datetime64 counts of years and months are
+    compared in months when both units are years or months; against another
+    unit they are first turned into days by the calendar. A timedelta64 in
+    years or months equals only one in the same calendar unit (in whole years
+    or months); against any other duration every element differs. NaT equals
+    nothing. None (the exact comparison decides) for a calendar count beyond
+    ``2**54`` against a unit of fixed length, or a generic unit.
+    """
+    (ux, mx), (uy, my) = np.datetime_data(x.dtype), np.datetime_data(y.dtype)
+    if ux == "generic" or uy == "generic":
+        return None
+    cx, cy = x.view(np.int64), y.view(np.int64)
+    nx, ny = cx == _NAT, cy == _NAT
+    calendar = ("Y", "M")
+    if x.dtype.kind == "m":
+        if ux in calendar or uy in calendar:
+            if ux != uy:
+                return False                          # years, months and fixed lengths never equal each other
+            sx, sy = mx, my
+        else:
+            sx, sy = mx * _AS[ux], my * _AS[uy]
+    elif ux in calendar and uy in calendar:           # two instants in years or months: counted in months
+        sx, sy = mx * (12 if ux == "Y" else 1), my * (12 if uy == "Y" else 1)
+    else:
+        if ux in calendar:
+            cx, ux, mx = _calendar_days(cx, nx, ux, mx, np), "D", 1
+        if uy in calendar:
+            cy, uy, my = _calendar_days(cy, ny, uy, my, np), "D", 1
+        if cx is None or cy is None:
+            return None
+        sx, sy = mx * _AS[ux], my * _AS[uy]
+    g = math.gcd(sx, sy)
+    return _multiples_equal(cx, sx // g, cy, sy // g, nx | ny, np)
 
 
 def _fast_same(xa: Any, ka: str, xb: Any, kb: str, tol: _Tol) -> Optional[bool]:
