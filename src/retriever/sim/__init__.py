@@ -18,6 +18,9 @@ Clock helpers (:mod:`retriever.sim.clock`) take ticks explicitly; a binding
 supplies the ticks of a named clock (``"rows"``, ``"frames"``, or one an
 adapter registers with :meth:`Binding.add_clock`).
 
+Event alignment (:mod:`retriever.sim.events`) pairs a reference event list
+with a derived one, kind by kind, with a latency and a time tolerance per kind.
+
 The binding needs numpy.
 """
 
