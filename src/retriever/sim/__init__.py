@@ -12,6 +12,11 @@ columns and record their series path in ``expr.params["source"]``, so
     sim = Binding.from_series(times, {"body/box/pose": poses, "joint/lid/q": q})
     up = (pos(sim.body("box").pose)[2] > 0.1) & (sim.joint("lid").q > 0.5)
     sources(up)                       # ("body/box/pose", "joint/lid/q")
+    ref, ready = sim.reference(sim.body("box").pose, after=1.0)   # captured 1 s after reset
+
+Clock helpers (:mod:`retriever.sim.clock`) take ticks explicitly; a binding
+supplies the ticks of a named clock (``"rows"``, ``"frames"``, or one an
+adapter registers with :meth:`Binding.add_clock`).
 
 The binding needs numpy.
 """
@@ -32,6 +37,7 @@ from retriever.sim.binding import (
     pos,
     quat,
 )
+from retriever.sim.clock import Reference, frozen_after_reset, previous_sample, rate_ticks, reference
 from retriever.storage import sources
 
 __all__ = [
@@ -43,11 +49,16 @@ __all__ = [
     "KEYLESS",
     "KINDS",
     "LogEvent",
+    "Reference",
     "Sparse",
     "UnknownName",
     "ang",
+    "frozen_after_reset",
     "lin",
     "pos",
+    "previous_sample",
     "quat",
+    "rate_ticks",
+    "reference",
     "sources",
 ]

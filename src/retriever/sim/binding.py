@@ -62,6 +62,13 @@ hold sparse values) or a sorted array of times. Values do not depend on
 ``on``: the value at time ``t`` is the entry of the last row at or before
 ``t`` (missing for a sparse value if that row has none).
 
+Named clocks. A rule that needs a clock of its own (a reference captured at
+the first sample after a settle time, the previous sample, a reference frozen
+after reset) calls :meth:`Binding.reference`, :meth:`Binding.previous_sample`
+or :meth:`Binding.frozen_after_reset` with a clock *name*. ``"rows"`` and
+``"frames"`` are built in; an adapter adds the clocks of its source with
+:meth:`Binding.add_clock`. The helpers are in :mod:`retriever.sim.clock`.
+
 Sources. Every leaf records its series path in ``expr.params["source"]``
 (:meth:`Group.items` also records ``items`` and ``field``; a sparse leaf
 records ``sparse=True``), and an event list (:class:`Events`) has
@@ -76,12 +83,13 @@ The binding needs numpy.
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 import numpy as np
 
 import retriever
 from retriever.flow.types import Behavior, StreamExpr, TimedBuffer
+from retriever.sim.clock import Reference, frozen_after_reset, previous_sample, rate_ticks, reference
 from retriever.storage import Storage
 
 __all__ = [
@@ -359,12 +367,15 @@ class Binding:
     each event (for merging). ``body_roster`` names every body of the scene,
     also those not in ``series``. ``reset_time`` is the episode origin
     (default: the first row). ``sep`` separates the parts of a path.
+    ``default_clock`` is the clock the reference helpers use when none is
+    named (see :meth:`add_clock`).
     """
 
     def __init__(self, times: Any, series: Mapping[str, Any], on: Any = "rows", *,
                  frame_rows: Any = None, unavailable: Sequence[str] = (),
                  event_order: Optional[Mapping[str, Sequence[int]]] = None,
-                 body_roster: Any = None, reset_time: Optional[float] = None, sep: str = "/") -> None:
+                 body_roster: Any = None, reset_time: Optional[float] = None, sep: str = "/",
+                 default_clock: str = "rows") -> None:
         self.rows = np.asarray(times, dtype=float)
         if self.rows.ndim != 1 or (self.rows.size > 1 and not np.all(self.rows[1:] >= self.rows[:-1])):
             raise ValueError("times must be a sorted 1-D array")
@@ -395,6 +406,8 @@ class Binding:
         self._clock = retriever.stream(np.zeros(len(self.schedule)), times=self.schedule, kind="behavior")
         self._signals: dict = {}
         self._store: Optional[Storage] = None
+        self._clocks: dict = {}
+        self.default_clock = default_clock
         if event_order is None:                    # dict order of the event paths, then list order
             event_order, seq = {}, 0
             for path, entry in self._series.items():
@@ -663,7 +676,7 @@ class Binding:
     # Clocks -------------------------------------------------------------------------------------
 
     def clock(self, rate: float, on: Any = None, *, after: Optional[float] = None, tol: float = 1e-9) -> Any:
-        """Times of a clock that runs at ``rate`` seconds over the rows.
+        """Times of a clock that runs at ``rate`` seconds over the rows (:func:`~retriever.sim.clock.rate_ticks`).
 
         The first row is a tick; then a row at time ``t`` is a tick when
         ``t + tol >= next`` and sets ``next = t + rate``. ``tol`` absorbs
@@ -671,11 +684,55 @@ class Binding:
         in ``on`` are kept. With ``after``, the clock starts strictly after
         that time.
         """
-        ticks, next_t = [], -np.inf
-        start = 0 if after is None else int(self.rows.searchsorted(after, side="right"))
-        for k, t in enumerate(self.rows[start:], start=start):
-            if t + tol >= next_t:
-                ticks.append(k)
-                next_t = t + rate
-        times = self.rows[np.asarray(ticks, dtype=np.int64)]
-        return times if on is None else times[np.isin(times, on)]
+        return rate_ticks(self.rows, rate, tol=tol, after=after, on=on)
+
+    def add_clock(self, name: str, ticks: Callable[[], Any]) -> None:
+        """Register a named clock: ``ticks()`` gives its sorted times, read when a helper needs them.
+
+        ``"rows"`` and ``"frames"`` are built in. An adapter registers the
+        clocks of its source (for example the times at which a recorded
+        checker took its samples), so programs use them by name only through
+        :meth:`reference`, :meth:`previous_sample` and :meth:`frozen_after_reset`.
+        """
+        if name in ("rows", "frames"):
+            raise ValueError(f"clock {name!r} is built in")
+        self._clocks[name] = ticks
+
+    def ticks(self, clock: Optional[str] = None) -> Any:
+        """The times of a named clock (see :meth:`add_clock`); ``None`` is :attr:`default_clock`."""
+        clock = self.default_clock if clock is None else clock
+        if clock == "rows":
+            return self.rows
+        if clock == "frames":
+            if self.frames is None:
+                raise InputNotAvailable("clock 'frames' needs values recorded at frames (sparse values)")
+            return self.frames
+        if clock not in self._clocks:
+            raise UnknownName(f"unknown clock {clock!r} in this binding. Valid names: "
+                              f"{sorted(['rows', 'frames', *self._clocks])}")
+        return np.asarray(self._clocks[clock](), dtype=float)
+
+    def reference(self, value: Behavior, *, after: float, eps: float = 0.0, clock: Optional[str] = None) -> Reference:
+        """``value`` captured at the first tick of ``clock`` at least ``after - eps`` seconds after reset.
+
+        See :func:`retriever.sim.clock.reference`; the origin is :attr:`reset_time`.
+        """
+        return reference(value, self.ticks(clock), after=after, origin=self.reset_time, eps=eps)
+
+    def previous_sample(self, value: Behavior, *, clock: Optional[str] = None) -> Reference:
+        """``value`` at the previous tick of ``clock`` (:func:`retriever.sim.clock.previous_sample`)."""
+        return previous_sample(value, self.ticks(clock))
+
+    def frozen_after_reset(self, value: Behavior, seconds: float, *, clock: Optional[str] = None) -> Reference:
+        """``value`` frozen ``seconds`` after reset, and whether that time's tick of ``clock`` holds it.
+
+        For a value read from sparse leaves (:meth:`reads_frames`), ``ready``
+        is False when the last tick at or before the cutoff has no frame
+        (always False when the binding has no frames). Otherwise ``ready`` is
+        True. See :func:`retriever.sim.clock.frozen_after_reset`.
+        """
+        ticks = self.ticks(clock)
+        kept = None
+        if self.reads_frames(value):
+            kept = self.frames if self.frames is not None else np.empty(0)
+        return frozen_after_reset(value, seconds, origin=self.reset_time, ticks=ticks, kept=kept)

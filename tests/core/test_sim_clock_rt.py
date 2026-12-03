@@ -1,0 +1,101 @@
+"""retriever.sim.clock: rate clocks, references, previous samples and frozen references on given ticks."""
+
+from __future__ import annotations
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+from retriever import Behavior  # noqa: E402
+from retriever.sim import Binding, InputNotAvailable, Sparse, UnknownName  # noqa: E402
+from retriever.sim.clock import frozen_after_reset, previous_sample, rate_ticks, reference  # noqa: E402
+
+ROWS = np.round(np.arange(0.0, 0.2001, 0.01), 10)          # 21 rows, 0.01 s apart
+
+
+def test_rate_ticks_keeps_a_time_once_rate_seconds_passed():
+    times = np.array([0.0, 0.019, 0.02, 0.03, 0.04, 0.0599999999995, 0.07])
+    assert rate_ticks(times, 0.02).tolist() == [0.0, 0.02, 0.04, 0.0599999999995]   # tol absorbs float error
+    assert rate_ticks(times, 0.02, tol=0.0).tolist() == [0.0, 0.02, 0.04, 0.07]
+    assert rate_ticks(times, 0.02, after=0.0).tolist() == [0.019, 0.04, 0.0599999999995]
+    assert rate_ticks(times, 0.02, on=[0.02, 0.07]).tolist() == [0.02]
+    assert rate_ticks([], 0.02).tolist() == []
+    with pytest.raises(ValueError, match="sorted"):
+        rate_ticks([0.1, 0.0], 0.02)
+
+
+def test_binding_clock_is_rate_ticks_over_its_rows():
+    sim = Binding(ROWS, {})
+    assert sim.clock(0.05).tolist() == rate_ticks(ROWS, 0.05).tolist() == [0.0, 0.05, 0.1, 0.15, 0.2]
+    assert sim.clock(0.05, after=0.0).tolist() == rate_ticks(ROWS, 0.05, after=0.0).tolist()
+
+
+def test_reference_captures_the_first_tick_at_least_after_minus_eps_seconds_after_origin():
+    x = Behavior.sampled(ROWS, np.arange(21.0))
+    ticks = ROWS[::4]                                          # 0.0, 0.04, ..., 0.2
+    ref, ready = reference(x, ticks, after=0.1, origin=0.005)  # elapsed >= 0.1: first tick 0.12
+    assert [ref.at(t) for t in (0.1, 0.12, 0.2)] == [None, 12.0, 12.0]
+    assert [ready.at(t) for t in (0.11, 0.12, 0.2)] == [False, True, True]
+    ref_eps, _ = reference(x, ticks, after=0.12, origin=0.005, eps=0.01)    # elapsed >= 0.11: tick 0.12
+    late, _ = reference(x, ticks, after=0.12, origin=0.005)                  # elapsed >= 0.12: tick 0.16
+    assert ref_eps.at(0.2) == 12.0 and late.at(0.2) == 16.0
+    never, not_ready = reference(x, ticks, after=1.0)
+    assert never.at(0.2) is None and not_ready.at(0.2) is False
+
+
+def test_reference_keeps_a_missing_capture_missing():
+    values = np.ma.masked_invalid(np.where(ROWS == 0.12, np.nan, ROWS))
+    x = Behavior.sampled(ROWS, values)
+    ref, ready = reference(x, ROWS[::4], after=0.12)
+    assert ref.at(0.2) is None and ready.at(0.2) is True      # the tick came; its value is missing
+
+
+def test_previous_sample_is_missing_at_the_first_tick_and_unknown_after_a_missing_sample():
+    counts = np.ma.masked_invalid(np.array([1.0, 9.0, 2.0, 9.0, np.nan]))
+    t = ROWS[:5]
+    x = Behavior.sampled(t, counts)
+    prev, ready = previous_sample(x, t[::2])                   # ticks 0.0, 0.02, 0.04: values 1, 2, missing
+    assert [prev.at(s) for s in t[::2]] == [None, 1.0, 2.0]
+    assert [ready.at(s) for s in t[::2]] == [False, True, True]
+    same = ready & (x == prev)
+    assert [same.at(s) for s in t[::2]] == [False, False, None]   # 2 != 1; then unknown, not False
+    _, alone = previous_sample(x, [0.0])
+    assert alone.at(1.0) is False
+
+
+def test_frozen_after_reset_and_whether_its_tick_was_kept():
+    x = Behavior.sampled(ROWS, np.arange(21.0))
+    frozen, ready = frozen_after_reset(x, 0.1, origin=0.0)
+    assert frozen.at(0.2) == 10.0 and frozen.at(0.05) == 5.0 and ready.at(0.2) is True
+    _, kept = frozen_after_reset(x, 0.1, ticks=ROWS, kept=ROWS[::2])        # 0.10 is kept
+    _, lost = frozen_after_reset(x, 0.11, ticks=ROWS, kept=ROWS[::2])       # 0.11 is not
+    assert kept.at(0.2) is True and lost.at(0.2) is False
+    assert lost.at(0.04) is True                                            # before the cutoff: the current tick
+
+
+def test_binding_helpers_use_named_clocks_and_the_reset_time():
+    q = np.arange(21.0)
+    sim = Binding.from_series(ROWS, {"joint/lid/q": q, "body/box/pose": Sparse([0, 10], np.ones((2, 7)))},
+                              reset_time=0.02)
+    sim.add_clock("slow", lambda: ROWS[::5])                   # 0.0, 0.05, 0.1, 0.15, 0.2
+    ref, ready = sim.reference(sim.joint("lid").q, after=0.05, clock="slow")
+    assert ref.at(0.2) == 10.0 and ready.at(0.09) is False and ready.at(0.1) is True   # 0.1 - 0.02 >= 0.05
+    prev, _ = sim.previous_sample(sim.joint("lid").q, clock="slow")
+    assert prev.at(0.15) == 10.0
+    frozen, have = sim.frozen_after_reset(sim.body("box").pose, 0.08)       # cutoff 0.1: row 10 has a frame
+    assert have.at(0.2) is True and frozen.at(0.2).tolist() == [1.0] * 7
+    _, have_not = sim.frozen_after_reset(sim.body("box").pose, 0.09)        # cutoff 0.11: no frame
+    assert have_not.at(0.2) is False
+    _, dense = sim.frozen_after_reset(sim.joint("lid").q, 0.09)             # a dense value is always kept
+    assert dense.at(0.2) is True
+    assert sim.ticks("frames").tolist() == [0.0, 0.1]
+    with pytest.raises(UnknownName, match="slow"):
+        sim.ticks("fast")
+    with pytest.raises(ValueError, match="built in"):
+        sim.add_clock("rows", lambda: ROWS)
+    with pytest.raises(InputNotAvailable):
+        Binding(ROWS, {}).ticks("frames")
+    slow = Binding(ROWS, {"joint/lid/q": q}, default_clock="slow")
+    slow.add_clock("slow", lambda: ROWS[::5])
+    assert slow.ticks().tolist() == ROWS[::5].tolist()
+    assert slow.previous_sample(slow.joint("lid").q).value.at(0.15) == 10.0      # the default clock
