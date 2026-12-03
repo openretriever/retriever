@@ -35,7 +35,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from numbers import Number
+from fractions import Fraction
+from numbers import Integral, Number, Rational, Real
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence, Union
 
 from retriever.flow.types import EventStream
@@ -75,7 +76,9 @@ class Rule:
     ``tol``: the allowed deviation from ``latency`` in seconds (inclusive).
     ``fields``: payload fields that must be equal; a dotted name reads a nested
     mapping (``"a.b"``). ``field_tol``: the allowed absolute difference of two
-    numeric field values (also element by element in two numeric arrays).
+    numeric field values when at least one is a float (also element by element
+    in numeric arrays); two integers must be equal exactly (see
+    :func:`payload_diff`).
     ``eps``: float slack added to ``tol``. The four numbers must be finite and
     not bools.
     """
@@ -159,10 +162,31 @@ def _field(payload: Any, name: str) -> Any:
     return value
 
 
-def _number(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, Number):
-        return None
-    return float(value)
+def _is_real(value: Any) -> bool:
+    """A real number that is not a bool (Python and numpy integers and floats)."""
+    return isinstance(value, Real) and not isinstance(value, bool)
+
+
+def _exact(value: Any) -> Fraction:
+    """The exact rational value of a finite real number (an integer is never rounded)."""
+    if isinstance(value, Integral):
+        return Fraction(int(value))
+    return Fraction(value) if isinstance(value, Rational) else Fraction(float(value))
+
+
+def _same_number(a: Any, b: Any, tol: float) -> bool:
+    """Two real numbers (not bools) are equal by the payload rules of :func:`payload_diff`."""
+    if isinstance(a, Integral) and isinstance(b, Integral):
+        return int(a) == int(b)                       # integers: exact, no tolerance
+    if not (isinstance(a, Integral) or isinstance(b, Integral)):
+        x, y = float(a), float(b)                     # two floats: within tol, NaN equals NaN
+        if math.isnan(x) or math.isnan(y):
+            return math.isnan(x) and math.isnan(y)
+        return abs(x - y) <= tol
+    f = b if isinstance(a, Integral) else a           # an integer and a float: exact difference within tol
+    if not math.isfinite(float(f)):
+        return False
+    return abs(_exact(a) - _exact(b)) <= _exact(tol)
 
 
 def _is_array(value: Any) -> bool:
@@ -179,12 +203,17 @@ def _same_array(a: Any, b: Any, tol: float) -> bool:
         return False
     if x.shape != y.shape:
         return False
-    if x.dtype.kind in "iuf" and y.dtype.kind in "iuf":
-        x, y = x.astype(float), y.astype(float)
+    kinds = x.dtype.kind + y.dtype.kind
+    if kinds == "ff":
         both_nan = np.isnan(x) & np.isnan(y)
         with np.errstate(invalid="ignore"):
-            return bool(np.all(both_nan | (np.abs(x - y) <= tol)))
-    if x.dtype.kind != y.dtype.kind and "b" in (x.dtype.kind, y.dtype.kind):
+            return bool(np.all(both_nan | (np.abs(x.astype(float) - y.astype(float)) <= tol)))
+    if x.dtype.kind in "iu" and y.dtype.kind in "iu" and x.dtype == y.dtype:
+        return bool(np.array_equal(x, y))             # integers: exact, no float conversion
+    if x.dtype.kind in "iuf" and y.dtype.kind in "iuf":
+        # integers of two dtypes, or integers and floats: element by element as Python numbers
+        return all(_same_number(u, v, tol) for u, v in zip(x.ravel().tolist(), y.ravel().tolist()))
+    if x.dtype.kind != y.dtype.kind and "b" in kinds:
         return False                                  # a bool array never equals a number array
     try:
         return bool(np.array_equal(x, y))
@@ -193,11 +222,10 @@ def _same_array(a: Any, b: Any, tol: float) -> bool:
 
 
 def _same(a: Any, b: Any, tol: float) -> bool:
-    x, y = _number(a), _number(b)
-    if x is not None and y is not None:
-        if math.isnan(x) or math.isnan(y):
-            return math.isnan(x) and math.isnan(y)
-        return abs(x - y) <= tol
+    if _is_real(a) and _is_real(b):
+        return _same_number(a, b, tol)
+    x = a if _is_real(a) else None
+    y = b if _is_real(b) else None
     if _is_array(a) or _is_array(b):
         return _same_array(a, b, tol)
     if type(a) is type(b) and isinstance(a, (list, tuple)):
@@ -216,9 +244,18 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
     """The compared fields that differ: ``{field: [reference value, derived value]}``.
 
     A field one side does not have shows as :data:`ABSENT` and always differs.
-    Numbers (not bools) are equal within ``tol``; a bool never equals a number.
-    Arrays are equal when their shapes match and every element is equal
-    (numbers within ``tol``, NaN equal to NaN). Lists, tuples and dicts are
+    Numbers follow three rules, so a large integer (an ID above ``2**53``) is
+    never rounded to a float:
+
+    - two integers (Python or numpy) are equal only when they are equal
+      exactly; ``tol`` does not apply;
+    - two floats are equal within ``tol`` (NaN equals NaN);
+    - an integer and a float are equal when the float is finite and the exact
+      difference (no rounding of the integer) is at most ``tol``.
+
+    Bools are equal only to bools; a bool never equals a number. Arrays are
+    equal when their shapes match and every element is equal by the same
+    rules (integer arrays element by element as integers). Lists, tuples and dicts are
     equal when both have the same type, the same length or keys, and equal
     items by these rules, at any depth. A value whose comparison has no single
     truth value differs.
