@@ -246,6 +246,44 @@ def test_event_order_is_one_integer_per_event_of_an_event_path():
             Binding(T, s, event_order=order)
 
 
+def test_event_order_refuses_masked_and_time_arrays_and_names_the_first_key_that_fails():
+    s = series()
+    s["events/c/m"] = [(0.15, "first"), (0.3, "second")]
+    for dtype in (np.int64, np.uint64):
+        masked = np.ma.MaskedArray(np.array([0, 9], dtype=dtype), mask=[False, True])
+        message = r"event_order\['events/c/m'\] must be a sequence of integers, got MaskedArray"
+        with pytest.raises(TypeError, match=message):
+            Binding(T, s, event_order={"events/c/m": masked, "events/d/k": np.array([1, 5])})
+        with pytest.raises(TypeError, match="got MaskedArray"):    # no masked item: refused all the same
+            Binding(T, s, event_order={"events/c/m": np.ma.MaskedArray(np.array([0, 9], dtype=dtype))})
+    for unit in ("m8[ns]", "M8[ns]", "m8[s]", "M8[D]", "m8"):
+        times = np.array([0, 9]).astype(unit)
+        with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers, got an array of"):
+            Binding(T, s, event_order={"events/c/m": times})
+    with pytest.raises(ValueError, match="must hold integers"):
+        Binding(T, s, event_order={"events/c/m": [0, np.datetime64(1, "s")]})
+    with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers, got 1\.5"):
+        Binding(T, s, event_order={"events/c/m": [0, 1.5], "events/d/k": [0]})       # the first key decides
+    with pytest.raises(ValueError, match=r"event_order\['events/d/k'\] has 1 indices for 2 events"):
+        Binding(T, s, event_order={"events/d/k": [0], "events/c/m": [0, 1.5]})
+    with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers \(not bools\)"):
+        Binding(T, s, event_order={"events/d/k": [1, 5], "events/c/m": [0, True]})
+
+
+def test_event_order_is_copied_when_the_binding_is_made():
+    s = series()
+    s["events/c/m"] = [(0.15, "first"), (0.3, "second")]
+    for order in (np.array([1, 6]), np.array([1, 6], dtype=np.uint8), [1, 6], [np.int64(1), 6]):
+        sim = Binding(T, s, event_order={"events/c/m": [5, 9], "events/d/k": order})
+        assert [e.device for _, e in sim.events()][:2] == ["d", "c"]
+        order[0] = 7                                           # c first if the order were read now
+        assert [e.device for _, e in sim.events()][:2] == ["d", "c"]
+    arrays = {"events/c/m": np.array([5, 9]), "events/d/k": np.array([1, 6])}
+    sim = Binding(T, s, event_order=arrays)
+    arrays["events/d/k"][0] = 7
+    assert [e.device for _, e in sim.events()][:2] == ["d", "c"]
+
+
 def test_scheduled_puts_a_check_on_the_binding_schedule(sim):
     a = sim.device("d").a_on
     assert sim.scheduled(a) is a                                       # already on it

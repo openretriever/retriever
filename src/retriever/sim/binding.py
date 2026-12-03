@@ -86,7 +86,7 @@ The binding needs numpy.
 from __future__ import annotations
 
 from collections import abc
-from itertools import repeat
+from itertools import chain, repeat
 import operator
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
@@ -380,9 +380,43 @@ def _sorted_sparse(path: str, entry: Sparse, n_rows: int) -> Sparse:
     return Sparse(rows, values)
 
 
+_NDIM = operator.attrgetter("ndim")
+_DTYPE = operator.attrgetter("dtype")
+
+
 def _is_index(t: type) -> bool:
     """Instances of ``t`` are integers for ``event_order``: Python and numpy integers, not bools or timedeltas."""
     return issubclass(t, (int, np.integer)) and not issubclass(t, (bool, np.timedelta64))
+
+
+def _check_indices(path: str, items: Any) -> None:
+    """Raise for the first item of ``items`` that is not an integer index (see :func:`_is_index`)."""
+    if not all(map(_is_index, set(map(type, items)))):
+        v = next(v for v in items if not _is_index(type(v)))
+        rule = " (not bools)" if isinstance(v, (bool, np.bool_)) else ""
+        raise ValueError(f"event_order[{path!r}] must hold integers{rule}, got {v!r}")
+
+
+def _order_indices(path: str, order: Any, count: Optional[int], counts: Mapping[str, int]) -> list:
+    """One ``event_order`` item checked, as a new list of Python ints (see :func:`_event_order`)."""
+    if count is None:
+        raise ValueError(f"event_order: {path!r} is not an event path of the series (event paths: {sorted(counts)})")
+    if isinstance(order, np.ndarray):
+        if isinstance(order, np.ma.MaskedArray):
+            raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got MaskedArray "
+                            "(a masked item has no index)")
+        if order.ndim == 1 and order.dtype.kind in "mM":
+            raise ValueError(f"event_order[{path!r}] must hold integers, got an array of {order.dtype}")
+    if isinstance(order, np.ndarray) and order.ndim == 1:
+        items = order.tolist()
+    elif isinstance(order, abc.Sequence) and not isinstance(order, (str, bytes)):
+        items = order
+    else:
+        raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got {type(order).__name__}")
+    _check_indices(path, items)
+    if len(items) != count:
+        raise ValueError(f"event_order[{path!r}] has {len(items)} indices for {count} events")
+    return list(map(operator.index, items))
 
 
 def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
@@ -390,35 +424,33 @@ def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
 
     ``counts`` maps each event path of the series to its number of events. A
     key that is not one of them, an item that is not an integer (a bool, a
-    float, a timedelta), and a list whose length differs from the number of
-    events (``zip`` would drop the extra events) raise. A 1-D array of
-    integers is checked by its dtype and kept as it is; a list or tuple is
-    checked by the types of its items (one pass) and kept as a list.
+    float, a timedelta), an array of datetimes or timedeltas, a masked array,
+    and a sequence whose length differs from the number of events (``zip``
+    would drop the extra events) raise; the first key that fails, in key
+    order, names the error. Each item is kept as a new list of Python ints,
+    so a later change to the caller's sequence or array changes nothing.
+    When every item is a 1-D array of integers (checked by dtype: no item
+    is read), or every item is a plain list or tuple (checked by the types
+    of all their items at once), the items are checked together; any other
+    case is checked key by key (:func:`_order_indices`).
     """
     if not isinstance(event_order, abc.Mapping):
         raise TypeError(f"event_order must be a mapping from event paths to indices, got {type(event_order).__name__}")
-    out = {}
-    for path, order in event_order.items():
-        if path not in counts:
-            raise ValueError(f"event_order: {path!r} is not an event path of the series (event paths: {sorted(counts)})")
-        if isinstance(order, np.ndarray) and order.ndim == 1:
-            items = order if order.dtype.kind in "iu" else order.tolist()    # integers by dtype: no item is read
-        elif isinstance(order, abc.Sequence) and not isinstance(order, (str, bytes)):
-            items = order
-        else:
-            raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got {type(order).__name__}")
-        types = None if items is order and isinstance(order, np.ndarray) else set(map(type, items))
-        if types is not None and not all(map(_is_index, types)):
-            v = next(v for v in items if not _is_index(type(v)))
-            rule = " (not bools)" if isinstance(v, (bool, np.bool_)) else ""
-            raise ValueError(f"event_order[{path!r}] must hold integers{rule}, got {v!r}")
-        if len(items) != counts[path]:
-            raise ValueError(f"event_order[{path!r}] has {len(items)} indices for {counts[path]} events")
-        if types is None:
-            out[path] = items                         # read as Python ints where the events are ordered
-        else:
-            out[path] = list(items) if types <= {int} else list(map(operator.index, items))
-    return out
+    paths, orders = list(event_order), list(event_order.values())
+    kinds = set(map(type, orders))
+    if kinds == {np.ndarray}:
+        if (set(map(_NDIM, orders)) == {1} and all(d.kind in "iu" for d in set(map(_DTYPE, orders)))
+                and list(map(len, orders)) == list(map(counts.get, paths))):
+            return dict(zip(paths, map(np.ndarray.copy, orders), strict=True))    # integers by dtype: no item is read
+    elif kinds <= {list, tuple} and list(map(len, orders)) == list(map(counts.get, paths)):
+        copies = list(map(list, orders))
+        types = set(map(type, chain.from_iterable(copies)))
+        if types <= {int}:
+            return dict(zip(paths, copies, strict=True))
+        if all(map(_is_index, types)):
+            return dict(zip(paths, [list(map(operator.index, c)) for c in copies], strict=True))
+    return {path: _order_indices(path, order, counts.get(path), counts)
+            for path, order in zip(paths, orders, strict=True)}
 
 
 def _check_name(name: str, valid: Any, what: str) -> None:
@@ -556,12 +588,15 @@ class Binding:
         self._times = _readonly_times(self.rows)
         self._series = dict(series)
         self._tree: dict = {}
+        counts: dict = {}                          # event path -> its number of events
         for path, entry in list(self._series.items()):
             kind, name, key = self._split(path)
             if isinstance(entry, Sparse):
                 entry = self._series[path] = _sorted_sparse(path, entry, len(self.rows))
             elif kind != "events" and not _is_constant(entry) and len(entry) != len(self.rows):
                 raise ValueError(f"{path}: leading length {len(entry)}, expected {len(self.rows)} (one per time)")
+            if kind == "events":
+                counts[path] = len(entry)
             self._tree.setdefault(kind, {}).setdefault(name, {})[key] = entry
         if frame_rows is None:
             sparse = [np.asarray(e.rows) for e in self._series.values() if isinstance(e, Sparse)]
@@ -579,7 +614,6 @@ class Binding:
         self._store: Optional[Storage] = None
         self._clocks: dict = {}
         self.default_clock = default_clock
-        counts = {path: len(entry) for path, entry in self._series.items() if self._split(path)[0] == "events"}
         self._event_order: dict = {}
         if event_order is None:                    # dict order of the event paths, then list order
             seq = 0
