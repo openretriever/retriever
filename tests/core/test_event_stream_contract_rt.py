@@ -25,6 +25,14 @@ def test_timed_buffer_merge_with_a_buffer_is_eager():
     assert merged == [(0.0, "a"), (1.0, "b"), (2.0, "c")]
 
 
+def test_timed_buffer_merge_with_a_plain_sequence_is_eager():
+    buf = TimedBuffer([(0.0, "a"), (2.0, "c")])
+    for other in ([(1.0, "b")], ((1.0, "b"),)):
+        merged = buf.merge(other)
+        assert isinstance(merged, TimedBuffer)
+        assert merged == [(0.0, "a"), (1.0, "b"), (2.0, "c")]
+
+
 def test_filter_map_events_are_a_timed_buffer():
     stream = Behavior(lambda t: 2.0).filter_map(lambda v: v + 1.0)
     events = stream.events()

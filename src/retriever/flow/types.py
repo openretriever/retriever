@@ -812,10 +812,17 @@ class TimedBuffer(list, EventStream[T]):
     @overload
     def merge(self, other: "TimedBuffer[T]") -> "TimedBuffer[T]": ...
     @overload
+    def merge(self, other: "Sequence[Tuple[float, T]]") -> "TimedBuffer[T]": ...
+    @overload
     def merge(self, other: "EventStream[T]") -> "EventStream[T]": ...
-    def merge(self, other: "EventStream[T]") -> "EventStream[T]":
-        """Merge by timestamp: eager with another buffer, lazy (as EventStream.merge) otherwise."""
-        if not isinstance(other, TimedBuffer):
+    def merge(self, other: Any) -> "EventStream[T]":
+        """Merge by timestamp.
+
+        Eager (a new TimedBuffer) with another buffer or a plain sequence of
+        ``(t, value)`` events; lazy (as EventStream.merge) with any other
+        EventStream, which is re-read on each ``events()`` call.
+        """
+        if isinstance(other, EventStream) and not isinstance(other, TimedBuffer):
             return super().merge(other)
         combined = list(self) + list(other)
         combined.sort(key=lambda x: x[0])
