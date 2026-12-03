@@ -736,10 +736,9 @@ class _Units(NamedTuple):
 
         The unit of the first leaf is matched with numpy's dtype ``==``, one
         pass. That alone is not exact in general: numpy 1.26 to 2.5 give
-        ``u == v`` also when ``u``'s base is ``k`` (1
-        to 3) steps finer than ``v``'s and ``u``'s multiple divided by
-        ``v``'s, rounded down, is ``1000**k`` (so ``M8[2001ms] == M8[2s]``, in
-        that order only). A ``u`` with a multiple below 1000 is never such a
+        ``u == v`` also when ``u``'s base is ``k`` (1 to 3) steps finer than
+        ``v``'s and ``u``'s multiple divided by ``v``'s, rounded down, is
+        ``1000**k`` (so ``M8[2001ms] == M8[2s]``, in that order only). A ``u`` with a multiple below 1000 is never such a
         ``u``, so ``u == v`` then holds only for ``v == u`` exactly; for a
         larger multiple ``v == u`` is checked too (both hold only for one
         unit). Later numpy gives ``==`` for units of exactly one length, and
@@ -748,19 +747,23 @@ class _Units(NamedTuple):
         their NaTs equal nothing (:func:`_fast_compare`). A NaT, in any unit
         or none, equals nothing (:func:`_numpy_scalar_form`), so leaves in
         several units of which one is NaT equal no value: their units are not
-        read then. Else each leaf's dtype is read once, and leaves in a
-        second (third) unit are matched in the same way, one more pass over
-        the dtypes left; leaves in other units are matched by
-        ``np.datetime_data``: exact, one pass, and stopped at the 17th unit.
+        read then (nor their counts, for a first leaf that is NaT). Else
+        each leaf's dtype is read once, and leaves in a second (third) unit
+        are matched in the same way, one more pass over the dtypes left;
+        leaves in other units are matched by ``np.datetime_data``: exact,
+        one pass, and stopped at the 17th unit.
         """
         n = len(flat)
+        unit = flat[0].dtype
+        one = all(map(unit.__eq__, map(_DTYPE, flat))) and (
+            np.datetime_data(unit)[1] < _JOIN_FROM or all(map(operator.eq, map(_DTYPE, flat), repeat(unit))))
+        if not one and np.isnat(flat[0]):
+            return _WITH_NAT                          # a NaT first: no count is read
         raw = b"".join(flat)                          # each scalar's stored count (native byte order)
         if len(raw) != 8 * n:
             return None
         counts = np.frombuffer(raw, dtype=np.int64)
-        unit = flat[0].dtype
-        if all(map(unit.__eq__, map(_DTYPE, flat))) and (
-                np.datetime_data(unit)[1] < _JOIN_FROM or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
+        if one:
             return cls(shape, None, counts, [unit])   # one unit, the common case: NaT is read where compared
         if counts.min() == _NAT:                      # the least int64 is NaT
             return _WITH_NAT
