@@ -1,4 +1,4 @@
-"""Simulator values as Retriever streams, for task and check programs.
+"""Simulator values as Retriever streams, for check programs.
 
 A program reads simulator state only through a :class:`Binding`: named
 accessors (``sim.device(name).key``, ``sim.body(name).pose``, ...) that return
@@ -40,7 +40,7 @@ from retriever.sim.binding import (
     pos,
     quat,
 )
-from retriever.sim.clock import Reference, frozen_after_reset, previous_sample, rate_ticks, reference
+from retriever.sim.clock import Reference, elapsed, frozen_after_reset, previous_sample, rate_ticks, reference
 from retriever.storage import sources
 
 __all__ = [
@@ -56,6 +56,7 @@ __all__ = [
     "Sparse",
     "UnknownName",
     "ang",
+    "elapsed",
     "frozen_after_reset",
     "lin",
     "pos",

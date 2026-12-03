@@ -8,7 +8,7 @@ np = pytest.importorskip("numpy")
 
 from retriever import Behavior  # noqa: E402
 from retriever.sim import Binding, InputNotAvailable, Sparse, UnknownName  # noqa: E402
-from retriever.sim.clock import frozen_after_reset, previous_sample, rate_ticks, reference  # noqa: E402
+from retriever.sim.clock import elapsed, frozen_after_reset, previous_sample, rate_ticks, reference  # noqa: E402
 
 ROWS = np.round(np.arange(0.0, 0.2001, 0.01), 10)          # 21 rows, 0.01 s apart
 
@@ -99,3 +99,63 @@ def test_binding_helpers_use_named_clocks_and_the_reset_time():
     slow.add_clock("slow", lambda: ROWS[::5])
     assert slow.ticks().tolist() == ROWS[::5].tolist()
     assert slow.previous_sample(slow.joint("lid").q).value.at(0.15) == 10.0      # the default clock
+
+
+# Elapsed time at an exact boundary: a non-zero origin and 60 ticks per second.
+ORIGIN, HZ, SETTLE = 3.116, 60, 1.0
+GRID = ORIGIN + np.arange(1, 120) * (1 / HZ)                 # row k is k + 1 ticks after ORIGIN
+
+
+def test_elapsed_counts_whole_ticks_with_a_rate_and_subtracts_without():
+    by_ticks = elapsed(GRID, ORIGIN, HZ)
+    assert by_ticks.tolist() == [(k + 1) / HZ for k in range(len(GRID))]   # n / rate, as a tick counter
+    assert by_ticks[59] == 1.0
+    assert (GRID - ORIGIN)[59] < 1.0                                       # the float difference falls short
+    assert elapsed(GRID, ORIGIN).tolist() == (GRID - ORIGIN).tolist()
+    with pytest.raises(ValueError, match="whole number of ticks"):
+        elapsed(GRID + 0.004, ORIGIN, HZ)
+    with pytest.raises(ValueError, match="positive"):
+        elapsed(GRID, ORIGIN, 0.0)
+
+
+def test_reference_at_the_settle_boundary_with_a_tick_rate():
+    x = Behavior.sampled(GRID, np.arange(len(GRID), dtype=float))
+    ref, ready = reference(x, GRID, after=SETTLE, origin=ORIGIN, rate=HZ)  # elapsed >= 1.0: row 59
+    assert (ref.at(GRID[59]), ready.at(GRID[59])) == (59.0, True)
+    assert (ref.at(GRID[58]), ready.at(GRID[58])) == (None, False)
+    assert ref.at(GRID[-1]) == 59.0
+    late, late_ready = reference(x, GRID, after=SETTLE, origin=ORIGIN)       # t - origin >= 1.0: row 60
+    assert (late.at(GRID[59]), late_ready.at(GRID[59])) == (None, False)
+    assert late.at(GRID[-1]) == 60.0
+    eps, _ = reference(x, GRID, after=SETTLE, origin=ORIGIN, eps=1e-8)      # a slack makes the forms agree
+    assert eps.at(GRID[-1]) == 59.0
+
+
+def test_binding_reference_uses_its_tick_rate():
+    q = np.arange(len(GRID), dtype=float)
+    sim = Binding.from_series(GRID, {"joint/lid/q": q}, reset_time=ORIGIN, tick_rate=HZ)
+    ref, ready = sim.reference(sim.joint("lid").q, after=SETTLE)
+    assert (ref.at(GRID[59]), ready.at(GRID[59]), ready.at(GRID[58])) == (59.0, True, False)
+    plain = Binding.from_series(GRID, {"joint/lid/q": q}, reset_time=ORIGIN)
+    assert plain.tick_rate is None and plain.reference(plain.joint("lid").q, after=SETTLE).value.at(GRID[-1]) == 60.0
+    with pytest.raises(ValueError, match="tick_rate"):
+        Binding(GRID, {}, tick_rate=-1.0)
+
+
+def test_previous_sample_counts_a_repeated_tick_time_once():
+    x = Behavior.sampled([1.0, 2.0, 3.0], [10.0, 20.0, 30.0])
+    prev, ready = previous_sample(x, [1.0, 1.0, 2.0, 3.0])
+    assert [ready.at(t) for t in (1.0, 2.0, 3.0)] == [False, True, True]
+    assert [prev.at(t) for t in (1.0, 2.0, 3.0)] == [None, 10.0, 20.0]
+    _, alone = previous_sample(x, [1.0, 1.0])
+    assert alone.at(3.0) is False                    # one tick time: no previous sample, never ready
+
+
+def test_frozen_after_reset_validates_kept_and_ticks_by_name():
+    x = Behavior.sampled(ROWS, np.arange(21.0))
+    with pytest.raises(ValueError, match="kept must be a sorted"):
+        frozen_after_reset(x, 0.1, kept=[0.2, 0.0])
+    with pytest.raises(ValueError, match="kept must be a sorted"):
+        frozen_after_reset(x, 0.1, ticks=ROWS, kept=[[0.0, 0.1]])
+    with pytest.raises(ValueError, match="ticks must be a sorted"):
+        frozen_after_reset(x, 0.1, ticks=ROWS[::-1], kept=ROWS)

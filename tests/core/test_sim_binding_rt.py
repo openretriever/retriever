@@ -294,3 +294,44 @@ def test_from_storage_reads_dotted_columns_and_matches_from_series():
     assert [t for t, _ in sim.device("bell").events("ring")] == [0.2]
     with pytest.raises(ValueError, match="frame_rows"):
         Binding.from_storage(store, sparse=["body.box.pose"])
+
+
+def test_sparse_rows_in_any_order_are_sorted_with_their_values():
+    sim = Binding.from_series(T, {"body/box/x": Sparse([3, 1], np.array([30.0, 10.0])),
+                                  "body/lid/x": Sparse(np.array([4, 0]), [{"k": 4}, {"k": 0}])})
+    assert [sim.body("box").x.at(t) for t in T] == [None, 10.0, None, 30.0, None]
+    assert sim.body("lid").x.at(0.0) == {"k": 0} and sim.body("lid").x.at(0.4) == {"k": 4}
+    assert list(sim.frame_rows) == [0, 1, 3, 4]
+    with pytest.raises(ValueError, match="distinct"):
+        Binding.from_series(T, {"body/box/x": Sparse([2, 1, 2], np.zeros(3))})
+    with pytest.raises(ValueError, match="indices of the 5 times"):
+        Binding.from_series(T, {"body/box/x": Sparse([0, 5], np.zeros(2))})
+    with pytest.raises(ValueError, match="row indices"):
+        Binding.from_series(T, {"body/box/x": Sparse([0.5], np.zeros(1))})
+
+
+def test_value_rules_of_storage_leaves():
+    # A Storage column is the leaf of every value, so these follow Storage.behavior:
+    sim = Binding.from_series(T, {
+        "body/box/x": Sparse([0, 2], np.array([np.nan, 2.0])),
+        "device/d/level": [1.0, None, 2.0, 3.0, 4.0],
+        "device/d/kept": Constant({"a": 1.0, "b": 2.0}),
+        "device/d/tags": [{"a": "u", "b": "w"}] * 5,
+    })
+    assert sim.body("box").x.at(0.0) is None          # a missing sparse value reads None, not a masked scalar
+    assert (sim.body("box").x > 1.0).at(0.0) is None
+    level = sim.device("d").level
+    assert level.at(0.1) is None and level.at(0.2) == 2.0
+    assert level.dtype is None                         # a list holding None declares no dtype
+    assert sim.device("d").items("kept", ["a", "b"]).at(0.3).tolist() == [1.0, 2.0]   # a Constant dict is read
+    tags = sim.device("d").items("tags", ["a", "b"])
+    assert tags.at(0.0).tolist() == ["u", "w"] and tags.shape is None   # an object item leaf declares no shape
+
+
+def test_reads_frames_counts_sparse_leaves_of_this_binding_only():
+    a = Binding.from_series(T, {"body/box/x": Sparse([1], np.array([1.0])), "joint/lid/q": np.zeros(5)})
+    b = Binding.from_series(T, {"body/box/x": Sparse([1], np.array([1.0]))})
+    assert a.reads_frames(a.body("box").x + a.joint("lid").q)
+    assert not a.reads_frames(a.joint("lid").q > 0)
+    assert not a.reads_frames(b.body("box").x > 0)     # another binding's sparse leaf
+    assert b.reads_frames(b.body("box").x > 0)

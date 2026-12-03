@@ -17,8 +17,14 @@ Each reference helper returns a :class:`Reference` ``(value, ready)``:
 ``value`` is the reference and ``ready`` a bool Behavior that says when it may
 be used. A missing input stays missing; the helpers never fill it.
 
-Elapsed time is measured from ``origin`` as ``t - origin``, as a rule written
-in elapsed seconds compares it.
+Elapsed time. :func:`elapsed` gives the seconds of each tick since ``origin``.
+Without ``rate`` it is the float difference ``t - origin``. With ``rate`` (ticks
+per second) it is ``n / rate`` with ``n`` the whole number of ticks since
+``origin``: the time a simulator reports when it counts integer ticks from
+reset and divides by its rate. The two forms can differ in the last bit, so a
+comparison at an exact boundary (``elapsed >= after`` with ``eps=0``) needs
+the form of the rule it restates. :meth:`Binding.reference` passes the
+binding's ``tick_rate``.
 """
 
 from __future__ import annotations
@@ -29,7 +35,7 @@ import numpy as np
 
 from retriever.flow.types import Behavior
 
-__all__ = ["Reference", "frozen_after_reset", "previous_sample", "rate_ticks", "reference"]
+__all__ = ["Reference", "elapsed", "frozen_after_reset", "previous_sample", "rate_ticks", "reference"]
 
 
 class Reference(NamedTuple):
@@ -39,11 +45,34 @@ class Reference(NamedTuple):
     ready: Behavior
 
 
-def _ticks(ticks: Any) -> np.ndarray:
+def _ticks(ticks: Any, name: str = "ticks") -> np.ndarray:
     t = np.asarray(ticks, dtype=float)
     if t.ndim != 1 or (t.size > 1 and not np.all(t[1:] >= t[:-1])):
-        raise ValueError("ticks must be a sorted 1-D array of times")
+        raise ValueError(f"{name} must be a sorted 1-D array of times")
     return t
+
+
+def elapsed(ticks: Any, origin: float = 0.0, rate: Optional[float] = None) -> np.ndarray:
+    """Seconds since ``origin`` at each tick.
+
+    Without ``rate``: ``t - origin``. With ``rate`` (ticks per second): ``n / rate``
+    where ``n = round((t - origin) * rate)`` is the whole number of ticks since
+    ``origin``. A tick more than 1e-9 s from a whole tick raises
+    ``ValueError``.
+    """
+    t = _ticks(ticks)
+    if rate is None:
+        return t - origin
+    rate = float(rate)
+    if not np.isfinite(rate) or rate <= 0:
+        raise ValueError(f"rate must be a positive number of ticks per second, got {rate!r}")
+    scaled = (t - origin) * rate
+    n = np.rint(scaled)
+    off = np.abs(scaled - n) / rate
+    if np.any(off > 1e-9):
+        k = int(np.argmax(off))
+        raise ValueError(f"tick {t[k]!r} is not a whole number of ticks of rate {rate!r} after origin {origin!r}")
+    return n / rate
 
 
 def rate_ticks(times: Any, rate: float, *, tol: float = 1e-9, after: Optional[float] = None,
@@ -67,16 +96,19 @@ def rate_ticks(times: Any, rate: float, *, tol: float = 1e-9, after: Optional[fl
     return out if on is None else out[np.isin(out, on)]
 
 
-def reference(value: Behavior, ticks: Any, *, after: float, origin: float = 0.0, eps: float = 0.0) -> Reference:
-    """``value`` captured at the first tick whose elapsed time ``t - origin`` is at least ``after - eps``.
+def reference(value: Behavior, ticks: Any, *, after: float, origin: float = 0.0, eps: float = 0.0,
+              rate: Optional[float] = None) -> Reference:
+    """``value`` captured at the first tick whose elapsed time is at least ``after - eps``.
 
-    ``value`` is the captured value from that tick on (missing before it, and
-    missing for good when the value at that tick is missing); ``ready`` is
-    True from that tick on and False before it, and False everywhere when no
-    tick qualifies. Several references with the same arguments share one tick.
+    The elapsed time is :func:`elapsed` ``(ticks, origin, rate)``, compared as
+    ``elapsed >= after - eps``. ``value`` is the captured value from that tick
+    on (missing before it, and missing for good when the value at that tick is
+    missing); ``ready`` is True from that tick on and False before it, and
+    False everywhere when no tick qualifies. Several references with the same
+    arguments share one tick.
     """
     ticks = _ticks(ticks)
-    k = int((ticks - origin).searchsorted(after - eps, side="left"))
+    k = int(elapsed(ticks, origin, rate).searchsorted(after - eps, side="left"))
     tick = float(ticks[k]) if k < len(ticks) else float("inf")
     return Reference(value.on(ticks).captured_at(0.0, origin=tick), Behavior.time() >= tick)
 
@@ -87,9 +119,10 @@ def previous_sample(value: Behavior, ticks: Any) -> Reference:
     At and before the first tick there is no previous sample: ``value`` is
     missing there and ``ready`` is False. Later, a missing sample gives a
     missing previous value while ``ready`` stays True, so the rule that reads
-    it is unknown, not False.
+    it is unknown, not False. Repeated tick times count once: one sample per
+    time.
     """
-    ticks = _ticks(ticks)
+    ticks = np.unique(_ticks(ticks))
     second = float(ticks[1]) if len(ticks) > 1 else float("inf")
     return Reference(value.on(ticks).prev(), Behavior.time() >= second)
 
@@ -101,12 +134,13 @@ def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, 
     ``ready`` tells whether the last tick at or before the cutoff is one of the
     ``kept`` times (the times that hold ``value``). Frozen the same way, it is
     True or False for the rest of the run. Without ``kept`` (every tick holds
-    the value), ``ready`` is True. ``ticks`` defaults to ``kept``.
+    the value), ``ready`` is True. ``ticks`` defaults to ``kept``. Both must be
+    sorted 1-D arrays of times.
     """
     frozen = value.frozen_after(seconds, origin=origin)
     if kept is None:
         return Reference(frozen, Behavior.constant(True))
-    kept_times = np.asarray(kept, dtype=float)
+    kept_times = _ticks(kept, "kept")
     ticks = kept_times if ticks is None else _ticks(ticks)
     have = Behavior.sampled(ticks, np.isin(ticks, kept_times), initial=False)
     return Reference(frozen, have.frozen_after(seconds, origin=origin))

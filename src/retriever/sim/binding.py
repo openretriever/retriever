@@ -68,12 +68,15 @@ after reset) calls :meth:`Binding.reference`, :meth:`Binding.previous_sample`
 or :meth:`Binding.frozen_after_reset` with a clock *name*. ``"rows"`` and
 ``"frames"`` are built in; an adapter adds the clocks of its source with
 :meth:`Binding.add_clock`. The helpers are in :mod:`retriever.sim.clock`.
+Elapsed time since reset is ``t - reset_time``, or whole ticks over
+``tick_rate`` when the binding has one (:func:`retriever.sim.clock.elapsed`).
 
 Sources. Every leaf records its series path in ``expr.params["source"]``
 (:meth:`Group.items` also records ``items`` and ``field``; a sparse leaf
 records ``sparse=True``), and an event list (:class:`Events`) has
 ``.source``. :func:`retriever.storage.sources` lists the paths an expression
-reads; :meth:`Binding.reads_frames` tells whether it reads a sparse value.
+reads; :meth:`Binding.reads_frames` tells whether it reads a sparse leaf of
+that binding.
 A kind listed in ``unavailable`` binds every path of that kind to an input
 that raises :class:`InputNotAvailable` when it is sampled.
 
@@ -270,6 +273,27 @@ def _is_constant(entry: Any) -> bool:
     return isinstance(entry, Constant) or not isinstance(entry, (Sparse, list, tuple, np.ndarray))
 
 
+def _sorted_sparse(path: str, entry: Sparse, n_rows: int) -> Sparse:
+    """``entry`` with its rows sorted (values move with them); rows must be distinct indices below ``n_rows``."""
+    if len(entry.rows) != len(entry.values):
+        raise ValueError(f"{path}: {len(entry.values)} values for {len(entry.rows)} rows")
+    rows = np.asarray(entry.rows)
+    if rows.ndim != 1 or (rows.size and (rows.dtype.kind not in "iuf" or np.any(rows != np.round(rows)))):
+        raise ValueError(f"{path}: Sparse rows must be a 1-D array of row indices")
+    rows = rows.astype(np.int64)
+    if rows.size and (rows.min() < 0 or rows.max() >= n_rows):
+        raise ValueError(f"{path}: Sparse rows must be indices of the {n_rows} times")
+    if np.all(rows[1:] > rows[:-1]):
+        return entry
+    order = np.argsort(rows, kind="stable")
+    rows = rows[order]
+    if np.any(rows[1:] == rows[:-1]):
+        raise ValueError(f"{path}: Sparse rows must be distinct (row {int(rows[1:][rows[1:] == rows[:-1]][0])} repeats)")
+    values = entry.values
+    values = values[order] if isinstance(values, np.ndarray) else [values[int(k)] for k in order]
+    return Sparse(rows, values)
+
+
 def _check_name(name: str, valid: Any, what: str) -> None:
     if name not in valid:
         raise UnknownName(f"unknown {what} {name!r} in this binding. Valid names: {sorted(valid)}")
@@ -364,35 +388,44 @@ class Binding:
     ``frame_rows`` are the rows that hold sparse values (default: the union of
     the :class:`Sparse` rows). ``unavailable`` lists kinds whose values this
     binding lacks. ``event_order`` gives, per event path, the recorded index of
-    each event (for merging). ``body_roster`` names every body of the scene,
+    each event (for merging). ``body_roster`` names every body the source has,
     also those not in ``series``. ``reset_time`` is the episode origin
-    (default: the first row). ``sep`` separates the parts of a path.
+    (default: the first row). ``tick_rate`` (ticks per second, default
+    ``None``) makes :meth:`reference` count elapsed time in whole ticks since
+    the origin (:func:`~retriever.sim.clock.elapsed`); without it, elapsed
+    time is ``t - reset_time``. ``sep`` separates the parts of a path.
     ``default_clock`` is the clock the reference helpers use when none is
     named (see :meth:`add_clock`).
+
+    A :class:`Sparse` entry may list its rows in any order; they are sorted
+    with their values. Its rows must be distinct indices of ``times``.
     """
 
     def __init__(self, times: Any, series: Mapping[str, Any], on: Any = "rows", *,
                  frame_rows: Any = None, unavailable: Sequence[str] = (),
                  event_order: Optional[Mapping[str, Sequence[int]]] = None,
                  body_roster: Any = None, reset_time: Optional[float] = None, sep: str = "/",
-                 default_clock: str = "rows") -> None:
+                 default_clock: str = "rows", tick_rate: Optional[float] = None) -> None:
         self.rows = np.asarray(times, dtype=float)
         if self.rows.ndim != 1 or (self.rows.size > 1 and not np.all(self.rows[1:] >= self.rows[:-1])):
             raise ValueError("times must be a sorted 1-D array")
         self.sep = sep
         self.body_roster = None if body_roster is None else frozenset(body_roster)
         self._reset_time = reset_time
+        if tick_rate is not None and not (np.isfinite(float(tick_rate)) and float(tick_rate) > 0):
+            raise ValueError(f"tick_rate must be a positive number of ticks per second, got {tick_rate!r}")
+        self.tick_rate = None if tick_rate is None else float(tick_rate)
+        """Ticks per second for :meth:`reference`, or ``None`` (elapsed time is ``t - reset_time``)."""
         self._times = _readonly_times(self.rows)
         self._series = dict(series)
         self._tree: dict = {}
-        for path, entry in self._series.items():
+        for path, entry in list(self._series.items()):
             kind, name, key = self._split(path)
-            self._tree.setdefault(kind, {}).setdefault(name, {})[key] = entry
             if isinstance(entry, Sparse):
-                if len(entry.rows) != len(entry.values):
-                    raise ValueError(f"{path}: {len(entry.values)} values for {len(entry.rows)} rows")
+                entry = self._series[path] = _sorted_sparse(path, entry, len(self.rows))
             elif kind != "events" and not _is_constant(entry) and len(entry) != len(self.rows):
                 raise ValueError(f"{path}: leading length {len(entry)}, expected {len(self.rows)} (one per time)")
+            self._tree.setdefault(kind, {}).setdefault(name, {})[key] = entry
         if frame_rows is None:
             sparse = [np.asarray(e.rows) for e in self._series.values() if isinstance(e, Sparse)]
             frame_rows = np.unique(np.concatenate(sparse)) if sparse else None
@@ -405,6 +438,7 @@ class Binding:
         """The evaluation schedule: the times at which every leaf of this binding is scheduled."""
         self._clock = retriever.stream(np.zeros(len(self.schedule)), times=self.schedule, kind="behavior")
         self._signals: dict = {}
+        self._sparse_leaves: dict = {}             # id -> leaf: the sparse leaves of this binding
         self._store: Optional[Storage] = None
         self._clocks: dict = {}
         self.default_clock = default_clock
@@ -603,13 +637,26 @@ class Binding:
         return value.on(self._clock)
 
     def reads_frames(self, value: Behavior) -> bool:
-        """True when ``value`` reads a sparse value (recorded only at frames, or unavailable).
+        """True when ``value`` reads a sparse leaf of this binding (recorded only at frames, or unavailable).
 
         It walks the recorded expression; an opaque function (``map``,
         ``lift2``) hides its inputs, so build programs with operators and
-        ``apply``.
+        ``apply``. A sparse leaf of another binding does not count; see
+        :func:`reads_sparse` for any sparse leaf.
         """
-        return reads_sparse(value)
+        seen: set = set()
+        todo = [value]
+        while todo:
+            b = todo.pop()
+            if id(b) in seen:
+                continue
+            seen.add(id(b))
+            if self._sparse_leaves.get(id(b)) is b:
+                return True
+            e = getattr(b, "expr", None)
+            if e is not None:
+                todo.extend(e.operands)
+        return False
 
     def _signal(self, path: str) -> Behavior:
         if path not in self._signals:
@@ -671,7 +718,9 @@ class Binding:
         return Behavior(sample)
 
     def _sparse_leaf(self, raw: Behavior, path: str) -> Behavior:
-        return _sourced(raw.on(self._clock), path, sparse=True)
+        leaf = _sourced(raw.on(self._clock), path, sparse=True)
+        self._sparse_leaves[id(leaf)] = leaf
+        return leaf
 
     # Clocks -------------------------------------------------------------------------------------
 
@@ -715,9 +764,11 @@ class Binding:
     def reference(self, value: Behavior, *, after: float, eps: float = 0.0, clock: Optional[str] = None) -> Reference:
         """``value`` captured at the first tick of ``clock`` at least ``after - eps`` seconds after reset.
 
-        See :func:`retriever.sim.clock.reference`; the origin is :attr:`reset_time`.
+        See :func:`retriever.sim.clock.reference`; the origin is :attr:`reset_time`
+        and the rate is :attr:`tick_rate`.
         """
-        return reference(value, self.ticks(clock), after=after, origin=self.reset_time, eps=eps)
+        return reference(value, self.ticks(clock), after=after, origin=self.reset_time, eps=eps,
+                         rate=self.tick_rate)
 
     def previous_sample(self, value: Behavior, *, clock: Optional[str] = None) -> Reference:
         """``value`` at the previous tick of ``clock`` (:func:`retriever.sim.clock.previous_sample`)."""
