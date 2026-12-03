@@ -303,18 +303,13 @@ def test_non_real_numbers_never_equal_reals_and_compare_by_exact_equality():
     assert same([1 + 0j, 2 + 1j], np.array([1 + 0j, 2 + 1j]))
 
 
-def test_list_vs_array_uses_the_vectorized_path_unless_items_are_mixed(monkeypatch):
+def test_list_vs_array_compares_exactly_on_both_paths():
     np = pytest.importorskip("numpy")
-    import retriever.sim.events as events
-
     big = 2**53
     floats = [0.5 * i for i in range(1000)]
     nested = [floats[i:i + 10] for i in range(0, 1000, 10)]
     ints = list(range(1000))
-    one_by_one = []
-    real_items = events._items
-    monkeypatch.setattr(events, "_items", lambda x: one_by_one.append(x.dtype.kind) or real_items(x))
-
+    # uniform lists: the vectorized path
     assert same(floats, np.array(floats))
     assert same(np.array(floats) + 1e-9, floats, tol=1e-6)
     assert not same(floats, np.array(floats) + 1e-3, tol=1e-6)
@@ -326,17 +321,14 @@ def test_list_vs_array_uses_the_vectorized_path_unless_items_are_mixed(monkeypat
     assert not same([2**63, 2**64 - 2], np.array([2**63, 2**64 - 1], dtype=np.uint64))
     assert same([True, False], np.array([True, False]))
     assert not same([True, False], np.array([1, 0]))
-    assert one_by_one == []                                     # none of these went one by one
-
-    assert same([2**64 - 1, 1], np.array([2**64 - 1, 1], dtype=np.uint64))   # asarray rounds: one by one
+    assert same([2**64 - 1, 1], np.array([2**64 - 1, 1], dtype=np.uint64))
     assert not same([2**64 - 2, 1], np.array([2**64 - 1, 1], dtype=np.uint64))
-
-    assert same([1, 0.5], np.array([1.0, 0.5]))                 # integers mixed with floats: one by one
+    assert same([1, 2], np.array([1, 2], dtype=np.int32))
+    assert not same([big + 1, 2], np.array([big, 2]).astype(np.float64))
+    # integers mixed with floats: the exact path
+    assert same([1, 0.5], np.array([1.0, 0.5]))
     assert not same([big + 1, 0.5], np.array([float(big), 0.5]))
     assert same([big, 0.5], np.array([float(big), 0.5]))
-    assert same([1, 2], np.array([1, 2], dtype=np.int32))       # another integer dtype: one by one
-    assert not same([big + 1, 2], np.array([big, 2]).astype(np.float64))
-    assert len(one_by_one) == 14                                # 7 comparisons, both sides
 
 
 def test_datetime_and_timedelta_lists_equal_arrays_in_a_common_unit():
