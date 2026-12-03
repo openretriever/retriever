@@ -1,0 +1,772 @@
+"""``Storage``, ``Column`` and ``EventTable`` (private; see :mod:`retriever.storage`)."""
+
+from __future__ import annotations
+
+import bisect
+import json
+import math
+import os
+import tempfile
+import uuid
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Dict, Iterable, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
+
+from retriever.flow import _behavior_values as _bv
+from retriever.flow._behavior_values import arrow_module, np_module
+from retriever.flow.types import Behavior, EventStream, TimedBuffer
+
+from retriever.storage import _arrow
+from retriever.storage._format import META_TIME
+
+BACKENDS = ("arrow", "numpy", "python")
+BACKEND_ENV = "RETRIEVER_STORAGE_BACKEND"
+ARROW_SUFFIXES = (".arrow", ".arrows", ".ipc", ".feather")
+ROWS_FILE = "rows.arrow"
+
+BackendName = Literal["arrow", "numpy", "python"]
+
+
+class ColumnMeta(NamedTuple):
+    """Static metadata of one sample of a column, as for ``Stream.dtype`` / ``shape``.
+
+    ``dtype`` is a numpy dtype, or ``None`` when unknown or not numeric
+    (strings, JSON values). ``shape`` is ``()`` for a scalar, a tuple for a
+    fixed-shape sample, or ``None`` for variable-length or unknown samples.
+    ``nullable`` is True when the column may hold nulls.
+    """
+
+    dtype: Any
+    shape: Optional[Tuple[int, ...]]
+    nullable: bool
+
+
+def resolve_backend(backend: Optional[str], default: str) -> str:
+    """Backend choice: explicit ``backend=``, then ``RETRIEVER_STORAGE_BACKEND``, then ``default``."""
+    source = "backend="
+    if backend is None:
+        env = os.environ.get(BACKEND_ENV, "").strip()
+        if env:
+            backend, source = env, BACKEND_ENV
+    if backend is None:
+        backend = default
+    if backend not in BACKENDS:
+        raise ValueError(f"{source} must be one of {BACKENDS} (got {backend!r})")
+    return backend
+
+
+def _python_to_numpy(values: Sequence[Any], meta: ColumnMeta) -> Any:
+    """A list column (``None`` = missing) -> ndarray or MaskedArray."""
+    np = np_module()
+    if meta.dtype is None:
+        out = np.empty(len(values), dtype=object)
+        for i, v in enumerate(values):
+            out[i] = v
+        return out
+    missing = [v is None for v in values]
+    if not any(missing):
+        return np.asarray(values, dtype=meta.dtype)
+    shape = meta.shape or ()
+    fill = np.zeros(shape, dtype=meta.dtype)
+    data = np.asarray([fill if v is None else v for v in values], dtype=meta.dtype)
+    mask = np.asarray(missing, dtype=bool).reshape((-1,) + (1,) * len(shape))
+    return np.ma.array(data, mask=np.broadcast_to(mask, data.shape).copy())
+
+
+def _numpy_to_python(values: Any) -> list:
+    """ndarray or MaskedArray -> list with ``None`` for masked rows / elements."""
+    np = np_module()
+    if values.dtype == object:
+        return [_bv.out(v) if isinstance(v, np.ndarray) else v for v in values]
+    if np.ma.isMaskedArray(values):
+        return [_bv.out(row) for row in values]
+    return values.tolist()
+
+
+def _numpy_meta(values: Any) -> ColumnMeta:
+    np = np_module()
+    if np.ma.isMaskedArray(values):
+        nullable = bool(np.ma.getmaskarray(values).any())
+    elif values.dtype == object:
+        nullable = any(v is None for v in values)
+    else:
+        nullable = False
+    if values.dtype.kind in "biuf":
+        return ColumnMeta(values.dtype, tuple(int(n) for n in values.shape[1:]), nullable)
+    return ColumnMeta(None, None, nullable)
+
+
+def _python_meta(values: Sequence[Any]) -> ColumnMeta:
+    nullable = any(v is None for v in values)
+    if _bv._np_or_none() is None:
+        return ColumnMeta(None, None, nullable)
+    dtype, shape = _bv.sampled_meta(list(values))
+    return ColumnMeta(dtype, shape, nullable)
+
+
+def _check_times(times: Any, what: str) -> None:
+    """Times must be 1-D, finite and sorted (checked once, when a Storage is made)."""
+    if isinstance(times, (list, tuple)):
+        prev = -math.inf
+        for t in times:
+            if t is None or not math.isfinite(t):
+                raise ValueError(f"{what}: times must be finite numbers (got {t!r})")
+            if t < prev:
+                raise ValueError(f"{what}: times must be sorted in non-decreasing order")
+            prev = t
+        return
+    np = np_module()
+    if np.ma.isMaskedArray(times) and np.ma.is_masked(times):
+        raise ValueError(f"{what}: the time column has nulls")
+    arr = np.asarray(times)
+    if arr.ndim != 1:
+        raise ValueError(f"{what}: times must be 1-D (got shape {arr.shape})")
+    if arr.size and not bool(np.all(np.isfinite(arr))):
+        raise ValueError(f"{what}: times must be finite (NaN or inf found)")
+    if arr.size > 1 and not bool(np.all(arr[1:] >= arr[:-1])):
+        raise ValueError(f"{what}: times must be sorted in non-decreasing order")
+
+
+class Column:
+    """One column of a :class:`Storage` view: a sample per row, with :class:`ColumnMeta`.
+
+    ``numpy()`` gives an ``ndarray``, or a ``MaskedArray`` when any value is
+    null. ``col[...]`` indexes the sample dims (basic indexing only) and is a
+    numpy strided view; Arrow has no strides, so ``arrow()`` of an indexed
+    column copies.
+    """
+
+    def __init__(self, storage: "Storage", name: str, key: Tuple[Any, ...] = ()):
+        self._storage = storage
+        self.name = name
+        self._key = key
+        meta = storage._meta[name]
+        if key:
+            if meta.shape is None:
+                raise TypeError(f"column {name!r} has no fixed sample shape to index")
+            np = np_module()
+            shape = np.empty((0,) + meta.shape)[(slice(None),) + key].shape[1:]
+            meta = meta._replace(shape=tuple(int(n) for n in shape))
+        self.meta: ColumnMeta = meta
+
+    @property
+    def dtype(self) -> Any:
+        return self.meta.dtype
+
+    @property
+    def shape(self) -> Optional[Tuple[int, ...]]:
+        return self.meta.shape
+
+    @property
+    def nullable(self) -> bool:
+        return self.meta.nullable
+
+    @property
+    def encoding(self) -> Optional[str]:
+        """``"json"`` for a column of JSON texts (field metadata ``retriever.encoding``), else ``None``."""
+        return None if self._key else self._storage._encoding(self.name)
+
+    def __len__(self) -> int:
+        return self._storage.num_rows
+
+    def __repr__(self) -> str:
+        return (f"Column({self.name!r}, rows={len(self)}, dtype={self.dtype}, "
+                f"shape={self.shape}, backend={self._storage.backend!r})")
+
+    def __getitem__(self, key: Any) -> "Column":
+        key = key if isinstance(key, tuple) else (key,)
+        for k in key:
+            if not (k is Ellipsis or k is None or isinstance(k, (int, slice))):
+                raise TypeError("Column[...] takes basic indices (int, slice, ..., None) over sample dims")
+        return Column(self._storage, self.name, self._key + key)
+
+    def numpy(self) -> Any:
+        """ndarray, or MaskedArray when any value is null. Zero-copy where the backend allows."""
+        values = self._storage._numpy(self.name)
+        if self._key:
+            values = values[(slice(None),) + self._key]
+        return values
+
+    def row_mask(self) -> Any:
+        """bool ndarray over rows: True where the whole row is null."""
+        return self._storage._row_mask(self.name)
+
+    def arrow(self) -> Any:
+        """This column as one ``pyarrow.Array`` (needs pyarrow)."""
+        if not self._key and self._storage.backend == "arrow":
+            return self._storage._arrow_slice(self.name)
+        return _arrow.numpy_to_column(self.numpy())[0]
+
+    def tolist(self) -> list:
+        """Python values, ``None`` for nulls (a copy)."""
+        st = self._storage
+        if not self._key and st.backend == "python":
+            return list(st._base[self.name][st._start:st._stop])
+        if not self._key and st.backend == "arrow":
+            return self._storage._arrow_slice(self.name).to_pylist()
+        return _numpy_to_python(self.numpy())
+
+    def __dlpack__(self, *, stream: Any = None, **kwargs: Any) -> Any:
+        """DLPack export; only for primitive data with no nulls (Arrow refuses nulls too)."""
+        target: Any = None
+        if not self._key and self._storage.backend == "arrow":
+            arr = self._storage._arrow_slice(self.name)
+            pa = arrow_module()
+            if (arr.null_count == 0 and hasattr(arr, "__dlpack__") and arr.type != pa.bool8()
+                    and _arrow._is_scalar_type(arr.type)):
+                target = arr
+        if target is None:
+            np = np_module()
+            values = self.numpy()
+            if np.ma.isMaskedArray(values) or values.dtype.kind not in "biuf":
+                raise BufferError(f"column {self.name!r}: DLPack needs primitive data with no nulls")
+            target = values
+        try:
+            return target.__dlpack__(stream=stream, **kwargs)
+        except TypeError:
+            if not kwargs:
+                raise
+            return target.__dlpack__(stream=stream)  # producer without the newer keywords
+
+    def __dlpack_device__(self) -> Tuple[int, int]:
+        return (1, 0)  # kDLCPU: storage buffers are host memory
+
+    def behavior(self, *, initial: Any = None) -> Behavior[Any]:
+        """A sampled :class:`Behavior` over this column (see :meth:`Storage.behavior`)."""
+        return self._storage._behavior(self, initial)
+
+    def events(self) -> "EventTable":
+        """An :class:`EventTable` with one event per row (see :meth:`Storage.events`)."""
+        return EventTable.of(self._storage, self.name, self._key)
+
+
+class Storage:
+    """Immutable columns that share one sorted time axis. Methods return views.
+
+    The model follows a tensor library's storage plus views: one set of
+    buffers per recording, and ``rows()``, ``between()``, ``select()`` and
+    ``Column[...]`` are views into it. ``copy()`` gives owned memory.
+
+    Backends:
+
+    - ``"arrow"`` (needs pyarrow): Arrow arrays; IPC files, ``mmap`` and
+      zero-copy sharing across processes.
+    - ``"numpy"``: in-memory numpy arrays (``MaskedArray`` for nulls); ``.npz`` files.
+    - ``"python"``: Python lists (``None`` for nulls); needs neither numpy nor pyarrow.
+
+    Backend choice: explicit ``backend=``, then the ``RETRIEVER_STORAGE_BACKEND``
+    environment variable, then automatic from the input type (``.arrow`` file
+    or Arrow table -> arrow, ``.npz`` or numpy arrays -> numpy, lists ->
+    python). Opening an Arrow file without pyarrow raises ``ImportError``
+    naming the ``retriever[arrow]`` extra.
+
+    The time column is named by ``time`` (schema metadata ``retriever.time``
+    in a file). Times must be finite and sorted; that is checked once, when
+    the root storage is made. A storage made with ``time=None`` has no time
+    axis (``rows()`` and ``select()`` still work).
+    """
+
+    device: str = "cpu"  # Arrow and numpy buffers are host memory
+
+    def __init__(self, *, backend: str, base: Dict[str, Any], meta: Dict[str, ColumnMeta],
+                 time: Optional[str], length: int, metadata: Optional[Mapping[str, str]] = None,
+                 start: int = 0, stop: Optional[int] = None, names: Optional[Tuple[str, ...]] = None,
+                 keepalive: Any = None, check: bool = True):
+        self.backend: str = backend
+        self._base = base
+        self._meta = meta
+        self._time = time
+        self._length = length
+        self._start = start
+        self._stop = length if stop is None else stop
+        self._names = tuple(base) if names is None else names
+        self.metadata: Dict[str, str] = dict(metadata or {})
+        self._keepalive = keepalive
+        self._cache: Dict[str, Any] = {}
+        self._encodings: Dict[str, Optional[str]] = {}
+        self._fieldmeta: Dict[str, Dict[str, str]] = {}
+        self._buffer: Any = None
+        if time is not None and time not in base:
+            raise KeyError(f"time column {time!r} is not a column")
+        if check and time is not None:
+            _check_times(self._time_values(), "Storage")
+
+    # -- construction --------------------------------------------------------
+
+    @classmethod
+    def from_numpy(cls, times: Any, columns: Mapping[str, Any], *, masks: Optional[Mapping[str, Any]] = None,
+                   time: str = "time_s", metadata: Optional[Mapping[str, str]] = None,
+                   backend: Optional[str] = None) -> "Storage":
+        """Storage from a 1-D time array and per-column arrays with the same leading length.
+
+        ``masks[name]`` (bool, same shape as the column) marks missing elements;
+        a ``MaskedArray`` column keeps its own mask. Arrays are not copied.
+        The default backend is ``"numpy"``.
+        """
+        np = np_module()
+        chosen = resolve_backend(backend, "numpy")
+        t = np.asarray(times, dtype=float)
+        base: Dict[str, Any] = {time: t}
+        n = len(t)
+        for name, values in columns.items():
+            if name == time:
+                raise ValueError(f"column {name!r} has the time column's name")
+            arr = values if np.ma.isMaskedArray(values) else np.asarray(values)
+            if masks is not None and name in masks:
+                arr = np.ma.array(np.ma.getdata(arr), mask=np.asarray(masks[name], dtype=bool))
+            if arr.ndim == 0 or len(arr) != n:
+                raise ValueError(f"column {name!r} has {0 if arr.ndim == 0 else len(arr)} rows, times has {n}")
+            base[name] = arr
+        meta = {name: _numpy_meta(arr) for name, arr in base.items()}
+        store = cls(backend="numpy", base=base, meta=meta, time=time, length=n, metadata=metadata)
+        return store if chosen == "numpy" else store._convert(chosen)
+
+    @classmethod
+    def from_pylists(cls, times: Sequence[float], columns: Mapping[str, Sequence[Any]], *,
+                     time: str = "time_s", metadata: Optional[Mapping[str, str]] = None,
+                     backend: Optional[str] = None) -> "Storage":
+        """Storage from Python lists (``None`` = missing). The default backend is ``"python"``."""
+        chosen = resolve_backend(backend, "python")
+        t = [float(x) for x in times]
+        base: Dict[str, Any] = {time: t}
+        for name, values in columns.items():
+            values = list(values)
+            if len(values) != len(t):
+                raise ValueError(f"column {name!r} has {len(values)} rows, times has {len(t)}")
+            base[name] = values
+        meta = {name: _python_meta(vals) for name, vals in base.items()}
+        meta[time] = ColumnMeta(meta[time].dtype, (), False)
+        store = cls(backend="python", base=base, meta=meta, time=time, length=len(t), metadata=metadata)
+        return store if chosen == "python" else store._convert(chosen)
+
+    @classmethod
+    def from_arrow(cls, table: Any, *, time: Optional[str] = None, backend: Optional[str] = None,
+                   keepalive: Any = None) -> "Storage":
+        """Storage from a ``pyarrow.Table`` or ``RecordBatch`` (zero-copy for single-chunk columns).
+
+        ``time`` defaults to the schema metadata ``retriever.time``, then a
+        column named ``time_s``, else no time axis.
+        """
+        pa = arrow_module()
+        chosen = resolve_backend(backend, "arrow")
+        if isinstance(table, pa.RecordBatch):
+            table = pa.Table.from_batches([table])
+        schema = table.schema
+        metadata = {_arrow._text(k): _arrow._text(v) for k, v in (schema.metadata or {}).items()}
+        if time is None:
+            time = metadata.get(META_TIME) or ("time_s" if "time_s" in schema.names else None)
+        base: Dict[str, Any] = {}
+        meta: Dict[str, ColumnMeta] = {}
+        encodings: Dict[str, Optional[str]] = {}
+        fieldmeta: Dict[str, Dict[str, str]] = {}
+        for i, f in enumerate(schema):
+            col = table.column(i)
+            if col.num_chunks == 1:
+                arr = col.chunk(0)
+            elif col.num_chunks == 0:
+                arr = pa.array([], type=f.type)
+            else:
+                arr = col.combine_chunks()            # several record batches: one copy
+            dtype, shape, encoding = _arrow.arrow_meta(f)
+            base[f.name] = arr
+            meta[f.name] = ColumnMeta(dtype, shape, bool(arr.null_count) or pa.types.is_null(arr.type))
+            encodings[f.name] = encoding
+            fieldmeta[f.name] = _arrow.field_metadata(f)
+        if time is not None:
+            meta[time] = meta[time]._replace(dtype=np_module().dtype(float), shape=())
+        store = cls(backend="arrow", base=base, meta=meta, time=time, length=table.num_rows,
+                    metadata=metadata, keepalive=keepalive)
+        store._encodings = encodings
+        store._fieldmeta = fieldmeta
+        return store if chosen == "arrow" else store._convert(chosen)
+
+    @classmethod
+    def open(cls, path: Any, *, mmap: bool = True, columns: Optional[Iterable[str]] = None,
+             backend: Optional[str] = None, time: Optional[str] = None) -> "Storage":
+        """Open an Arrow IPC file (or a recording directory's ``rows.arrow``), or a ``.npz`` file.
+
+        With ``mmap=True`` an uncompressed Arrow file is memory-mapped and
+        columns are zero-copy views of the mapping, shared with every other
+        process that maps the same file. A compressed file is decompressed
+        once into this process's memory. ``columns`` reads only those columns
+        (plus the time column).
+        """
+        p = Path(path)
+        if p.is_dir():
+            p = p / ROWS_FILE
+        if p.suffix == ".npz":
+            return cls._open_npz(p, columns=columns, backend=backend)
+        if p.suffix not in ARROW_SUFFIXES:
+            raise ValueError(f"Storage.open: unknown file type {p.name!r} (expected .arrow or .npz)")
+        pa = arrow_module()                           # ImportError names retriever[arrow]
+        if mmap:
+            source = pa.memory_map(str(p), "r")
+            buffer = source.read_buffer()             # the whole mapping, zero-copy
+        else:
+            with pa.OSFile(str(p), "rb") as f:
+                buffer = f.read_buffer()
+        reader = pa.ipc.open_file(buffer)
+        schema = reader.schema
+        wanted = None
+        if columns is not None:
+            meta = {_arrow._text(k): _arrow._text(v) for k, v in (schema.metadata or {}).items()}
+            t_name = time or meta.get(META_TIME) or ("time_s" if "time_s" in schema.names else None)
+            names = list(columns)
+            missing = [c for c in names if c not in schema.names]
+            if missing:
+                raise KeyError(f"no columns {missing} in {p.name}")
+            keep = set(names) | ({t_name} if t_name else set())
+            wanted = [i for i, n in enumerate(schema.names) if n in keep]
+            reader = pa.ipc.open_file(buffer, options=pa.ipc.IpcReadOptions(included_fields=wanted))
+        table = reader.read_all()
+        store = cls.from_arrow(table, time=time, backend="arrow", keepalive=buffer)
+        store._buffer = buffer
+        chosen = resolve_backend(backend, "arrow")
+        return store if chosen == "arrow" else store._convert(chosen)
+
+    @classmethod
+    def _open_npz(cls, path: Path, *, columns: Optional[Iterable[str]], backend: Optional[str]) -> "Storage":
+        np = np_module()
+        with np.load(path, allow_pickle=False) as stored:
+            info = json.loads(str(stored["__retriever__"])) if "__retriever__" in stored.files else {}
+            time = info.get("time", "time_s")
+            names = [n for n in info.get("columns", stored.files) if not n.startswith("__")]
+            if columns is not None:
+                keep = set(columns) | {time}
+                names = [n for n in names if n in keep]
+            arrays = {}
+            for n in names:
+                arr = stored[n]
+                if f"__mask__/{n}" in stored.files:
+                    arr = np.ma.array(arr, mask=stored[f"__mask__/{n}"])
+                arrays[n] = arr
+        times = arrays.pop(time)
+        return cls.from_numpy(times, arrays, time=time, metadata=info.get("metadata"),
+                              backend=resolve_backend(backend, "numpy"))
+
+    # -- views ---------------------------------------------------------------
+
+    def _view(self, *, start: Optional[int] = None, stop: Optional[int] = None,
+              names: Optional[Tuple[str, ...]] = None) -> "Storage":
+        view = Storage.__new__(Storage)
+        view.__dict__.update(self.__dict__)
+        view._start = self._start if start is None else start
+        view._stop = self._stop if stop is None else stop
+        view._names = self._names if names is None else names
+        view._cache = {}
+        return view
+
+    @property
+    def num_rows(self) -> int:
+        return self._stop - self._start
+
+    def __len__(self) -> int:
+        return self.num_rows
+
+    @property
+    def time_name(self) -> Optional[str]:
+        return self._time
+
+    @property
+    def names(self) -> Tuple[str, ...]:
+        """Column names in this view (the time column included)."""
+        return self._names
+
+    @property
+    def schema(self) -> Dict[str, ColumnMeta]:
+        """dtype, shape and nullable of every column in this view."""
+        return {name: self._meta[name] for name in self._names}
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._names
+
+    def __repr__(self) -> str:
+        return f"Storage(backend={self.backend!r}, rows={self.num_rows}, columns={len(self._names)})"
+
+    @property
+    def times(self) -> Any:
+        """The time column as read-only float64; the same object on every call.
+
+        numpy and arrow backends give an ndarray (zero-copy for float64 data);
+        the python backend gives a tuple. Behaviors made from one storage
+        share this object, so they share one sampling schedule.
+        """
+        if self._time is None:
+            raise ValueError("this storage has no time column")
+        if "__times__" not in self._cache:
+            if self.backend == "python":
+                self._cache["__times__"] = tuple(self._base[self._time][self._start:self._stop])
+            else:
+                np = np_module()
+                t = self._numpy(self._time)
+                if t.dtype != np.float64:
+                    t = t.astype(np.float64)
+                if t.flags.writeable:
+                    t = t.view()
+                    t.flags.writeable = False
+                self._cache["__times__"] = t
+        return self._cache["__times__"]
+
+    def column(self, name: str) -> Column:
+        if name not in self._names:
+            raise KeyError(f"no column {name!r}")
+        return Column(self, name)
+
+    def __getitem__(self, name: str) -> Column:
+        return self.column(name)
+
+    def select(self, *names: str) -> "Storage":
+        """A view with only these columns (and the time column). Zero-copy."""
+        missing = [n for n in names if n not in self._names]
+        if missing:
+            raise KeyError(f"no columns {missing}")
+        keep = ((self._time,) if self._time is not None and self._time not in names else ()) + tuple(names)
+        return self._view(names=keep)
+
+    def rows(self, start: Optional[int], stop: Optional[int]) -> "Storage":
+        """A view of rows ``start:stop`` (slice rules). Zero-copy: an offset and a length."""
+        i, j, _ = slice(start, stop).indices(self.num_rows)
+        j = max(i, j)
+        return self._view(start=self._start + i, stop=self._start + j)
+
+    def between(self, t0: float, t1: float) -> "Storage":
+        """A view of the rows with ``t0 <= time < t1``. Zero-copy."""
+        times = self.times
+        if self.backend == "python":
+            i, j = bisect.bisect_left(times, t0), bisect.bisect_left(times, t1)
+        else:
+            i, j = (int(k) for k in times.searchsorted([t0, t1], side="left"))
+        return self.rows(i, max(i, j))
+
+    def copy(self) -> "Storage":
+        """A storage that owns its memory (writeable numpy arrays for the numpy backend)."""
+        np = np_module() if self.backend != "python" else None
+        base: Dict[str, Any] = {}
+        for name in self._names:
+            if self.backend == "arrow":
+                pa = arrow_module()
+                arr = self._arrow_slice(name)
+                base[name] = pa.concat_arrays([arr]) if len(arr) else arr
+            elif self.backend == "numpy":
+                base[name] = np.ma.copy(self._numpy(name)) if np.ma.isMaskedArray(
+                    self._numpy(name)) else np.array(self._numpy(name), copy=True)
+            else:
+                base[name] = list(self._base[name][self._start:self._stop])
+        out = Storage(backend=self.backend, base=base, meta={n: self._meta[n] for n in self._names},
+                      time=self._time, length=self.num_rows, metadata=self.metadata, check=False)
+        out._encodings = dict(self._encodings)
+        out._fieldmeta = dict(self._fieldmeta)
+        return out
+
+    def contiguous(self) -> "Storage":
+        """A view whose columns start at offset 0 (copies only sliced columns)."""
+        if self._start == 0 and self._stop == self._length:
+            return self
+        return self.copy()
+
+    # -- conversion ------------------------------------------------------------
+
+    def _convert(self, backend: str) -> "Storage":
+        if backend == self.backend:
+            return self
+        if backend == "python":
+            base = {n: self.column(n).tolist() for n in self._names}
+        elif backend == "numpy":
+            base = {n: self._numpy(n) for n in self._names}
+        else:
+            base, encodings = {}, {}
+            for n in self._names:
+                base[n], fmeta = _arrow.numpy_to_column(self._numpy(n))
+                encodings[n] = fmeta.get(_arrow.META_ENCODING)
+        meta = {n: self._meta[n] for n in self._names}
+        out = Storage(backend=backend, base=base, meta=meta, time=self._time, length=self.num_rows,
+                      metadata=self.metadata, keepalive=self._keepalive, check=False)
+        if backend == "arrow":
+            out._encodings = encodings
+        return out
+
+    def _encoding(self, name: str) -> Optional[str]:
+        return self._encodings.get(name)
+
+    def _arrow_slice(self, name: str) -> Any:
+        arr = self._base[name]
+        if self._start == 0 and self._stop == self._length:
+            return arr
+        return arr.slice(self._start, self.num_rows)
+
+    def _time_values(self) -> Any:
+        if self.backend == "python":
+            return self._base[self._time][self._start:self._stop]
+        return self._numpy(self._time)
+
+    def _numpy(self, name: str) -> Any:
+        key = "col:" + name
+        if key not in self._cache:
+            meta = self._meta[name]
+            if self.backend == "arrow":
+                values = _arrow.column_to_numpy(self._arrow_slice(name), meta.dtype, meta.shape,
+                                                self._encoding(name))
+            elif self.backend == "numpy":
+                values = self._base[name][self._start:self._stop]
+            else:
+                values = _python_to_numpy(self._base[name][self._start:self._stop], meta)
+            self._cache[key] = values
+        return self._cache[key]
+
+    def _row_mask(self, name: str) -> Any:
+        np = np_module()
+        if self.backend == "arrow":
+            return _arrow.row_mask(self._arrow_slice(name))
+        values = self._numpy(name)
+        if values.dtype == object:
+            return np.asarray([v is None for v in values], dtype=bool)
+        if not np.ma.isMaskedArray(values):
+            return np.zeros(len(values), dtype=bool)
+        mask = np.ma.getmaskarray(values)
+        return mask.reshape(len(mask), -1).all(axis=1) if mask.ndim > 1 else mask.copy()
+
+    # -- streams ----------------------------------------------------------------
+
+    def behavior(self, name: str, *, initial: Any = None) -> Behavior[Any]:
+        """A sampled :class:`Behavior` over one column: a view, not a copy.
+
+        Its schedule is :attr:`times` (shared by every Behavior of this
+        storage) and its ``dtype`` / ``shape`` come from the column metadata,
+        so a column that is null in every row keeps its dtype. Nulls are
+        missing values (``None`` for a scalar, masked elements for arrays).
+        NaN in a float column is missing too: it is masked here, at ingest.
+        """
+        return self._behavior(self.column(name), initial)
+
+    def _behavior(self, col: Column, initial: Any) -> Behavior[Any]:
+        np = np_module()
+        values = col.numpy()
+        if values.dtype.kind == "f":
+            nan = np.isnan(np.ma.getdata(values))
+            if nan.any():                             # NaN is missing (known=False)
+                mask = nan if not np.ma.isMaskedArray(values) else (np.ma.getmaskarray(values) | nan)
+                values = np.ma.array(np.ma.getdata(values), mask=mask)
+        b = Behavior.sampled(self.times, values, initial=initial)
+        meta = col.meta
+        dtype, shape = _bv.merge_initial(meta.dtype, meta.shape, initial)
+        if not _bv.same_dtype(dtype, b.dtype) or shape != b.shape:
+            b = replace(b, dtype=dtype, shape=shape)
+        return b
+
+    def events(self, name: str) -> "EventTable":
+        """An :class:`EventTable` with one event ``(time, value)`` per row of one column."""
+        return EventTable.of(self, name)
+
+    # -- saving and sharing -------------------------------------------------------
+
+    def to_arrow(self) -> Any:
+        """This view as a ``pyarrow.Table`` with ``retriever.*`` field and schema metadata."""
+        pa = arrow_module()
+        fields, arrays = [], []
+        for name in self._names:
+            meta = self._meta[name]
+            if self.backend == "arrow":
+                arr = self._arrow_slice(name)
+                fmeta = dict(self._fieldmeta.get(name, {}))
+                fmeta.update(_arrow.make_metadata(meta.dtype, meta.shape, self._encoding(name)))
+            else:
+                arr, fmeta = _arrow.numpy_to_column(self._numpy(name))
+                fmeta = dict(fmeta)
+                fmeta.update(_arrow.make_metadata(meta.dtype, meta.shape, fmeta.get(_arrow.META_ENCODING)))
+            nullable = name != self._time
+            fields.append(pa.field(name, arr.type, nullable=nullable, metadata=fmeta))
+            arrays.append(arr)
+        smeta = dict(self.metadata)
+        if self._time is not None:
+            smeta[META_TIME] = self._time
+        return pa.Table.from_arrays(arrays, schema=pa.schema(fields, metadata=smeta))
+
+    def save(self, path: Any, *, compression: Optional[str] = "zstd") -> None:
+        """Write an Arrow IPC file (``.arrow``; zstd by default) or a ``.npz`` file.
+
+        Use ``compression=None`` for a file other processes memory-map with
+        zero copy; compressed files are decompressed by each reader.
+        """
+        p = Path(path)
+        if p.suffix == ".npz":
+            self._save_npz(p, compressed=compression is not None)
+            return
+        pa = arrow_module()
+        table = self.to_arrow()
+        comp = None if compression in (None, "none", "uncompressed") else compression
+        opts = pa.ipc.IpcWriteOptions(compression=comp)
+        with pa.ipc.new_file(str(p), table.schema, options=opts) as writer:
+            writer.write_table(table, max_chunksize=max(1, table.num_rows))
+
+    def _save_npz(self, path: Path, *, compressed: bool) -> None:
+        np = np_module()
+        out: Dict[str, Any] = {}
+        for name in self._names:
+            values = self._numpy(name)
+            if values.dtype == object:
+                raise TypeError(f"column {name!r}: .npz holds numeric columns only; use .arrow")
+            out[name] = np.ma.getdata(values)
+            if np.ma.isMaskedArray(values):
+                out[f"__mask__/{name}"] = np.ma.getmaskarray(values)
+        out["__retriever__"] = np.array(json.dumps(
+            dict(time=self._time, columns=list(self._names), metadata=self.metadata)))
+        (np.savez_compressed if compressed else np.savez)(path, **out)
+
+    def share(self, directory: Any = None) -> Path:
+        """Write this view as an uncompressed IPC file for zero-copy sharing; return its path.
+
+        Other processes call ``Storage.open(path)`` and map the same pages.
+        The default directory is ``/dev/shm`` when it exists (RAM-backed on
+        Linux), else the system temporary directory. The caller removes the
+        file when every reader is done.
+        """
+        if directory is None:
+            directory = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+        path = Path(directory) / f"retriever-storage-{uuid.uuid4().hex}.arrow"
+        self.save(path, compression=None)
+        return path
+
+
+@dataclass(frozen=True, eq=False)
+class EventTable(EventStream[Any]):
+    """A lazy, columnar :class:`EventStream`: one event ``(time, value)`` per row of a storage column.
+
+    ``between(t0, t1)`` is a zero-copy view; ``events()`` builds the
+    ``(t, v)`` tuples, which is a copy. ``times`` and ``values`` are the
+    columns themselves.
+    """
+
+    storage: Any = field(default=None, compare=False, repr=False)
+    column_name: str = field(default="", compare=False)
+    key: Tuple[Any, ...] = field(default=(), compare=False, repr=False)
+
+    @staticmethod
+    def of(storage: Storage, name: str, key: Tuple[Any, ...] = ()) -> "EventTable":
+        col = Column(storage, name, key)
+
+        def build() -> TimedBuffer[Any]:
+            times = storage.times
+            if storage.backend == "python" and not key:
+                return TimedBuffer(list(zip(times, col.tolist())))
+            values = col.numpy()
+            np = np_module()
+            if values.dtype == object:
+                vals = [_bv.out(v) if isinstance(v, np.ndarray) else v for v in values]
+            else:
+                vals = [_bv.out(v) for v in values]
+            return TimedBuffer(list(zip(np.asarray(times).tolist(), vals)))
+
+        return EventTable(build, dtype=col.dtype, shape=col.shape, storage=storage,
+                          column_name=name, key=key)
+
+    @property
+    def times(self) -> Any:
+        return self.storage.times
+
+    @property
+    def values(self) -> Any:
+        return Column(self.storage, self.column_name, self.key).numpy()
+
+    def between(self, t0: float, t1: float) -> "EventTable":
+        """Events with ``t0 <= time < t1``, as a view."""
+        return EventTable.of(self.storage.between(t0, t1), self.column_name, self.key)
