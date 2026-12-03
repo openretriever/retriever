@@ -201,7 +201,7 @@ def _stacked_reals(arrays: Any) -> Optional[np.ndarray]:
     byte order).
     """
     d0, n = arrays[0].dtype, len(arrays)
-    if d0.kind not in "iuf" or arrays[-1].dtype != d0:
+    if d0.kind not in "iuf" or arrays[0].ndim or arrays[-1].ndim or arrays[-1].dtype != d0:
         return None
     dtypes = map(_DTYPE, arrays)
     for start in range(0, n, _STEP):                  # stops at the first step that holds another dtype

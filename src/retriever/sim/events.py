@@ -745,10 +745,13 @@ class _Units(NamedTuple):
         larger multiple ``v == u`` is checked too (both hold only for one
         unit). Later numpy gives ``==`` for units of exactly one length, and
         a count read as stored then means the same time in either unit.
-        Leaves in other units are matched by ``np.datetime_data``: exact, one
-        pass, and stopped at the 17th unit.
+        Leaves in a second unit are matched in the same way, one more pass
+        over the leaves left; leaves in other units are matched by
+        ``np.datetime_data``: exact, one pass, and stopped at the 17th unit.
         """
         n = len(flat)
+        if np.isnat(flat[0]):
+            return _WITH_NAT
         raw = b"".join(flat)                          # each scalar's stored count (native byte order)
         if len(raw) != 8 * n:
             return None
@@ -760,28 +763,45 @@ class _Units(NamedTuple):
         if all(map(unit.__eq__, map(_DTYPE, flat))) and (
                 not joins or all(map(operator.eq, map(_DTYPE, flat), repeat(unit)))):
             return cls(shape, np.zeros(n, dtype=np.intp), counts, [unit])     # one unit, the common case
-        items, rest, units = flat, None, []           # leaves whose unit is still to be found, and where they are
-        if not joins:
-            other = ~np.fromiter(map(unit.__eq__, map(_DTYPE, flat)), bool, n)
-            units, rest = [unit], np.flatnonzero(other)
-            items = list(compress(flat, other.tolist()))
-        found: dict = {}                              # np.datetime_data of a unit -> its index in units
-        keys: list = []
-        for start in range(0, len(items), _UNIT_CHUNK):
-            part = list(map(np.datetime_data, map(_DTYPE, items[start:start + _UNIT_CHUNK])))
-            for key in dict.fromkeys(part):
-                if key not in found:
-                    if len(units) == 16:
-                        return None
-                    found[key] = len(units)
-                    units.append(items[start + part.index(key)].dtype)
-            keys += part
-        found_codes = np.fromiter(map(found.__getitem__, keys), np.intp, len(keys))
-        if rest is None:
-            return cls(shape, found_codes, counts, units)
+        items, rest, units = flat, np.arange(n), []   # leaves whose unit is still to be found, and where they are
         codes = np.zeros(n, dtype=np.intp)
-        codes[rest] = found_codes
+        while len(units) < 2:                         # the first two units by dtype ==, one pass each
+            unit = items[0].dtype
+            if np.datetime_data(unit)[1] >= _JOIN_FROM:
+                break
+            mine = np.fromiter(map(unit.__eq__, map(_DTYPE, items)), bool, len(items))
+            codes[rest[mine]] = len(units)
+            units.append(unit)
+            if mine.all():
+                return cls(shape, codes, counts, units)
+            other = ~mine
+            rest = rest[other]
+            items = list(compress(items, other.tolist()))
+        left = _unit_codes(items, units, np)
+        if left is None:
+            return None
+        codes[rest] = left
         return cls(shape, codes, counts, units)
+
+
+def _unit_codes(items: Sequence, units: list, np: Any) -> Any:
+    """The index in ``units`` of each time scalar's unit, by ``np.datetime_data``; None past 16 units.
+
+    A unit not yet in ``units`` is appended. The scalars are read in steps,
+    so a 17th unit stops the reading at once.
+    """
+    found: dict = {}                                  # np.datetime_data of a unit -> its index in units
+    keys: list = []
+    for start in range(0, len(items), _UNIT_CHUNK):
+        part = list(map(np.datetime_data, map(_DTYPE, items[start:start + _UNIT_CHUNK])))
+        for key in dict.fromkeys(part):
+            if key not in found:
+                if len(units) == 16:
+                    return None
+                found[key] = len(units)
+                units.append(items[start + part.index(key)].dtype)
+        keys += part
+    return np.fromiter(map(found.__getitem__, keys), np.intp, len(keys))
 
 
 def _units_compare(x: Any, y: Any, tol: _Tol, np: Any) -> Optional[bool]:
