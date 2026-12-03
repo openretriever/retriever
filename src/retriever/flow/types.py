@@ -307,11 +307,16 @@ class EventStream(Stream[T]):
     ``dtype`` and ``shape`` (optional, read-only) describe one event value;
     see :class:`Stream`. A ``TimedBuffer`` is a mutable list, so its
     metadata is always ``None``.
+
+    ``expr`` (optional, read-only) is the :class:`StreamExpr` of the built-in
+    operation that made the stream (``Behavior.rising`` records
+    ``("rising", (behavior,), {})``), else ``None``.
     """
 
     events: Callable[[], "TimedBuffer[T]"]
     dtype: Any = field(default=None, compare=False)
     shape: Optional[Tuple[int, ...]] = field(default=None, compare=False)
+    expr: Optional[StreamExpr] = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _normalize_meta(self, "EventStream")
@@ -1921,7 +1926,7 @@ class Behavior(Stream[T]):
         - ``missing="none"`` (the default): if any operand value is wholly
           missing (``None``), the result is ``None`` and ``fn`` is not
           called. An array with some masked or NaN elements is not missing
-          and is passed to ``fn`` as it is.
+          and is passed to ``fn``.
         - ``missing="any"``: if any operand value is missing or has any
           masked or NaN element (where :meth:`is_missing` is True), the
           result is ``None`` and ``fn`` is not called.
@@ -1929,6 +1934,13 @@ class Behavior(Stream[T]):
         With ``pass_missing=True``, ``fn`` is called with every value,
         including ``None``, and decides itself; it cannot be combined with
         ``missing="any"``. numpy scalars in the result become Python scalars.
+
+        NaN is missing: ``fn`` gets a NaN scalar as ``None`` and the NaN
+        elements of an array as masked elements (a ``numpy.ma.MaskedArray``).
+        ``numpy.ma`` reductions inside ``fn`` (``a.sum()``, ``np.mean(a)``)
+        skip masked elements, so they return a known value where the
+        built-in ``.sum()`` or ``.mean()`` returns missing. Use
+        ``missing="any"`` to keep "missing if any element is missing".
 
         Sampling schedule: the same rule as the other pointwise operations.
 
@@ -1949,6 +1961,7 @@ class Behavior(Stream[T]):
         any_missing = missing == "any"
 
         def value_fn(*values: Any) -> Any:
+            values = tuple(_bv.nan_as_missing(v) for v in values)
             if any_missing:
                 for v in values:
                     if _bv.has_missing(v):
@@ -2061,6 +2074,10 @@ class Behavior(Stream[T]):
         ``acc`` after the last scheduled time ``<= t``; before the first it is
         ``initial``. ``fn`` should return a new accumulator, not mutate it.
 
+        Missing values: ``fn`` receives the value with the NaN rule applied,
+        as ``apply`` does: a missing or NaN scalar is ``None``, and NaN
+        elements of an array are masked.
+
         Raises ``ValueError`` if this behavior has no sampling schedule
         (call ``.on(...)`` first).
 
@@ -2068,10 +2085,13 @@ class Behavior(Stream[T]):
             # Seconds spent above 30 degrees
             hot_s = temperature.scan(0.0, lambda acc, t, dt, v: acc + (dt if v > 30 else 0.0))
         """
+        def step(acc: Any, t: float, dt: float, v: Any) -> Any:
+            return fn(acc, t, dt, _bv.nan_as_missing(v))
+
         return self._scheduled_fold(
             "scan",
             start=lambda: initial,
-            step=fn,
+            step=step,
             project=None,
             operands=(self,),
             params={"initial": initial, "fn": fn},
@@ -2425,7 +2445,9 @@ class Behavior(Stream[T]):
             acc = tf.acc_at(math.inf)
             return TimedBuffer([(t, True) for t in list(acc[1])])
 
-        return EventStream(edges, dtype=_bv.named_dtype("bool"), shape=())
+        return EventStream(
+            edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), _params())
+        )
 
 
 def stream(

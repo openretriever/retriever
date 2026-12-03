@@ -3,7 +3,9 @@
 This module holds the parts of ``Behavior`` and ``EventStream`` that act on plain values:
 
 - the missing-value convention (a missing scalar is ``None``; missing array
-  elements are masked elements of a ``numpy.ma.MaskedArray``),
+  elements are masked elements of a ``numpy.ma.MaskedArray``; NaN is missing
+  everywhere: every operator reads a NaN scalar as ``None`` and a NaN array
+  element as a masked element, see :func:`norm`),
 - three-valued ``and`` / ``or`` / ``not`` and the reductions,
 - sampling-schedule helpers (timestamp views, fixed schedules),
 - ``TimeFold``, the incremental left fold over a time-sorted sequence that
@@ -110,28 +112,82 @@ def _mask_none(arr: Any) -> Any:
     return np.ma.array(data, mask=mask)
 
 
+def _mask_nan(arr: Any) -> Any:
+    """Mask the NaN elements of an array (NaN is missing); other arrays are unchanged.
+
+    A float or complex array (masked or not) with a NaN element becomes a
+    masked array with that element masked. An object array has its NaN
+    float elements masked. A 0-d array that is NaN becomes ``None``.
+    """
+    np = np_module()
+    kind = arr.dtype.kind
+    if kind in "fc":
+        data = np.ma.getdata(arr)
+        nan = np.isnan(data)
+    elif kind == "O":
+        data = np.ma.getdata(arr)
+        nan = np.vectorize(_is_nan_scalar, otypes=[bool])(data) if data.size else np.zeros(data.shape, bool)
+    else:
+        return arr
+    if not nan.any():
+        return arr
+    if arr.ndim == 0:
+        return None
+    return np.ma.array(data, mask=np.ma.getmaskarray(arr) | nan)
+
+
 def norm(value: Any) -> Any:
     """Return the canonical form of a sampled value.
 
-    ``None`` and the numpy masked constant become ``None``. Lists and tuples
-    become numpy arrays (``None`` elements become masked elements). Other
-    values are returned unchanged.
+    ``None``, the numpy masked constant and a NaN scalar become ``None``.
+    NaN elements of an array become masked elements (NaN is missing). Lists
+    and tuples become numpy arrays (``None`` elements become masked
+    elements). Other values are returned unchanged.
     """
     if value is None:
         return None
     np = np_module()
     if value is np.ma.masked:
         return None
-    if isinstance(value, np.ma.MaskedArray):
-        return value
     if isinstance(value, np.ndarray):
-        return _mask_none(value) if value.dtype == object else value
+        if value.dtype == object and not isinstance(value, np.ma.MaskedArray):
+            value = _mask_none(value)
+            if not isinstance(value, np.ndarray):
+                return norm(value)
+        return _mask_nan(value)
     if isinstance(value, (list, tuple)):
         try:
             arr = np.asarray(value)
         except ValueError:
             arr = np.asarray(value, dtype=object)
-        return _mask_none(arr) if arr.dtype == object else arr
+        if arr.dtype == object:
+            arr = _mask_none(arr)
+            if not isinstance(arr, np.ndarray):
+                return norm(arr)
+        return _mask_nan(arr)
+    if _is_nan_scalar(value) or (
+        isinstance(value, np.generic) and value.dtype.kind in "fc" and bool(np.isnan(value))
+    ):
+        return None
+    return value
+
+
+def nan_as_missing(value: Any) -> Any:
+    """A value with the NaN rule applied, without other conversions.
+
+    A NaN scalar (Python or numpy) becomes ``None``; an array with NaN
+    elements becomes a masked array with them masked. Other values
+    (lists included) are returned unchanged.
+    """
+    if value is None or isinstance(value, (list, tuple)):
+        return value
+    np = np_module()
+    if isinstance(value, np.ndarray):
+        return _mask_nan(value)
+    if _is_nan_scalar(value) or (
+        isinstance(value, np.generic) and value.dtype.kind in "fc" and bool(np.isnan(value))
+    ):
+        return None
     return value
 
 
