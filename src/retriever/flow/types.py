@@ -967,8 +967,8 @@ def _validate_sampled_times_values(times: Any, values: Any, what: str) -> Tuple[
 
 def _is_finite_real(x: Any) -> bool:
     return (
-        isinstance(x, numbers.Real)
-        and not isinstance(x, bool)
+        not isinstance(x, bool)
+        and isinstance(x, numbers.Real)
         and math.isfinite(float(x))
     )
 
@@ -1165,7 +1165,7 @@ class Behavior(Stream[T]):
             selected_button: Behavior[str] = Behavior.hold("none", button_clicks)
         """
         def held(t: float) -> T:
-            events = event_stream.events()
+            events: Iterable[Tuple[float, T]] = event_stream.events()
             if not isinstance(events, _SequenceABC):
                 events = list(events)
             # Number of events at or before time t; the last of them is the value.
@@ -1370,7 +1370,8 @@ class Behavior(Stream[T]):
         elif isinstance(schedule, EventStream):
             sched = _bv.EventTimes(schedule)
         elif callable(schedule):
-            sched = schedule
+            # callable() cannot check the signature; on() takes it as the documented Schedule.
+            sched = cast(Schedule, schedule)
         elif isinstance(schedule, Iterable):
             sched = _bv.FixedTimes(schedule)
         else:
@@ -1629,7 +1630,7 @@ class Behavior(Stream[T]):
     # Comparisons -----------------------------------------------------
 
     @overload  # type: ignore[override]
-    def __eq__(self, other: EventStream[Any]) -> EventStream[Any]: ...  # type: ignore[override]
+    def __eq__(self, other: EventStream[Any]) -> EventStream[Any]: ...
     @overload
     def __eq__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
     @overload
@@ -1638,7 +1639,7 @@ class Behavior(Stream[T]):
         return self._binary("eq", operator.eq, other)
 
     @overload  # type: ignore[override]
-    def __ne__(self, other: EventStream[Any]) -> EventStream[Any]: ...  # type: ignore[override]
+    def __ne__(self, other: EventStream[Any]) -> EventStream[Any]: ...
     @overload
     def __ne__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
     @overload
@@ -1979,6 +1980,7 @@ class Behavior(Stream[T]):
             return _bv.out(fn(*values))
 
         b = Behavior._pointwise("apply", value_fn, (self, *others))
+        assert b.expr is not None  # _pointwise always records its StreamExpr
         return Behavior(
             b.sample,
             schedule=b.schedule,
@@ -2050,9 +2052,11 @@ class Behavior(Stream[T]):
             # (False or 0.0 for every element); give it the gate's shape.
             base, full_shape = project, shape
 
-            def project(a: Any) -> Any:
+            def gate_project(a: Any) -> Any:
                 v = a if base is None else base(a)
                 return _bv.fill_shape(v, full_shape)
+
+            project = gate_project
 
         if project is None:
             sample_fn = tf.acc_at
@@ -2186,7 +2190,7 @@ class Behavior(Stream[T]):
             if times is None:
                 raise ValueError("Behavior.captured_at: the sampling schedule returned None (unknown)")
             if isinstance(times, np.ndarray):
-                k = int(times.searchsorted(cutoff, side="left"))
+                k = int(np.searchsorted(times, cutoff, side="left"))
             else:
                 k = bisect.bisect_left(times, cutoff)
             n = len(times)
