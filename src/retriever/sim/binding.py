@@ -85,6 +85,8 @@ The binding needs numpy.
 
 from __future__ import annotations
 
+from itertools import repeat
+import operator
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
 
@@ -92,8 +94,8 @@ import numpy as np
 
 import retriever
 from retriever.flow.types import Behavior, StreamExpr, TimedBuffer
-from retriever.sim.clock import (Reference, _rate, _reject_bools, _ticks, frozen_after_reset, previous_sample,
-                                 rate_ticks, reference)
+from retriever.sim.clock import (Reference, _rate, _real_array, _real_scalar, _ticks, frozen_after_reset,
+                                 previous_sample, rate_ticks, reference)
 from retriever.storage import Storage
 
 __all__ = [
@@ -227,45 +229,107 @@ def _item_value(entry: Any, name: str, field: Optional[str], default: Any) -> An
     return default if value is _ABSENT else value
 
 
-def _is_number(v: Any) -> bool:
-    return isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_))
+_BOOLS = (bool, np.bool_)
 
 
-def _has_bool(v: Any) -> bool:
-    """A bool, or a list, tuple or array that holds one at any depth."""
-    if isinstance(v, np.ndarray):
-        return v.dtype.kind == "b" or (v.dtype.kind == "O" and any(map(_has_bool, v.ravel())))
-    if isinstance(v, (list, tuple)):
-        return any(map(_has_bool, v))
-    return isinstance(v, (bool, np.bool_))
+def _is_number_type(t: type) -> bool:
+    """Python and numpy integers and floats, not bools (numpy makes timedelta64 an integer: not one)."""
+    return issubclass(t, (int, float, np.integer, np.floating)) and not issubclass(t, (bool, np.bool_, np.timedelta64))
+
+
+def _leaf_types(values: list) -> set:
+    """The types of the scalars inside lists, tuples and arrays, at any depth (an array gives its dtype's type)."""
+    out: set = set()
+    level = [values]
+    while level:
+        types: set = set()
+        for c in level:
+            types.update(map(type, c))
+        nested = []
+        for t in types:
+            if issubclass(t, (list, tuple)):
+                nested.extend(v for c in level for v in c if type(v) is t)
+            elif issubclass(t, np.ndarray):
+                for v in (v for c in level for v in c if type(v) is t):
+                    if v.dtype.kind == "O":
+                        nested.append(v.ravel().tolist())
+                    else:
+                        out.add(v.dtype.type)
+            else:
+                out.add(t)
+        level = nested
+    return out
+
+
+def _vectors(present: list) -> Any:
+    """The values as one array ``[k, ...]``, or None.
+
+    Every value must be a list, tuple or array of one shape. A bool array when
+    every scalar inside is a bool; a float array when every scalar is a number
+    (not a bool); None otherwise, so ``[True, 2]`` is never turned into numbers.
+    """
+    try:
+        arr = np.asarray(present)
+    except (TypeError, ValueError, OverflowError):
+        return None                                   # values of several shapes
+    if arr.ndim < 2 or arr.dtype.kind not in "biuf":
+        return None
+    leaves = _leaf_types(present)
+    if arr.dtype.kind == "b":
+        return arr if leaves <= set(_BOOLS) else None
+    return arr.astype(float) if all(map(_is_number_type, leaves)) else None
 
 
 def _item_array(rows: list) -> Any:
     """Per-time lists of item values as one array ``[times, items, ...]``; ``None`` is masked.
 
-    Bools give a bool array, numbers (and equal-shape numeric lists without a
-    bool) a float array, anything else an object array with ``None`` kept. A
-    list that holds a bool is never turned into numbers (``[True, 0]`` stays
-    as given, not ``[1.0, 0.0]``).
+    - every value a bool (Python or numpy): a bool array ``[times, items]``;
+    - every value a number (Python or numpy integer or float, not a bool): a
+      float array ``[times, items]``;
+    - every value a list, tuple or array of one shape holding only bools: a
+      bool array ``[times, items, ...]``; holding only numbers: a float array
+      ``[times, items, ...]``;
+    - anything else (strings, dicts, values of several shapes, a list that
+      mixes bools and numbers such as ``[True, 2]``, bool lists at some items
+      and number lists at others): an object array ``[times, items]`` that
+      holds the values as given.
+
+    A ``None`` value is masked (a whole vector for vector values); in a float
+    array NaN is missing too.
     """
-    present = [v for row in rows for v in row if v is not None]
+    n_t = len(rows)
     n = len(rows[0]) if rows else 0
+    flat = [v for row in rows for v in row]
+    missing = np.fromiter(map(operator.is_, flat, repeat(None)), bool, len(flat))
+    present = [v for v in flat if v is not None]
     if not present:
-        return np.ma.masked_all((len(rows), n))
-    missing = np.array([[v is None for v in row] for row in rows], dtype=bool).reshape(len(rows), n)
-    if all(isinstance(v, (bool, np.bool_)) for v in present):
-        data = np.array([[bool(v) if v is not None else False for v in row] for row in rows], dtype=bool)
-        return np.ma.array(data, mask=missing) if missing.any() else data
-    shape = np.shape(present[0])
-    numeric = all(_is_number(v) for v in present) or (
-        shape != () and all(np.shape(v) == shape for v in present)
-        and all(np.asarray(v).dtype.kind in "iuf" for v in present) and not any(map(_has_bool, present)))
-    if numeric:
-        blank = np.full(shape, np.nan)
-        data = np.array([[blank if v is None else np.asarray(v, dtype=float) for v in row] for row in rows],
-                        dtype=float).reshape((len(rows), n) + shape)
-        return _values(data)
-    data = np.empty((len(rows), n), dtype=object)
+        return np.ma.masked_all((n_t, n))
+    keep = ~missing
+    types = set(map(type, present))
+    values = None
+    if types <= set(_BOOLS):
+        values = np.fromiter(present, bool, len(present))
+    elif all(map(_is_number_type, types)):
+        try:
+            values = np.fromiter(present, float, len(present))
+        except (OverflowError, TypeError, ValueError):   # an integer too large for a float
+            values = None
+    elif all(issubclass(t, (list, tuple, np.ndarray)) for t in types):
+        values = _vectors(present)
+    if values is not None:
+        shape = values.shape[1:]
+        if values.dtype == bool:
+            data = np.zeros((n_t * n,) + shape, dtype=bool)
+            data[keep] = values
+            data = data.reshape((n_t, n) + shape)
+            if not missing.any():
+                return data
+            mask = np.broadcast_to(missing.reshape((n_t, n) + (1,) * len(shape)), data.shape).copy()
+            return np.ma.array(data, mask=mask)
+        data = np.full((n_t * n,) + shape, np.nan)
+        data[keep] = values
+        return _values(data.reshape((n_t, n) + shape))
+    data = np.empty((n_t, n), dtype=object)
     for k, row in enumerate(rows):
         for i, v in enumerate(row):
             data[k, i] = v
@@ -292,13 +356,13 @@ def _row_indices(what: str, rows: Any, n_rows: int) -> Any:
 
     An index is an integer, or a float that is finite and exactly integral
     (``2.0``). A bool, a fractional or non-finite float, a negative index (it
-    would count from the end) and an index ``>= n_rows`` raise ``ValueError``.
-    A bool raises also among integers (``[True, 0]``, which ``np.asarray``
-    would turn into ``[1, 0]``), and a bool mask is not accepted.
+    would count from the end), an index ``>= n_rows`` and a value that is not
+    a real number raise ``ValueError``. A bool raises also among integers
+    (``[True, 0]``, which ``np.asarray`` would turn into ``[1, 0]``), and a
+    bool mask is not accepted.
     """
-    _reject_bools(what, rows, "row indices")      # before np.asarray turns True into 1
-    array = np.asarray(rows)
-    if array.ndim != 1 or (array.size and array.dtype.kind not in "iuf"):
+    array = _real_array(what, rows, "row indices")     # before np.asarray turns True into 1
+    if array.ndim != 1:
         raise ValueError(f"{what} must be a 1-D array of row indices")
     if array.dtype.kind == "f" and array.size:
         if not np.all(np.isfinite(array)):
@@ -436,6 +500,12 @@ class Binding:
     a finite float that is exactly integral, in ``[0, len(times))``. A
     negative, fractional, non-finite or out-of-range index, or a bool, raises
     ``ValueError`` before any conversion, so ``-1`` never selects the last row.
+
+    ``times`` and an ``on`` array are sorted 1-D arrays of real numbers
+    without NaN; ``reset_time`` is a finite real number and ``tick_rate`` a
+    positive finite one. A bool (also one among numbers in a list), a
+    complex number, a datetime, a timedelta or a string raises
+    ``ValueError``.
     """
 
     def __init__(self, times: Any, series: Mapping[str, Any], on: Any = "rows", *,
@@ -443,13 +513,13 @@ class Binding:
                  event_order: Optional[Mapping[str, Sequence[int]]] = None,
                  body_roster: Any = None, reset_time: Optional[float] = None, sep: str = "/",
                  default_clock: str = "rows", tick_rate: Optional[float] = None) -> None:
-        _reject_bools("times", times)
-        self.rows = np.asarray(times, dtype=float)
-        if self.rows.ndim != 1 or (self.rows.size > 1 and not np.all(self.rows[1:] >= self.rows[:-1])):
+        self.rows = _real_array("times", times, "times").astype(float, copy=False)
+        if self.rows.ndim != 1 or (self.rows.size and np.isnan(self.rows).any()) \
+                or (self.rows.size > 1 and not np.all(self.rows[1:] >= self.rows[:-1])):
             raise ValueError("times must be a sorted 1-D array")
         self.sep = sep
         self.body_roster = None if body_roster is None else frozenset(body_roster)
-        self._reset_time = reset_time
+        self._reset_time = None if reset_time is None else _real_scalar("reset_time", reset_time)
         self.tick_rate = None if tick_rate is None else _rate(tick_rate, "tick_rate")
         """Ticks per second for :meth:`reference`, or ``None`` (elapsed time is ``t - reset_time``)."""
         self._times = _readonly_times(self.rows)
@@ -552,9 +622,9 @@ class Binding:
                     raise InputNotAvailable("on='frames' needs values recorded at frames (sparse values)")
                 return self.frames
             raise ValueError(f"on must be 'rows', 'frames' or an array of times (got {on!r})")
-        _reject_bools("on: an array of times", on)
-        times = np.asarray(on, dtype=float)
-        if times.ndim != 1 or (times.size > 1 and not np.all(times[1:] >= times[:-1])):
+        times = _real_array("on: an array of times", on, "times").astype(float, copy=False)
+        if times.ndim != 1 or (times.size and np.isnan(times).any()) \
+                or (times.size > 1 and not np.all(times[1:] >= times[:-1])):
             raise ValueError("on: an array of times must be 1-D and sorted")
         return times
 
@@ -563,7 +633,7 @@ class Binding:
     def reset_reference(self) -> tuple:
         """The episode origin and the evidence for it: ``(time, text)``."""
         if self._reset_time is not None:
-            return float(self._reset_time), "given reset_time"
+            return self._reset_time, "given reset_time"
         return (float(self.rows[0]) if len(self.rows) else 0.0), "first row"
 
     @property

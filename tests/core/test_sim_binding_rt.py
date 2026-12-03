@@ -406,3 +406,51 @@ def test_item_lists_with_bools_are_not_turned_into_numbers():
     assert values.at(0.0).dtype == float and values.at(0.0).tolist() == [1.5]  # a 0-d array is its scalar
     sim = Binding.from_series(times, {"device/d/v": [{"a": np.array(True)}, {"a": False}]})
     assert sim.device("d").items("v", ["a"]).at(0.0).tolist() == [True]
+
+
+def test_times_schedule_times_reset_time_and_tick_rate_are_checked_real_numbers():
+    import datetime as dt
+    from collections import deque
+    for bad in ([0.0, np.nan], [0.0, 1j], ["0.1"], [0.0, dt.datetime(2020, 1, 1)], [[0.0, 0.1]], [0.2, 0.1],
+                np.array(["2020-01-01"], dtype="M8[D]"), np.array([0.0, True], dtype=object), deque([0.0, True])):
+        with pytest.raises(ValueError, match="times"):
+            Binding(bad, {})
+        with pytest.raises(ValueError, match="on"):
+            Binding(T, {}, on=bad)
+    for bad in (True, np.bool_(True), np.nan, np.inf, "0", 1j, np.timedelta64(1, "s"), 10**400, np.array([0.0])):
+        with pytest.raises(ValueError, match="reset_time"):
+            Binding(T, {}, reset_time=bad)
+        with pytest.raises(ValueError, match="tick_rate"):
+            Binding(T, {}, tick_rate=bad)
+    for bad in (0, -1.0):
+        with pytest.raises(ValueError, match="tick_rate"):
+            Binding(T, {}, tick_rate=bad)
+    for bad in ([0, np.nan], [0, "1"], [0, 1j], [0, dt.date(2020, 1, 1)], deque([0, True])):
+        with pytest.raises(ValueError, match="row indices|non-finite"):
+            Binding(T, {}, frame_rows=bad)
+    sim = Binding(deque([0.0, 0.5]), {}, reset_time=np.float32(0.25), tick_rate=np.int64(4))
+    assert list(sim.rows) == [0.0, 0.5] and sim.reset_reference() == (0.25, "given reset_time")
+    assert type(sim.reset_reference()[0]) is float and sim.tick_rate == 4.0
+    assert list(Binding(np.array([0, 1], dtype=np.int32), {}).rows) == [0.0, 1.0]
+
+
+def test_item_vectors_of_bools_give_one_bool_array_and_mixed_vectors_stay_as_given():
+    times = np.array([0.0, 1.0])
+    sim = Binding.from_series(times, {"device/d/v": [{"a": [True, False], "b": [False, False]},
+                                                     {"a": [False, True], "b": [True, True]}]})
+    flags = sim.device("d").items("v", ["a", "b"])
+    assert flags.at(0.0).dtype == bool and flags.at(0.0).tolist() == [[True, False], [False, False]]
+    assert flags.at(1.0).tolist() == [[False, True], [True, True]]
+    sim = Binding.from_series(times, {"device/d/v": [{"a": np.array([True, False])},       # b absent: masked
+                                                     {"a": (False, True), "b": np.array([True, True])}]})
+    flags = sim.device("d").items("v", ["a", "b"])
+    first = flags.at(0.0)
+    assert first.dtype == bool and first.mask.tolist() == [[False, False], [True, True]]
+    assert first.tolist() == [[True, False], [None, None]] and flags.at(1.0).tolist() == [[False, True], [True, True]]
+    sim = Binding.from_series(times, {"device/d/v": [{"a": [[True], [False]]}, {"a": [[False], [False]]}]})
+    assert sim.device("d").items("v", ["a"]).at(0.0).shape == (1, 2, 1)                   # any vector shape
+    for mixed in ([{"a": [True, False], "b": [1, 2]}, {"a": [True, True], "b": [3, 4]}],     # bools and numbers
+                  [{"a": [True, False]}, {"a": [True, False, True]}],                        # two shapes
+                  [{"a": [True, 1]}, {"a": [False, 0]}]):                                    # mixed in one list
+        values = Binding.from_series(times, {"device/d/v": mixed}).device("d").items("v", sorted(mixed[0]))
+        assert values.at(0.0).dtype == object and values.at(0.0)[0] == mixed[0]["a"]

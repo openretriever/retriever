@@ -208,3 +208,46 @@ def test_a_bool_is_never_a_tick_or_a_rate():
     with pytest.raises(ValueError, match="kept"):
         frozen_after_reset(x, 0.1, kept=[True, 0.1])
     assert elapsed([0.0, 1.0], rate=1).tolist() == [0.0, 1.0]
+
+
+def test_ticks_are_sorted_real_numbers_without_nan():
+    from collections import deque
+    for bad in ([0.0, np.nan], [0.0, 1j], ["0.1"], [[0.0, 1.0]], [1.0, 0.0], deque([0.0, True]),
+                np.array(["2020-01-01"], dtype="M8[D]"), np.array([1], dtype="m8[s]"),
+                [0.0, np.timedelta64(1, "s")], np.array([0.0, "a"], dtype=object)):
+        with pytest.raises(ValueError, match="ticks"):
+            elapsed(bad)
+        with pytest.raises(ValueError, match="ticks"):
+            rate_ticks(bad, 0.5)
+    with pytest.raises(ValueError, match="kept"):
+        frozen_after_reset(Behavior.sampled(ROWS, np.arange(21.0)), 0.1, kept=[0.0, np.nan])
+    assert elapsed(deque([0.0, 0.5])).tolist() == [0.0, 0.5]
+    assert elapsed(np.array([0, 1], dtype=object)).tolist() == [0.0, 1.0]
+    assert elapsed(np.array([0, 2], dtype=np.uint8), rate=1).tolist() == [0.0, 2.0]
+
+
+def test_rates_origins_and_settle_times_are_checked_real_numbers():
+    from fractions import Fraction
+    x = Behavior.sampled(ROWS, np.arange(21.0))
+    calls = (("rate", lambda v: elapsed([0.0, 1.0], rate=v), True),
+             ("origin", lambda v: elapsed([0.0, 1.0], origin=v), False),
+             ("rate", lambda v: rate_ticks([0.0, 1.0], v), True),
+             ("tol", lambda v: rate_ticks([0.0, 1.0], 0.5, tol=v), True),
+             ("after", lambda v: rate_ticks([0.0, 1.0], 0.5, after=v), False),
+             ("after", lambda v: reference(x, ROWS, after=v), False),
+             ("eps", lambda v: reference(x, ROWS, after=0.1, eps=v), True),
+             ("origin", lambda v: reference(x, ROWS, after=0.1, origin=v), False),
+             ("seconds", lambda v: frozen_after_reset(x, v), False),
+             ("origin", lambda v: frozen_after_reset(x, 0.1, origin=v), False),
+             ("rate", lambda v: frozen_after_reset(x, 0.1, ticks=ROWS, rate=v), True))
+    for name, call, signed in calls:
+        bads = [True, np.bool_(False), np.nan, np.inf, -np.inf, "1", 1j, np.timedelta64(1, "s"), np.array([1.0]),
+                10**400, np.array(np.nan)]
+        for bad in bads + ([-1, -0.5] if signed else []):
+            with pytest.raises(ValueError, match=name):
+                call(bad)
+    assert elapsed([0.0, 1.0], origin=np.array(0.5), rate=np.int64(2)).tolist() == [-0.5, 0.5]
+    assert list(rate_ticks([0.0, 0.5, 1.0], Fraction(1, 2), tol=np.float32(0.0))) == [0.0, 0.5, 1.0]
+    assert list(rate_ticks([0.0, 0.5, 1.0], 0.5, after=np.int8(0), on=(0.5, 2.0))) == [0.5]
+    with pytest.raises(ValueError, match="on"):
+        rate_ticks([0.0, 0.5], 0.5, on=[0.5, True])
