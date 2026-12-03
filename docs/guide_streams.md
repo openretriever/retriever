@@ -190,7 +190,7 @@ ok.at(2.0)    # True
 
 ### Your own function: `apply`
 
-`b.apply(fn, *others, pass_missing=False)` is `fn(b.at(t), *(o.at(t) for o in others))` at each time, like `lift2`, but the result records its operands in `expr` (operation `"apply"`, with `fn` kept as a parameter), so the expression can still be inspected below it. `others` may be Behaviors or plain values. If any operand value is wholly missing (`None`), the result is missing and `fn` is not called (`missing="none"`, the default; an array with some masked or NaN elements is passed as it is). With `missing="any"`, an operand with any masked or NaN element also makes the result missing. With `pass_missing=True`, `fn` gets every value, including `None`. The schedule follows the pointwise rule (section 6).
+`b.apply(fn, *others, pass_missing=False)` is `fn(b.at(t), *(o.at(t) for o in others))` at each time, like `lift2`, but the result records its operands in `expr` (operation `"apply"`, with `fn` kept as a parameter), so the expression can still be inspected below it. `others` may be Behaviors or plain values. If any operand value is wholly missing (`None`), the result is missing and `fn` is not called (`missing="none"`, the default; an array with some masked elements is passed as it is; NaN is missing, so `fn` gets a NaN scalar as `None` and NaN array elements as masked elements). With `missing="any"`, an operand with any masked or NaN element also makes the result missing. With `pass_missing=True`, `fn` gets every value, including `None`. The schedule follows the pointwise rule (section 6).
 
 ```python
 fahrenheit = temp.apply(lambda c: c * 9 / 5 + 32)
@@ -207,6 +207,7 @@ Retriever uses `None` to mean "no signal". Behaviors keep that convention:
 
 - A missing scalar is `None`.
 - Missing elements of an array are masked elements of a `numpy.ma.MaskedArray`. A list with `None` elements becomes a masked array.
+- NaN is missing everywhere. Every operator reads a NaN scalar as `None` and a NaN array element as a masked element, so `(nan & True)` is missing and `nan < 1.0` is missing, not False. `.at(t)` of the data itself still returns the NaN; only the operators read it as missing.
 
 | Operation | Rule |
 |---|---|

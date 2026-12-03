@@ -201,8 +201,10 @@ def test_maximum_minimum_follow_the_arithmetic_missing_rule():
 def test_apply_missing_none_is_the_default_rule():
     v = const(MA.array([1.0, 2.0, 3.0], mask=[F, T, F]))
     assert v.apply(lambda a: int(MA.count(a))).at(0.0) == 2
+    # NaN is missing: fn gets the NaN element as a masked element.
     nan = const(np.array([1.0, np.nan]))
-    assert np.isnan(nan.apply(lambda a: a.sum()).at(0.0))
+    assert nan.apply(lambda a: a.sum()).at(0.0) == 1.0
+    assert nan.apply(lambda a: MA.count(a)).at(0.0) == 1
     s = v.apply(len)
     assert s.expr.params["missing"] == "none" and s.expr.params["pass_missing"] is False
 

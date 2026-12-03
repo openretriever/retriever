@@ -1921,7 +1921,7 @@ class Behavior(Stream[T]):
         - ``missing="none"`` (the default): if any operand value is wholly
           missing (``None``), the result is ``None`` and ``fn`` is not
           called. An array with some masked or NaN elements is not missing
-          and is passed to ``fn`` as it is.
+          and is passed to ``fn``.
         - ``missing="any"``: if any operand value is missing or has any
           masked or NaN element (where :meth:`is_missing` is True), the
           result is ``None`` and ``fn`` is not called.
@@ -1929,6 +1929,9 @@ class Behavior(Stream[T]):
         With ``pass_missing=True``, ``fn`` is called with every value,
         including ``None``, and decides itself; it cannot be combined with
         ``missing="any"``. numpy scalars in the result become Python scalars.
+
+        NaN is missing: ``fn`` gets a NaN scalar as ``None`` and the NaN
+        elements of an array as masked elements (a ``numpy.ma.MaskedArray``).
 
         Sampling schedule: the same rule as the other pointwise operations.
 
@@ -1949,6 +1952,7 @@ class Behavior(Stream[T]):
         any_missing = missing == "any"
 
         def value_fn(*values: Any) -> Any:
+            values = tuple(_bv.nan_as_missing(v) for v in values)
             if any_missing:
                 for v in values:
                     if _bv.has_missing(v):
