@@ -54,6 +54,16 @@ def generic_time(make):
             return None
 
 
+def shown(x):
+    """``x`` for an assert message, with each time as its dtype and count: numpy's repr can raise for a time
+    without a unit."""
+    if isinstance(x, (list, tuple)):
+        return type(x)(map(shown, x))
+    if isinstance(x, (np.ndarray, np.generic)) and x.dtype.kind in "mM":
+        return f"{x.dtype} {np.asarray(x).view('i8').tolist()}"
+    return x
+
+
 def fast(a, b, tol=0.0):
     return payload_diff({"x": a}, {"x": b}, ("x",), tol=tol) == {}
 
@@ -653,9 +663,10 @@ def test_times_without_a_unit_equal_only_the_same_count_without_a_unit_on_both_p
         for want, pairs in ((True, equal), (False, differ)):
             for x, y in pairs:
                 for u, v in ((x, y), (y, x)):
-                    assert events._same(u, v, tol, True) is want, (u, v)     # the fast path, without the guard
-                    assert events._same(u, v, tol, False) is want, (u, v)    # the exact reference
-                    assert fast(u, v) is want                                # payload_diff
+                    shows = (shown(u), shown(v))
+                    assert events._same(u, v, tol, True) is want, shows      # the fast path, without the guard
+                    assert events._same(u, v, tol, False) is want, shows     # the exact reference
+                    assert fast(u, v) is want, shows                         # payload_diff
         assert path(a, list(in_unit)) == (False, True) and path(arr, in_unit) == (False, True)   # decided fast
     assert not fast(made[0][0], made[1][0]) and not fast(list(made[0]), list(made[1]))   # an instant is no duration
 

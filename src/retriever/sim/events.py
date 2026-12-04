@@ -1271,7 +1271,9 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
       date is its midnight). Every unit is converted exactly, years and months
       by the proleptic Gregorian calendar, so no pair of units can overflow
       or wrap, and ``tol`` does not apply. A timezone-aware datetime is taken in UTC and equals only an
-      aware datetime of the same instant. NaT equals nothing, NaT included.
+      aware datetime of the same instant. A datetime64 without a unit (numpy's
+      generic unit) has no instant: it equals only a datetime64 without a
+      unit with the same count. NaT equals nothing, NaT included.
     - Durations: numpy timedelta64 values and Python ``timedelta`` objects are
       one kind, compared as exact seconds (``tol`` does not apply). A timedelta64 in years or months
       (unit ``Y`` or ``M``, or a multiple of one) has no length in seconds: it
