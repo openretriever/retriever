@@ -910,6 +910,8 @@ class Binding:
         return _sourced(leaf.on(self._clock), path)
 
     def _items(self, path: str, names: tuple, field: Optional[str], default: Any) -> Behavior:
+        if self._split(path)[0] in self._unavailable:  # as a direct read: raises InputNotAvailable when sampled
+            return self._sparse_leaf(self._missing_input(path), path, items=len(names), field=field)
         entry = self._series[path]
         if isinstance(entry, Sparse):                 # values only at some rows: read each recorded value
             rows = [[None] * len(names) if not isinstance(d, dict) else

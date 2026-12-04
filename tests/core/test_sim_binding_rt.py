@@ -734,3 +734,14 @@ def test_events_reads_an_iterator_of_kinds_once():
 def test_has_device_agrees_with_names_for_a_device_with_events_only():
     sim = Binding.from_series(np.array([0.0, 1.0]), {"events/d/k": [(0.5, None)]})
     assert "d" in sim.names("device") and sim.has_device("d") and not sim.has_device("d", "x")
+
+
+def test_items_of_an_unavailable_kind_raise_when_sampled_like_a_direct_read():
+    from retriever.sim import InputNotAvailable
+    T1 = np.array([0.0])
+    for series in ({"lot/p/x": [{"a": 7.0}]}, {}):
+        sim = Binding.from_series(T1, series, unavailable=["lot"])
+        with pytest.raises(InputNotAvailable):
+            sim.group("lot", "p")["x"].at(0.0)
+        with pytest.raises(InputNotAvailable):
+            sim.group("lot", "p").items("x", ["a"]).at(0.0)
