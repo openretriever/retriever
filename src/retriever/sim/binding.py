@@ -384,8 +384,9 @@ _NDIM = operator.attrgetter("ndim")
 _DTYPE = operator.attrgetter("dtype")
 
 
-# Python ints and numpy's integer scalars: their hash, equality and __index__ run no code of the caller.
+# Python ints and numpy's integer scalars: reading them as indices runs no code of the caller.
 _INTEGERS = frozenset({int, *(np.dtype(c).type for c in np.typecodes["AllInteger"])})
+_INT = frozenset({int})
 
 
 def _is_index(t: type) -> bool:
@@ -441,25 +442,22 @@ def _sequence_indices(path: str, order: Any) -> list:
     """The items of the sequence ``order`` checked (:func:`_check_indices`), as a new list of Python ints.
 
     The list is made from exactly the items that were checked. A plain list
-    or tuple whose items are Python ints or numpy integers is read in place
-    and copied after the check: reading its items runs no code of the caller
-    (see :func:`_plain`). Any other sequence is iterated once, into a copy
-    that is then checked, since its ``__iter__`` and ``__len__`` need not
-    give the same items twice.
+    or tuple whose items are Python ints or numpy integer scalars is read in
+    place and copied after the check, since reading it runs no code of the
+    caller. Any other sequence, and a plain one holding another integer type
+    (whose ``__index__`` may be the caller's), is iterated once into a copy
+    that is then checked: its ``__iter__`` and ``__len__`` need not give the
+    same items twice.
     """
     if type(order) is list or type(order) is tuple:
         types = _check_indices(path, order)
-        if _plain(types) and types <= _INTEGERS:
-            return list(order) if types <= {int} else list(map(operator.index, order))
+        if types <= _INT:
+            return list(order)
+        if types <= _INTEGERS:
+            return list(map(operator.index, order))
     items = list(order)
     types = _check_indices(path, items)
-    return items if types <= {int} else list(map(operator.index, items))
-
-
-def _plain(types: Any) -> bool:
-    """No type in ``types`` has its own metaclass, so reading the types of a plain list or tuple into a set
-    ran no code of the caller (a metaclass ``__hash__`` or ``__eq__`` could change the sequence)."""
-    return all(type(t) is type for t in types)
+    return items if types <= _INT else list(map(operator.index, items))
 
 
 def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
@@ -496,14 +494,13 @@ def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
             types = each[0] if len(each) == 1 else set().union(*each)
         else:                                         # many short values: one pass over all items
             each, types = None, set(map(type, chain.from_iterable(orders)))
-        if _plain(types) and types <= _INTEGERS:
-            if types <= {int}:
+        if types <= _INTEGERS:
+            if types <= _INT:
                 copies = list(map(list, orders))
             elif each is None:
                 copies = [list(map(operator.index, o)) for o in orders]
             else:
-                ints = {int}
-                copies = [list(o) if t <= ints else list(map(operator.index, o))
+                copies = [list(o) if t <= _INT else list(map(operator.index, o))
                           for o, t in zip(orders, each, strict=True)]
             return dict(zip(paths, copies, strict=True))     # all copied before a key is hashed
     return {path: _order_indices(path, order, counts.get(path), counts)
