@@ -790,9 +790,9 @@ class Binding:
     def has_device(self, name: str, key: Optional[str] = None) -> bool:
         """True when device ``name`` (and state ``key``, if given) is in this binding."""
         dev = self._tree.get("device", {}).get(name)
-        if dev is None:
-            return False
-        return True if key is None else key in dev
+        if key is None:
+            return name in self.names("device")       # a device with events only counts, as in names()
+        return dev is not None and key in dev
 
     def object(self, name: str) -> Group:
         return self.group("object", name)
@@ -827,6 +827,7 @@ class Binding:
         """
         tree = self._tree.get("events", {})
         chosen = self.names("device") if devices is None else list(devices)
+        kinds = None if kinds is None else list(kinds)    # an iterator is read once, here
         for name in chosen:
             _check_name(name, self.names("device"), "device")
         fired = {kind for name in chosen for kind in tree.get(name, {})}
@@ -910,6 +911,11 @@ class Binding:
 
     def _items(self, path: str, names: tuple, field: Optional[str], default: Any) -> Behavior:
         entry = self._series[path]
+        if isinstance(entry, Sparse):                 # values only at some rows: read each recorded value
+            rows = [[None] * len(names) if not isinstance(d, dict) else
+                    [_item_value(d, name, field, default) for name in names] for d in entry.values]
+            sparse = Sparse(entry.rows, _item_array(rows))
+            return self._sparse_leaf(self._at_rows_of(sparse, path), path, items=len(names), field=field)
         constant = _is_constant(entry)
         entries = [entry.value if isinstance(entry, Constant) else entry] if constant else entry
         rows = [[None] * len(names) if not isinstance(d, dict) else
@@ -945,8 +951,8 @@ class Binding:
 
         return Behavior(sample)
 
-    def _sparse_leaf(self, raw: Behavior, path: str) -> Behavior:
-        leaf = _sourced(raw.on(self._clock), path, sparse=True)
+    def _sparse_leaf(self, raw: Behavior, path: str, **extra: Any) -> Behavior:
+        leaf = _sourced(raw.on(self._clock), path, sparse=True, **extra)
         self._sparse_leaves[id(leaf)] = leaf
         return leaf
 

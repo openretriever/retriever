@@ -715,3 +715,22 @@ def test_item_vectors_held_in_object_arrays_follow_the_same_rules():
     sim = Binding.from_series(times, {"device/d/v": [{"a": obj(True, 2)}, {"a": obj(False, 1)}]})
     mixed = sim.device("d").items("v", ["a"]).at(0.0)
     assert mixed.dtype == object and mixed[0].tolist() == [True, 2]               # bools and numbers: as given
+
+
+def test_items_of_a_sparse_entry_read_each_recorded_value():
+    T3 = np.array([0.0, 0.1, 0.2])
+    for rows, values, want in (([0, 2], [{"a": 1}, {"a": 9}], [1, None, 9]),
+                               ([0, 1, 2], [{"a": 1}, {"a": 5}, {"a": 9}], [1, 5, 9])):
+        sim = Binding.from_series(T3, {"device/d/items": Sparse(rows, values)})
+        got = sim.device("d").items("items", ["a"])
+        assert [None if v is None else int(np.asarray(v)[0]) for v in (got.at(t) for t in T3)] == want
+
+
+def test_events_reads_an_iterator_of_kinds_once():
+    sim = Binding.from_series(np.array([0.0, 1.0]), {"events/d/k": [(0.5, None)]})
+    assert len(list(sim.events(kinds=["k"]))) == len(list(sim.events(kinds=iter(["k"])))) == 1
+
+
+def test_has_device_agrees_with_names_for_a_device_with_events_only():
+    sim = Binding.from_series(np.array([0.0, 1.0]), {"events/d/k": [(0.5, None)]})
+    assert "d" in sim.names("device") and sim.has_device("d") and not sim.has_device("d", "x")
