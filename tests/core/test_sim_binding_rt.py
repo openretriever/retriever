@@ -371,6 +371,25 @@ class _Int(int, metaclass=_Meta):
     pass
 
 
+def test_event_order_of_lists_checked_together_keeps_python_ints_for_short_and_long_values():
+    from retriever.sim.binding import _event_order
+
+    for n, k in ((1000, 3), (3, 1000), (1, 300), (2, 0)):    # many short values, a few long ones, empty ones
+        paths = [f"events/d{j}/k" for j in range(n)]
+        counts = dict.fromkeys(paths, k)
+        for mixed in (False, True):
+            orders = {p: (tuple if j % 2 else list)(range(j, j + k)) for j, p in enumerate(paths)}
+            if mixed and k:
+                orders[paths[0]] = [np.int64(9)] + list(orders[paths[0]])[1:]   # one numpy integer
+            kept = _event_order(orders, counts)
+            assert {p: list(map(int, o)) for p, o in orders.items()} == kept
+            assert all(type(o) is list and set(map(type, o)) <= {int} for o in kept.values())
+            assert all(kept[p] is not orders[p] for p in paths)
+    with pytest.raises(ValueError, match=r"event_order\['events/d1/k'\] must hold integers, got 1\.5"):
+        _event_order({"events/d0/k": [0] * 300, "events/d1/k": [0] * 299 + [1.5]},
+                     {"events/d0/k": 300, "events/d1/k": 300})
+
+
 def test_event_order_checks_a_copy_when_a_type_runs_code_as_it_is_read():
     s = series()
     s["events/c/m"] = [(0.15, "first"), (0.3, "second")]

@@ -86,7 +86,7 @@ The binding needs numpy.
 from __future__ import annotations
 
 from collections import abc
-from itertools import repeat
+from itertools import chain, repeat
 import operator
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
@@ -489,12 +489,22 @@ def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
         if (set(map(_NDIM, orders)) == {1} and all(d.kind in "iu" for d in set(map(_DTYPE, orders)))
                 and list(map(len, orders)) == wanted):
             return dict(zip(paths, list(map(np.ndarray.copy, orders)), strict=True))   # integers by dtype
-    elif kinds <= {list, tuple} and list(map(counts.get, paths)) == list(map(len, orders)):   # keys hashed first
-        each = [set(map(type, o)) for o in orders]
-        types = each[0] if len(each) == 1 else set().union(*each)
-        if _plain(types) and types <= _INTEGERS:    # read in place: see _sequence_indices
-            copies = [list(o) if t <= {int} else list(map(operator.index, o))
-                      for o, t in zip(orders, each, strict=True)]
+    elif kinds <= {list, tuple} and list(map(counts.get, paths)) == (sizes := list(map(len, orders))):
+        # The keys are hashed first; the items are read in place, as in _sequence_indices.
+        if sum(sizes) >= 256 * len(orders):           # long values: the types of each value
+            each = [set(map(type, o)) for o in orders]
+            types = each[0] if len(each) == 1 else set().union(*each)
+        else:                                         # many short values: one pass over all items
+            each, types = None, set(map(type, chain.from_iterable(orders)))
+        if _plain(types) and types <= _INTEGERS:
+            if types <= {int}:
+                copies = list(map(list, orders))
+            elif each is None:
+                copies = [list(map(operator.index, o)) for o in orders]
+            else:
+                ints = {int}
+                copies = [list(o) if t <= ints else list(map(operator.index, o))
+                          for o, t in zip(orders, each, strict=True)]
             return dict(zip(paths, copies, strict=True))     # all copied before a key is hashed
     return {path: _order_indices(path, order, counts.get(path), counts)
             for path, order in zip(paths, orders, strict=True)}
