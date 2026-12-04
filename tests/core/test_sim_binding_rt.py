@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import abc
 
 import pytest
 
@@ -301,6 +302,103 @@ def test_event_order_is_copied_when_the_binding_is_made():
     sim = Binding(T, s, event_order=arrays)
     arrays["events/d/k"][0] = 7
     assert [e.device for _, e in sim.events()][:2] == ["d", "c"]
+
+
+class _Flip(abc.Sequence):
+    """``first`` on the first pass over it, ``later`` on every pass after; ``size`` is what ``len`` says."""
+
+    def __init__(self, first, later, size=None):
+        self.first, self.later, self.size, self.passes = first, later, size, 0
+
+    def __len__(self):
+        return len(self.first) if self.size is None else self.size
+
+    def __getitem__(self, i):
+        return (self.first if self.passes == 0 else self.later)[i]
+
+    def __iter__(self):
+        self.passes += 1
+        return iter(self.first if self.passes == 1 else self.later)
+
+
+class _FlipList(list):
+    def __iter__(self):
+        self.passes = getattr(self, "passes", 0) + 1
+        return iter([5, 9] if self.passes == 1 else [2.5, 0.5])
+
+
+class _FlipTuple(tuple):
+    def __iter__(self):
+        self.passes = getattr(self, "passes", 0) + 1
+        return iter((5, 9) if self.passes == 1 else (None, None))
+
+
+def test_event_order_keeps_exactly_the_items_it_checked():
+    s = series()
+    s["events/c/m"] = [(0.15, "first"), (0.3, "second")]
+    laters = ([2.5, 0.5], ["b", "a"], [None, None], [True, False], [np.int64(2), np.int64(0)])
+    for later in laters:
+        for others in ({}, {"events/d/k": np.array([1, 6])}, {"events/d/k": [1, 6]}):
+            flip = _Flip([5, 9], later)
+            sim = Binding(T, s, event_order={**others, "events/c/m": flip})
+            kept = sim._event_order["events/c/m"]
+            assert kept == [5, 9] and set(map(type, kept)) == {int} and flip.passes == 1
+            if others:
+                assert [e.device for _, e in sim.events()][:2] == ["d", "c"]
+    for first, size in (([5, 9, 7], 2), ([5], 2), ([5, 9], 3), ([5, 9], 1)):
+        flip = _Flip(first, first, size)                     # its length and its items disagree: items count
+        if len(first) == 2:
+            assert Binding(T, s, event_order={"events/c/m": flip})._event_order["events/c/m"] == [5, 9]
+        else:
+            with pytest.raises(ValueError, match=rf"event_order\['events/c/m'\] has {len(first)} indices for 2 events"):
+                Binding(T, s, event_order={"events/c/m": flip})
+        assert flip.passes == 1
+    for order in (_FlipList([5, 9]), _FlipTuple((5, 9))):  # subclasses read through their own __iter__
+        sim = Binding(T, s, event_order={"events/d/k": [1, 6], "events/c/m": order})
+        assert sim._event_order["events/c/m"] == [5, 9] and order.passes == 1
+
+
+class _Meta(type):
+    caller = None
+
+    def __hash__(cls):                                       # runs while the types of the items are read
+        if _Meta.caller is not None:
+            _Meta.caller[0] = True
+        return id(cls) // 16
+
+
+class _Int(int, metaclass=_Meta):
+    pass
+
+
+def test_event_order_checks_a_copy_when_a_type_runs_code_as_it_is_read():
+    s = series()
+    s["events/c/m"] = [(0.15, "first"), (0.3, "second")]
+    for others in ({}, {"events/d/k": [1, 6]}, {"events/d/k": np.array([1, 6])}):
+        _Meta.caller = order = [9, _Int(5)]                 # its first item becomes a bool once it is read
+        try:
+            with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers \(not bools\)"):
+                Binding(T, s, event_order={"events/c/m": order, **others})
+        finally:
+            _Meta.caller = None
+    sim = Binding(T, s, event_order={"events/c/m": [9, _Int(5)], "events/d/k": [1, 6]})
+    assert sim._event_order["events/c/m"] == [9, 5] and set(map(type, sim._event_order["events/c/m"])) == {int}
+    for others in ({}, {"events/d/k": [1, 6]}, {"events/d/k": np.array([1, 6])}):
+        _Index.caller = order = [_Index(9), 5]               # its last item becomes a bool once the first is read
+        try:
+            kept = Binding(T, s, event_order={"events/c/m": order, **others})._event_order["events/c/m"]
+        finally:
+            _Index.caller = None
+        assert kept == [9, 5] and set(map(type, kept)) == {int} and order[-1] is True
+
+
+class _Index(np.int64):
+    caller = None
+
+    def __index__(self):                                    # runs while the item is read as an index
+        if _Index.caller is not None:
+            _Index.caller[-1] = True
+        return int(self)
 
 
 def test_scheduled_puts_a_check_on_the_binding_schedule(sim):

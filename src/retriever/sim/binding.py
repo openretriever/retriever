@@ -86,7 +86,7 @@ The binding needs numpy.
 from __future__ import annotations
 
 from collections import abc
-from itertools import chain, repeat
+from itertools import repeat
 import operator
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
@@ -384,6 +384,10 @@ _NDIM = operator.attrgetter("ndim")
 _DTYPE = operator.attrgetter("dtype")
 
 
+# Python ints and numpy's integer scalars: their hash, equality and __index__ run no code of the caller.
+_INTEGERS = frozenset({int, *(np.dtype(c).type for c in np.typecodes["AllInteger"])})
+
+
 def _is_index(t: type) -> bool:
     """Instances of ``t`` are integers for ``event_order``: Python and numpy integers, not bools or timedeltas."""
     return issubclass(t, (int, np.integer)) and not issubclass(t, (bool, np.timedelta64))
@@ -407,7 +411,7 @@ def _check_indices(path: str, items: Any) -> set:
 
 def _order_indices(path: str, order: Any, count: Optional[int], counts: Mapping[str, int]) -> Any:
     """One ``event_order`` item checked, as a new list of Python ints or a copy of a 1-D integer array
-    (see :func:`_event_order`). Items that are all Python ints are copied as they are."""
+    (see :func:`_event_order`); a sequence is copied by :func:`_sequence_indices`."""
     if count is None:
         raise ValueError(f"event_order: {path!r} is not an event path of the series (event paths: {sorted(counts)})")
     if isinstance(order, np.ndarray):
@@ -423,15 +427,39 @@ def _order_indices(path: str, order: Any, count: Optional[int], counts: Mapping[
             return order.copy() if type(order) is np.ndarray else np.array(order)
         if kind in "mM":
             raise ValueError(f"event_order[{path!r}] must hold integers, got an array of {order.dtype}")
-        items = order.tolist()
+        items = _sequence_indices(path, order.tolist())
     elif isinstance(order, abc.Sequence) and not isinstance(order, (str, bytes)):
-        items = order
+        items = _sequence_indices(path, order)
     else:
         raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got {type(order).__name__}")
-    types = _check_indices(path, items)
     if len(items) != count:
         raise ValueError(f"event_order[{path!r}] has {len(items)} indices for {count} events")
-    return list(items) if types <= {int} else list(map(operator.index, items))
+    return items
+
+
+def _sequence_indices(path: str, order: Any) -> list:
+    """The items of the sequence ``order`` checked (:func:`_check_indices`), as a new list of Python ints.
+
+    The list is made from exactly the items that were checked. A plain list
+    or tuple whose items are Python ints or numpy integers is read in place
+    and copied after the check: reading its items runs no code of the caller
+    (see :func:`_plain`). Any other sequence is iterated once, into a copy
+    that is then checked, since its ``__iter__`` and ``__len__`` need not
+    give the same items twice.
+    """
+    if type(order) is list or type(order) is tuple:
+        types = _check_indices(path, order)
+        if _plain(types) and types <= _INTEGERS:
+            return list(order) if types <= {int} else list(map(operator.index, order))
+    items = list(order)
+    types = _check_indices(path, items)
+    return items if types <= {int} else list(map(operator.index, items))
+
+
+def _plain(types: Any) -> bool:
+    """No type in ``types`` has its own metaclass, so reading the types of a plain list or tuple into a set
+    ran no code of the caller (a metaclass ``__hash__`` or ``__eq__`` could change the sequence)."""
+    return all(type(t) is type for t in types)
 
 
 def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
@@ -448,23 +476,26 @@ def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
     When every item is a 1-D array of integers (checked by dtype: no item
     is read), or every item is a plain list or tuple (checked by the types
     of all their items at once), the items are checked together; any other
-    case is checked key by key (:func:`_order_indices`).
+    case is checked key by key (:func:`_order_indices`). The copy holds
+    exactly the items that were checked: a sequence other than a plain list
+    or tuple is iterated once, and its copy is what is checked.
     """
     if not isinstance(event_order, abc.Mapping):
         raise TypeError(f"event_order must be a mapping from event paths to indices, got {type(event_order).__name__}")
     paths, orders = list(event_order), list(event_order.values())
     kinds = set(map(type, orders))
     if kinds == {np.ndarray}:
+        wanted = list(map(counts.get, paths))         # the keys are hashed before an item is read
         if (set(map(_NDIM, orders)) == {1} and all(d.kind in "iu" for d in set(map(_DTYPE, orders)))
-                and list(map(len, orders)) == list(map(counts.get, paths))):
-            return dict(zip(paths, map(np.ndarray.copy, orders), strict=True))    # integers by dtype: no item is read
-    elif kinds <= {list, tuple} and list(map(len, orders)) == list(map(counts.get, paths)):
-        copies = list(map(list, orders))
-        types = set(map(type, copies[0] if len(copies) == 1 else chain.from_iterable(copies)))
-        if types <= {int}:
-            return dict(zip(paths, copies, strict=True))
-        if all(map(_is_index, types)):
-            return dict(zip(paths, [list(map(operator.index, c)) for c in copies], strict=True))
+                and list(map(len, orders)) == wanted):
+            return dict(zip(paths, list(map(np.ndarray.copy, orders)), strict=True))   # integers by dtype
+    elif kinds <= {list, tuple} and list(map(counts.get, paths)) == list(map(len, orders)):   # keys hashed first
+        each = [set(map(type, o)) for o in orders]
+        types = each[0] if len(each) == 1 else set().union(*each)
+        if _plain(types) and types <= _INTEGERS:    # read in place: see _sequence_indices
+            copies = [list(o) if t <= {int} else list(map(operator.index, o))
+                      for o, t in zip(orders, each, strict=True)]
+            return dict(zip(paths, copies, strict=True))     # all copied before a key is hashed
     return {path: _order_indices(path, order, counts.get(path), counts)
             for path, order in zip(paths, orders, strict=True)}
 
