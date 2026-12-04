@@ -407,7 +407,7 @@ def _check_indices(path: str, items: Any) -> set:
 
 def _order_indices(path: str, order: Any, count: Optional[int], counts: Mapping[str, int]) -> Any:
     """One ``event_order`` item checked, as a new list of Python ints or a copy of a 1-D integer array
-    (see :func:`_event_order`)."""
+    (see :func:`_event_order`). Items that are all Python ints are copied as they are."""
     if count is None:
         raise ValueError(f"event_order: {path!r} is not an event path of the series (event paths: {sorted(counts)})")
     if isinstance(order, np.ndarray):
@@ -428,10 +428,10 @@ def _order_indices(path: str, order: Any, count: Optional[int], counts: Mapping[
         items = order
     else:
         raise TypeError(f"event_order[{path!r}] must be a sequence of integers, got {type(order).__name__}")
-    _check_indices(path, items)
+    types = _check_indices(path, items)
     if len(items) != count:
         raise ValueError(f"event_order[{path!r}] has {len(items)} indices for {count} events")
-    return list(map(operator.index, items))
+    return list(items) if types <= {int} else list(map(operator.index, items))
 
 
 def _event_order(event_order: Any, counts: Mapping[str, int]) -> dict:
