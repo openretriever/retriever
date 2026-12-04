@@ -389,14 +389,20 @@ def _is_index(t: type) -> bool:
     return issubclass(t, (int, np.integer)) and not issubclass(t, (bool, np.timedelta64))
 
 
-def _check_indices(path: str, items: Any) -> None:
-    """Raise for the first item of ``items`` that is not an integer index (see :func:`_is_index`)."""
-    if not all(map(_is_index, set(map(type, items)))):
+def _check_indices(path: str, items: Any) -> set:
+    """The types of ``items``; raise for the first item that is not an integer index (see :func:`_is_index`)."""
+    types = set(map(type, items))
+    if not all(map(_is_index, types)):
         v = next(v for v in items if not _is_index(type(v)))
-        if isinstance(v, np.datetime64) and np.datetime_data(v.dtype)[0] == "generic":   # numpy's repr can raise
+        if isinstance(v, (np.datetime64, np.timedelta64)):    # numpy's repr can raise (a unit multiple, no unit)
             raise ValueError(f"event_order[{path!r}] must hold integers, got a {v.dtype} scalar")
         rule = " (not bools)" if isinstance(v, (bool, np.bool_)) else ""
-        raise ValueError(f"event_order[{path!r}] must hold integers{rule}, got {v!r}")
+        try:
+            got = repr(v)
+        except Exception:                             # a value whose repr fails (one holding such a scalar)
+            got = f"a {type(v).__name__}"
+        raise ValueError(f"event_order[{path!r}] must hold integers{rule}, got {got}")
+    return types
 
 
 def _order_indices(path: str, order: Any, count: Optional[int], counts: Mapping[str, int]) -> Any:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 np = pytest.importorskip("numpy")
@@ -266,6 +268,17 @@ def test_event_order_refuses_masked_and_time_arrays_and_names_the_first_key_that
     for order in ({"events/c/m": generic}, {"events/d/k": np.array([1, 5]), "events/c/m": generic}):
         with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers, got a datetime64 scalar$"):
             Binding(T, s, event_order=order)
+    for unit in ("M8[1000ms]", "M8[2s]", "M8[7D]", "m8[2s]", "M8[s]", "m8[s]"):   # numpy's repr can raise for these
+        for count in (2**62, 10**18, 1):
+            v = np.array([count]).view(unit)[0]
+            message = re.escape(f"event_order['events/c/m'] must hold integers, got a {np.dtype(unit)} scalar") + "$"
+            for order in ([0, v], np.array([0, v], dtype=object), (v, 1)):
+                with pytest.raises(ValueError, match=message):
+                    Binding(T, s, event_order={"events/c/m": order})
+                with pytest.raises(ValueError, match=message):
+                    Binding(T, s, event_order={"events/d/k": [1, 5], "events/c/m": order})
+            with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers, got "):
+                Binding(T, s, event_order={"events/c/m": [[v], 1]})          # a list holding one: no repr error
     with pytest.raises(ValueError, match=r"event_order\['events/d/k'\] has 1 indices for 2 events"):
         Binding(T, s, event_order={"events/d/k": np.array([1]), "events/c/m": [0, 1.5]})   # an array, then a list
     with pytest.raises(ValueError, match=r"event_order\['events/c/m'\] must hold integers, got 1\.5"):

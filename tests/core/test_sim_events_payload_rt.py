@@ -633,6 +633,33 @@ def test_durations_without_a_unit_equal_only_the_same_count_without_a_unit():
     assert fast(arr, arr.copy()) and fast(arr, list(arr)) and not fast(arr, arr.astype("m8[s]"))
 
 
+def test_times_without_a_unit_equal_only_the_same_count_without_a_unit_on_both_paths(monkeypatch):
+    path = _path(monkeypatch)
+    made = generic_time(lambda: (np.array([5, 6]).view("M8"), np.array([5, 6]).view("m8"),
+                                 np.datetime64("NaT"), np.timedelta64("NaT")))
+    if made is None:
+        pytest.skip("this numpy no longer builds times without a unit")
+    tol = events._tolerance(0.0)
+    for arr, nat in zip(made[:2], made[2:]):
+        k = arr.dtype.kind
+        a, b = list(arr), list(arr.copy())
+        in_unit = arr.view(np.int64).astype(f"{k}8[s]")          # the same counts, in seconds
+        equal = [(a[0], b[0]), (a, b), (a, arr), (arr, arr.copy()), ([a, b], [b, a]),
+                 ([a[0], in_unit[1]], [b[0], in_unit[1]])]          # a list in two units, one of them none
+        differ = [(a[0], in_unit[0]), (a, in_unit), (a, list(in_unit)), (arr, in_unit), (a[0], a[1]), (a, a[::-1]),
+                  ([a[0], in_unit[1]], [in_unit[0], in_unit[1]]), ([a[0], in_unit[1]], [b[0], b[1]]),
+                  (nat, nat), ([nat], [nat]), ([a[0], nat], [a[0], nat]), ([nat, a[1]], arr), (np.array([nat]), [nat]),
+                  ([a[1], nat], list(in_unit)), (a[0], 5), (a, [5, 6])]
+        for want, pairs in ((True, equal), (False, differ)):
+            for x, y in pairs:
+                for u, v in ((x, y), (y, x)):
+                    assert events._same(u, v, tol, True) is want, (u, v)     # the fast path, without the guard
+                    assert events._same(u, v, tol, False) is want, (u, v)    # the exact reference
+                    assert fast(u, v) is want                                # payload_diff
+        assert path(a, list(in_unit)) == (False, True) and path(arr, in_unit) == (False, True)   # decided fast
+    assert not fast(made[0][0], made[1][0]) and not fast(list(made[0]), list(made[1]))   # an instant is no duration
+
+
 def test_nat_equals_nothing_in_every_unit_and_container():
     for unit in UNITS:
         for kind in ("datetime64", "timedelta64"):

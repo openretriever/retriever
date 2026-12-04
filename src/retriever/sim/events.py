@@ -389,12 +389,12 @@ def _numpy_scalar_form(x: Any, np: Any) -> tuple:
             return _NEVER
         unit, mult = np.datetime_data(x.dtype)
         n = int(x.astype(np.int64)) * mult
-        if isinstance(x, np.datetime64):              # a datetime64 other than NaT always has a unit
+        if unit == "generic":                         # a count without a unit: equals only the same count
+            return ("generic_instant" if isinstance(x, np.datetime64) else "generic_duration", n)    # without one
+        if isinstance(x, np.datetime64):
             return ("instant", _calendar_seconds(unit, n))
         if unit in ("Y", "M"):
             return ("calendar_duration", unit, n)     # no fixed length in seconds
-        if unit == "generic":
-            return ("generic_duration", n)            # a count without a unit
         return ("duration", n * _UNIT_SECONDS[unit])
     if isinstance(x, np.integer):
         return ("real", int(x), True)
@@ -484,10 +484,14 @@ def _form(x: Any) -> tuple:
     Fraction (all exact); ``_NAN``, ``_POS_INF``, ``_NEG_INF``;
     ``("nonreal", re, im)``; ``("instant", s)`` and ``("instant_utc", s)``,
     ``("duration", s)`` in exact seconds; ``("calendar_duration", unit, n)``;
-    ``("generic_duration", n)``; ``("str", s)``; ``("bytes", b)``; ``_NONE``;
-    ``_NEVER``; ``("seq", "list" | "tuple" | "array", container)``;
-    ``("map", mapping)``; ``("other", value)``. Containers keep their items,
-    which get their forms as they are compared.
+    ``("generic_instant", n)`` and ``("generic_duration", n)``; ``("str", s)``;
+    ``("bytes", b)``; ``_NONE``; ``_NEVER``;
+    ``("seq", "list" | "tuple" | "array", container)``; ``("map", mapping)``;
+    ``("other", value)``. Containers keep their items, which get their forms
+    as they are compared. A datetime64 or timedelta64 in numpy's generic unit
+    (a count without a unit) equals only one of its own kind in the generic
+    unit with the same count: never a value with a unit, which numpy would
+    read the count in.
     """
     t = type(x)
     if t is float:
@@ -1188,17 +1192,17 @@ def _times_equal(x: Any, y: Any, np: Any) -> Optional[bool]:
     compared in months when both units are years or months; against another
     unit they are first turned into days by the calendar. A timedelta64 in
     years or months equals only one in the same calendar unit (in whole years
-    or months); against any other duration every element differs. NaT equals
-    nothing, also a NaT without a unit: a side in the generic unit that holds
-    only NaTs differs. None (the exact comparison decides) for a calendar
-    count beyond ``2**54`` against a unit of fixed length, or another value
-    in a generic unit.
+    or months); against any other duration every element differs. A value
+    in the generic unit equals no value in a unit (:func:`_form`), and NaT
+    nothing, so a side in the generic unit differs. None (the exact
+    comparison decides) for a calendar count beyond ``2**54`` against a unit
+    of fixed length.
     """
     (ux, mx), (uy, my) = np.datetime_data(x.dtype), np.datetime_data(y.dtype)
+    if ux == "generic" or uy == "generic":
+        return False                                  # the other side has a unit (the units differ)
     cx, cy = x.view(np.int64), y.view(np.int64)
     nx, ny = cx == _NAT, cy == _NAT
-    if ux == "generic" or uy == "generic":
-        return False if (ux == "generic" and nx.all()) or (uy == "generic" and ny.all()) else None
     calendar = ("Y", "M")
     if x.dtype.kind == "m":
         if ux in calendar or uy in calendar:
