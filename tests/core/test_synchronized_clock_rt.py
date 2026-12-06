@@ -81,11 +81,8 @@ def test_synchronized_schedulers_currently_require_exact_timestamps(scheduler):
 
 
 def test_synchronized_schedulers_skip_nonincreasing_timestamps(scheduler):
-    from retriever.rt.backend.multiprocessing.scheduler import MPScheduler
-
     inputs = {field: BufferedInput([-1.0, 0.0, 2.0, 3.0]) for field in ("a", "b")}
-    # Multiprocessing starts at zero; Dora starts before any timestamp.
-    expected = [2.0, 3.0] if isinstance(scheduler, MPScheduler) else [-1.0, 0.0, 2.0, 3.0]
+    expected = [-1.0, 0.0, 2.0, 3.0]
     for timestamp in expected:
         result = scheduler.next(inputs)
         assert result.should_execute

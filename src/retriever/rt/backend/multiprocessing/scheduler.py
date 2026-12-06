@@ -181,11 +181,8 @@ class MPScheduler(Scheduler):
         # executed timestamp in next_tick to avoid re-executing the same one.
         sorted_ts = sorted(candidates)
 
-        if self.next_tick is None:
-            self.next_tick = 0.0
-
         for ts in sorted_ts:
-            if ts > self.next_tick:
+            if self.next_tick is None or ts > self.next_tick:
                 self.next_tick = ts
                 return ScheduleResult(
                     should_execute=True,

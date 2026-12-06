@@ -257,8 +257,8 @@ class ActionChunking(Chunking):
 `Synchronized("a", "b")` from `retriever.flow.clock` waits for records with
 exactly equal timestamps in all named fields in the multiprocessing and Dora
 schedulers. Each matched timestamp executes at most once, in increasing order.
-Records at or before the last executed timestamp are skipped. The multiprocessing
-scheduler also skips timestamps at or below zero; Dora accepts them. The
+Records at or before the last executed timestamp are skipped. The first matching
+timestamp may be negative, zero, or positive in both backends. The
 `tolerance` argument is stored but is currently ignored by these schedulers.
 The in-process backend and manual `pipe.step()` use trigger arrival checks and
 do not provide this timestamp barrier.
