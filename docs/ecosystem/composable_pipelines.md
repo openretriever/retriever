@@ -43,6 +43,7 @@ Timing of a nested wrapper:
 - in `Pipeline.step()`, the wrapper passes the current input samples on every step. A sample can change when a window expires. Only an arriving event can activate an inner Trigger clock.
 - a port with both an internal and an external source requires `Latest()` on both connections when using `Pipeline.step()`. The flattened backend combines the original streams before sampling.
 - on a shared one-slot `Latest()` input, a future event can evict the visible sample in the flat graph before its timestamp becomes visible, while the stepped wrapper keeps the internal sample until the future arrival is visible.
+- with `Latest(buffer_size=2)` on both connections, the flat buffer can retain a visible sample alongside one future event. It samples the newest visible value. Enough future events can still fill the buffer and evict the visible sample.
 - equal timestamps on a shared input resolve by delivery order, which can differ across backends.
 - `Hold(debounce=...)` with a positive debounce requires an inner consumer that samples each arrival on that port. A Rate clock or a Trigger on the same port works.
 - for a future-stamped input using `Latest()`, a stepped wrapper keeps the arrival pending until the timestamp is visible. A flat Trigger consumes the arrival when it first runs. If that step precedes the timestamp, it sees no signal and needs another arrival to run again.
