@@ -16,7 +16,7 @@ select `openretriever/retriever`, then set:
 | Root directory (advanced) | `docs-site` |
 | Build command | `npm ci && npm run build` |
 | Build output directory | `dist` |
-| Node version | pinned by [`.node-version`](.node-version) (20) |
+| Node version | pinned by [`.node-version`](.node-version) (22.23.4) |
 
 Pushes to `main` publish production; every other branch and pull request gets an
 automatic **preview deployment** with its own URL — no secret required.
@@ -28,7 +28,7 @@ site on push/PR as a breakage check. It does not deploy and needs no secret.
 
 ## Manual deploy (fallback)
 
-From a machine with a Cloudflare API token in the environment:
+Use Node.js 22.23.4 or later and set a Cloudflare API token in the environment:
 
 ```bash
 npm ci && npm run build
