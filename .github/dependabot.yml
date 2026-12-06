@@ -1,12 +1,10 @@
 # Weekly dependency update PRs. https://docs.github.com/code-security/dependabot
+#
+# Python dependencies are not listed here. CI installs with `pixi install --locked`,
+# and Dependabot cannot regenerate pixi.lock, so its pip PRs always fail CI.
+# Bump Python dependencies by hand with `pixi update` and a regenerated lock.
 version: 2
 updates:
-  - package-ecosystem: "pip"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
