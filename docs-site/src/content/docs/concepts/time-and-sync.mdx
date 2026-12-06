@@ -18,7 +18,7 @@ A Flow fires at its own clock times. There is no shared `k` that means "the next
 
 - `Rate(hz=30)` — periodic; fire every `1/30 s`.
 - `Trigger("image")` — event-driven; fire when the `image` field arrives on an incoming edge.
-- `Hybrid(hz=10, "replan")` — periodic *and* event-driven; fire on the timer or immediately on the named field.
+- `Hybrid(hz=10, trigger=["replan"])` — periodic *and* event-driven; fire on the timer or immediately on the named field.
 
 ```python
 from retriever import Latest, Pipeline, Rate, Trigger
