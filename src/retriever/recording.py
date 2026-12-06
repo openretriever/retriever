@@ -665,6 +665,11 @@ def _hydrate_recorded_value(value: Any, output_type: Optional[Type[Any]]) -> Any
     except TypeError:
         pass
 
+    if value is None and (
+        get_origin(output_type) in (Union, UnionType) and type(None) in get_args(output_type)
+    ):
+        return None
+
     origin = get_origin(expected)
     if origin in (list, Sequence):
         elem_type = get_args(expected)[0] if get_args(expected) else None
