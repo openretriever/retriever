@@ -60,7 +60,7 @@ recording = [
     # path (rr.log/RecordingStream) still works on latest, so the migration is:
     # narrow rerun to visualization and route replay through the MCAP path (which
     # is already rerun-independent), then drop this upper bound. Not a version bump.
-    "rerun-sdk>=0.21.0,<0.24",
+    "rerun-sdk>=0.21.0,<0.45",
 ]
 
 mcp = ["mcp>=1.25.0,<2"]
