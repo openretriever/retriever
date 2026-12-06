@@ -422,6 +422,16 @@ class MCAPWriter:
 # =============================================================================
 
 
+def _parse_flow_topic(topic: str) -> tuple[str, str] | None:
+    prefix = "/retriever/flows/"
+    if not topic.startswith(prefix):
+        return None
+    flow_name, separator, kind = topic[len(prefix) :].rpartition("/")
+    if not separator or kind not in {"input", "output"}:
+        return None
+    return flow_name, kind
+
+
 class MCAPReader:
     """
     Read pipeline step results from MCAP format.
@@ -472,11 +482,8 @@ class MCAPReader:
                 }
                 current_timestamp = message.log_time
                 messages_by_step[step_idx] = current_step
-            elif topic.startswith("/retriever/flows/"):
-                flow_topic = topic[len("/retriever/flows/") :]
-                flow_name, separator, kind = flow_topic.rpartition("/")
-                if not separator or kind not in {"input", "output"}:
-                    continue
+            elif (flow_topic := _parse_flow_topic(topic)) is not None:
+                flow_name, kind = flow_topic
                 if current_step is None:
                     raise ValueError(
                         f"Retriever payload {topic!r} has no matching preceding step metadata"

@@ -258,14 +258,14 @@ class McapRecordingReader:
         self.path = Path(path)
 
     def list_node_ids(self) -> list[str]:
-        from retriever.lib.mcap import MCAPReader
+        from retriever.lib.mcap import MCAPReader, _parse_flow_topic
 
         node_ids: set[str] = set()
         with MCAPReader(self.path) as reader:
             for _schema, channel, _message in reader._reader.iter_messages():
-                topic = channel.topic
-                if topic.startswith("/retriever/flows/") and topic.endswith("/output"):
-                    node_ids.add(topic.split("/")[3])
+                flow_topic = _parse_flow_topic(channel.topic)
+                if flow_topic is not None and flow_topic[1] == "output":
+                    node_ids.add(flow_topic[0])
         return sorted(node_ids)
 
     def read_node_stream(
