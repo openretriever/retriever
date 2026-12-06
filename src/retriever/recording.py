@@ -164,8 +164,9 @@ class CompositeRecordingSink:
 class McapRecordingSink:
     """Persist step results to MCAP."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, lossless: bool = False):
         self.path = Path(path)
+        self.lossless = lossless
         self._writer = None
         self._written_specs: set[str] = set()
 
@@ -174,7 +175,7 @@ class McapRecordingSink:
 
         if self._writer is not None:
             return
-        self._writer = MCAPWriter(self.path)
+        self._writer = MCAPWriter(self.path, lossless=self.lossless)
         self._writer.__enter__()
 
     def write_step(self, result: Any, step_idx: int) -> None:
@@ -279,13 +280,15 @@ class McapRecordingReader:
         recorded_node_id = _resolve_recorded_node_id(node_id, self.list_node_ids())
 
         with MCAPReader(self.path) as reader:
-            if preserve_step_time:
-                buffer = reader.read_node_stream(recorded_node_id, preserve_step_time=True)
-            else:
-                buffer = reader.read_node_stream(recorded_node_id)
+            rows = list(
+                reader._iter_node_stream_rows(recorded_node_id, preserve_step_time=preserve_step_time)
+            )
         if output_type is None:
-            return buffer
-        return [(ts, _hydrate_recorded_value(value, output_type)) for ts, value in buffer]
+            return [(ts, value) for ts, value, _ in rows]
+        return [
+            (ts, _hydrate_recorded_value(value, output_type, already_decoded=lossless))
+            for ts, value, lossless in rows
+        ]
 
     def get_stream_spec(self, node_id: str) -> Optional[RecordingStreamSpec]:
         from retriever.lib.mcap import MCAPReader
@@ -456,7 +459,9 @@ def build_recording_sink(record_config: Any, *, app_id: str) -> CompositeRecordi
     sinks: list[RecordingSink] = []
     for artifact in build_recording_artifacts(record_config):
         if artifact.format == "mcap":
-            sinks.append(McapRecordingSink(artifact.path))
+            sinks.append(McapRecordingSink(
+                artifact.path, lossless=bool(getattr(record_config, "mcap_lossless", False))
+            ))
         elif artifact.format == "rrd":
             sinks.append(
                 RrdRecordingSink(
@@ -601,7 +606,7 @@ def _deserialize_rrd_replay_value(payload: bytes) -> Any:
     return _restore_recorded_value(envelope.get("value"))
 
 
-def _encode_recorded_value(value: Any) -> Any:
+def _encode_recorded_value(value: Any, *, lossless: bool = False) -> Any:
     if isinstance(value, np.ndarray):
         buf = io.BytesIO()
         np.save(buf, value, allow_pickle=False)
@@ -610,11 +615,29 @@ def _encode_recorded_value(value: Any) -> Any:
             "npy_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
         }
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _encode_recorded_value(getattr(value, field.name)) for field in fields(value)}
+        return _encode_recorded_value(
+            {field.name: getattr(value, field.name) for field in fields(value)},
+            lossless=lossless,
+        )
     if isinstance(value, (list, tuple)):
-        return [_encode_recorded_value(item) for item in value]
+        items = [_encode_recorded_value(item, lossless=lossless) for item in value]
+        if lossless and isinstance(value, tuple):
+            return {"__tuple__": items}
+        return items
     if isinstance(value, dict):
-        return {key: _encode_recorded_value(item) for key, item in value.items()}
+        if lossless and any(not isinstance(key, str) for key in value):
+            raise TypeError("Lossless MCAP mapping keys must be strings.")
+        if lossless and {
+            "__numpy__", "__bytes__", "__tuple__", "__mapping__"
+        }.intersection(value):
+            return {"__mapping__": [
+                [key, _encode_recorded_value(item, lossless=True)]
+                for key, item in value.items()
+            ]}
+        return {
+            key: _encode_recorded_value(item, lossless=lossless)
+            for key, item in value.items()
+        }
     if isinstance(value, bytes):
         return {"__bytes__": base64.b64encode(value).decode("ascii")}
     if isinstance(value, (str, int, float, bool)) or value is None:
@@ -636,7 +659,7 @@ def _unwrap_optional_type(expected_type: Any) -> Any:
     return expected_type
 
 
-def _restore_recorded_value(value: Any) -> Any:
+def _restore_recorded_value(value: Any, *, lossless: bool = False) -> Any:
     if isinstance(value, dict):
         if value.get("__numpy__"):
             if "npy_b64" in value:
@@ -645,19 +668,31 @@ def _restore_recorded_value(value: Any) -> Any:
             return np.array(value["data"], dtype=value.get("dtype"))
         if "__bytes__" in value:
             return base64.b64decode(value["__bytes__"])
-        return {k: _restore_recorded_value(v) for k, v in value.items()}
+        if lossless and "__tuple__" in value:
+            return tuple(_restore_recorded_value(item, lossless=True) for item in value["__tuple__"])
+        if lossless and "__mapping__" in value:
+            return {
+                key: _restore_recorded_value(item, lossless=True)
+                for key, item in value["__mapping__"]
+            }
+        return {k: _restore_recorded_value(v, lossless=lossless) for k, v in value.items()}
     if isinstance(value, list):
-        return [_restore_recorded_value(v) for v in value]
+        return [_restore_recorded_value(v, lossless=lossless) for v in value]
     return value
 
 
-def _hydrate_recorded_value(value: Any, output_type: Optional[Type[Any]]) -> Any:
+def _hydrate_recorded_value(
+    value: Any, output_type: Optional[Type[Any]], *, already_decoded: bool = False
+) -> Any:
+    def restore(item: Any) -> Any:
+        return item if already_decoded else _restore_recorded_value(item)
+
     if output_type is None:
-        return _restore_recorded_value(value)
+        return restore(value)
 
     expected = _unwrap_optional_type(output_type)
     if expected in (Any, object, None):
-        return _restore_recorded_value(value)
+        return restore(value)
 
     try:
         if isinstance(value, expected):
@@ -673,20 +708,29 @@ def _hydrate_recorded_value(value: Any, output_type: Optional[Type[Any]]) -> Any
     origin = get_origin(expected)
     if origin in (list, Sequence):
         elem_type = get_args(expected)[0] if get_args(expected) else None
-        return [_hydrate_recorded_value(item, elem_type) for item in (value or [])]
+        return [
+            _hydrate_recorded_value(item, elem_type, already_decoded=already_decoded)
+            for item in (value or [])
+        ]
     if origin is tuple:
         elem_types = get_args(expected)
         return tuple(
-            _hydrate_recorded_value(item, elem_types[idx] if idx < len(elem_types) else None)
+            _hydrate_recorded_value(
+                item, elem_types[idx] if idx < len(elem_types) else None,
+                already_decoded=already_decoded,
+            )
             for idx, item in enumerate(value or [])
         )
     if origin is dict:
         args = get_args(expected)
         value_type = args[1] if len(args) > 1 else None
-        return {k: _hydrate_recorded_value(v, value_type) for k, v in (value or {}).items()}
+        return {
+            k: _hydrate_recorded_value(v, value_type, already_decoded=already_decoded)
+            for k, v in (value or {}).items()
+        }
 
     if expected is np.ndarray:
-        restored = _restore_recorded_value(value)
+        restored = restore(value)
         if isinstance(restored, np.ndarray):
             return restored
         return np.array(restored)
@@ -695,10 +739,12 @@ def _hydrate_recorded_value(value: Any, output_type: Optional[Type[Any]]) -> Any
         kwargs = {}
         for field in fields(expected):
             if field.name in value:
-                kwargs[field.name] = _hydrate_recorded_value(value[field.name], field.type)
+                kwargs[field.name] = _hydrate_recorded_value(
+                    value[field.name], field.type, already_decoded=already_decoded
+                )
         return expected(**kwargs)
 
-    restored = _restore_recorded_value(value)
+    restored = restore(value)
     try:
         if expected in (int, float, str, bool, bytes):
             return expected(restored)

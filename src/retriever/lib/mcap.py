@@ -32,6 +32,12 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 
+_LOSSLESS_SCHEMA = "retriever.recording.json-v1"
+_LOSSLESS_CODEC = "retriever.mcap.json-v1"
+_LOSSLESS_HEADER = b"\x89RTRVMCAP1\n"
+_LOSSLESS_MESSAGE_ENCODING = "retriever.lossless-json-v1"
+
+
 
 def _ensure_mcap():
     """Lazy import mcap."""
@@ -72,8 +78,16 @@ def _serialize_value(value: Any) -> bytes:
     )
 
 
-def _deserialize_value(data: bytes, schema_name: str) -> Any:
+def _uses_lossless_codec(schema_name: str, message_encoding: str | None) -> bool:
+    return schema_name == _LOSSLESS_SCHEMA and message_encoding == _LOSSLESS_MESSAGE_ENCODING
+
+
+def _deserialize_value(data: bytes, schema_name: str, message_encoding: str | None = None) -> Any:
     """Deserialize bytes back to Python value."""
+    if _uses_lossless_codec(schema_name, message_encoding):
+        if not data.startswith(_LOSSLESS_HEADER):
+            raise RuntimeError("Lossless MCAP payload is missing its versioned header.")
+        return _decode_lossless_payload(json.loads(data[len(_LOSSLESS_HEADER):].decode("utf-8")))
     if schema_name == "numpy.ndarray":
         import io
 
@@ -102,6 +116,16 @@ def _deserialize_value(data: bytes, schema_name: str) -> Any:
                 f"Unsupported non-JSON MCAP payload for schema `{schema_name}`. "
                 "Re-record this artifact with the current Retriever build."
             ) from exc
+
+
+def _decode_node_row(
+    timestamp: float, data: bytes, schema_name: str, message_encoding: str
+) -> tuple[float, Any, bool]:
+    return (
+        timestamp,
+        _deserialize_value(data, schema_name, message_encoding),
+        _uses_lossless_codec(schema_name, message_encoding),
+    )
 
 
 def _restore_numpy(obj: Any) -> Any:
@@ -136,6 +160,14 @@ def _serialize_dataclass(obj: Any) -> bytes:
     return json.dumps(result).encode("utf-8")
 
 
+def _decode_lossless_payload(envelope: Any) -> Any:
+    from retriever.recording import _restore_recorded_value
+
+    if not isinstance(envelope, dict) or envelope.get("codec") != _LOSSLESS_CODEC:
+        raise ValueError("Unsupported lossless MCAP recording codec.")
+    return _restore_recorded_value(envelope["value"], lossless=True)
+
+
 def _deserialize_dataclass(data: bytes) -> Dict[str, Any]:
     """Deserialize dataclass JSON, restoring numpy arrays."""
     obj = json.loads(data.decode("utf-8"))
@@ -161,6 +193,11 @@ class MCAPWriter:
     """
     Write pipeline step results to MCAP format.
 
+    The default preserves the original JSON schema and payload encoding.
+    `lossless=True` explicitly enables a versioned format for arrays, bytes,
+    tuples and literal marker mappings. Older Retriever readers reject it.
+    Lossless mappings require string keys at every nesting level.
+
     Usage:
         with MCAPWriter("session.mcap") as writer:
             for step in range(100):
@@ -168,8 +205,9 @@ class MCAPWriter:
                 writer.write_step(result, step)
     """
 
-    def __init__(self, path: Union[str, Path]):
+    def __init__(self, path: Union[str, Path], *, lossless: bool = False):
         self.path = Path(path)
+        self.lossless = lossless
         self._file = None
         self._writer = None
         self._channels: Dict[str, int] = {}
@@ -204,7 +242,8 @@ class MCAPWriter:
         return schema_id
 
     def _get_channel_id(
-        self, topic: str, schema_name: str, schema_data: bytes = b""
+        self, topic: str, schema_name: str, schema_data: bytes = b"",
+        *, message_encoding: str = "json",
     ) -> int:
         """Get or create channel ID."""
         if topic in self._channels:
@@ -214,7 +253,7 @@ class MCAPWriter:
         channel_id = self._writer.register_channel(
             schema_id=schema_id,
             topic=topic,
-            message_encoding="json",
+            message_encoding=message_encoding,
         )
         self._channels[topic] = channel_id
         return channel_id
@@ -273,7 +312,9 @@ class MCAPWriter:
             topic = f"/retriever/flows/{flow_name}/output"
             obj_schema = json.dumps({"type": "object"}).encode("utf-8")
             channel_id = self._get_channel_id(
-                topic, f"retriever.{flow_name}", obj_schema
+                topic, _LOSSLESS_SCHEMA if self.lossless else f"retriever.{flow_name}",
+                obj_schema,
+                message_encoding=_LOSSLESS_MESSAGE_ENCODING if self.lossless else "json",
             )
 
             # Convert output to JSON-safe format
@@ -391,7 +432,9 @@ class MCAPWriter:
         )
 
     def _to_json(self, obj: Any) -> bytes:
-        """Convert object to JSON bytes, handling numpy and dataclasses."""
+        """Keep legacy encoding by default; lossless encoding requires opt-in."""
+        if self.lossless:
+            return self._to_lossless_payload(obj)
 
         def convert(v):
             if isinstance(v, np.ndarray):
@@ -415,6 +458,19 @@ class MCAPWriter:
             )
 
         return json.dumps(convert(obj)).encode("utf-8")
+
+
+    def _to_lossless_payload(self, obj: Any) -> bytes:
+        """Encode arrays, bytes and typed values with the shared recording codec."""
+        from retriever.recording import _encode_recorded_value
+
+        try:
+            encoded = _encode_recorded_value(obj, lossless=True)
+        except TypeError as exc:
+            raise TypeError(f"Unsupported value for stable MCAP recording: {exc}") from exc
+        return _LOSSLESS_HEADER + json.dumps(
+            {"codec": _LOSSLESS_CODEC, "value": encoded}
+        ).encode("utf-8")
 
 
 # =============================================================================
@@ -498,7 +554,7 @@ class MCAPReader:
                     raise ValueError(
                         f"Duplicate Retriever payload {topic!r} in step {current_step['step']}"
                     )
-                values[flow_name] = _deserialize_value(message.data, schema.name)
+                values[flow_name] = _deserialize_value(message.data, schema.name, channel.message_encoding)
 
         # Yield in step order
         for step_idx in sorted(messages_by_step.keys()):
@@ -524,8 +580,18 @@ class MCAPReader:
         Returns:
             List of (timestamp, value) tuples
         """
+        return [
+            (timestamp, value)
+            for timestamp, value, _ in self._iter_node_stream_rows(
+                node_id, preserve_step_time=preserve_step_time
+            )
+        ]
+
+    def _iter_node_stream_rows(
+        self, node_id: str, *, preserve_step_time: bool = False
+    ) -> Iterator[tuple[float, Any, bool]]:
+        """Yield each output with whether it was decoded by the lossless codec."""
         topic = f"/retriever/flows/{node_id}/output"
-        buffer: List[Tuple[float, Any]] = []
 
         if preserve_step_time:
             # File order pairs each output with its preceding step metadata even
@@ -563,19 +629,17 @@ class MCAPReader:
                         raise ValueError(
                             "Timestamped MCAP replay requires matching step time metadata."
                         )
-                    buffer.append(
-                        (float(step_time), _deserialize_value(message.data, schema.name))
+                    yield _decode_node_row(
+                        float(step_time), message.data, schema.name, channel.message_encoding
                     )
                     step_log_time = None
-            return buffer
+            return
 
         # Filter by topic
         for schema, channel, message in self._reader.iter_messages(topics=[topic]):
-            val = _deserialize_value(message.data, schema.name)
-            ts = message.log_time / 1e9
-            buffer.append((ts, val))
-
-        return buffer
+            yield _decode_node_row(
+                message.log_time / 1e9, message.data, schema.name, channel.message_encoding
+            )
 
 
 # =============================================================================
