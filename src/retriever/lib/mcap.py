@@ -473,15 +473,20 @@ class MCAPReader:
                 current_timestamp = message.log_time
                 messages_by_step[step_idx] = current_step
             elif topic.startswith("/retriever/flows/"):
-                parts = topic.split("/")
-                if len(parts) != 5 or parts[4] not in {"input", "output"}:
+                flow_topic = topic[len("/retriever/flows/") :]
+                flow_name, separator, kind = flow_topic.rpartition("/")
+                if not separator or kind not in {"input", "output"}:
                     continue
-                if current_step is None or message.log_time != current_timestamp:
+                if current_step is None:
                     raise ValueError(
                         f"Retriever payload {topic!r} has no matching preceding step metadata"
                     )
-                flow_name = parts[3]
-                values = current_step[f"{parts[4]}s"]
+                if message.log_time != current_timestamp:
+                    raise ValueError(
+                        f"Retriever payload {topic!r} has log_time={message.log_time}, "
+                        f"but preceding step {current_step['step']} has log_time={current_timestamp}"
+                    )
+                values = current_step[f"{kind}s"]
                 if flow_name in values:
                     raise ValueError(
                         f"Duplicate Retriever payload {topic!r} in step {current_step['step']}"
