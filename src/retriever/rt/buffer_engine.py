@@ -66,14 +66,19 @@ class PythonBufferEngine(BufferEngine[T]):
         self._buffer: list[tuple[float, T]] = []
 
     def push(self, timestamp: float, value: T) -> None:
+        self.push_event((timestamp, value))
+
+    def push_event(self, event: tuple[float, T]) -> tuple[float, T] | None:
+        """Insert an event and return the exact tuple evicted, if any."""
         # Sorted insert keeps buffer semantics timestamp-based even when transports
         # drain fan-in queues in a different append order. `insort_right` places an
         # equal timestamp after existing ones, so ties preserve arrival order.
-        insort_right(self._buffer, (timestamp, value), key=_EVENT_TIMESTAMP)
+        insort_right(self._buffer, event, key=_EVENT_TIMESTAMP)
         if len(self._buffer) > self.buffer_size:
             # Evict the oldest timestamp (front) — a late-arriving old event can
             # never evict a newer one.
-            del self._buffer[0]
+            return self._buffer.pop(0)
+        return None
 
     def empty(self) -> bool:
         return len(self._buffer) == 0
@@ -84,17 +89,22 @@ class PythonBufferEngine(BufferEngine[T]):
     def events(self) -> TimedBuffer[T]:
         return TimedBuffer(self._buffer)
 
+    def latest_event(self, *, now: Optional[float] = None) -> tuple[float, T] | None:
+        """Return the newest visible event, with insertion order breaking ties."""
+        for event in reversed(self._buffer):
+            if now is None or event[0] <= now:
+                return event
+        return None
+
     def sample(self, adapter: Adapter[T], *, now: Optional[float] = None) -> Any:
         if not self._buffer:
             raise IndexError("cannot sample empty buffer")
 
         # Fast-path common adapters where performance is critical and logic is trivial.
         if isinstance(adapter, Latest):
-            # The buffer is timestamp-sorted with ties in arrival order, so the
-            # newest visible event is the rightmost one at or before `now`.
-            for ts, value in reversed(self._buffer):
-                if now is None or ts <= now:
-                    return value
+            event = self.latest_event(now=now)
+            if event is not None:
+                return event[1]
             raise IndexError("cannot sample Latest() from buffer before first event")
 
         # For complex adapters (Window, Events, Hold, Custom), delegate to the Adapter implementation.
