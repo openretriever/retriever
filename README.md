@@ -96,6 +96,7 @@ pipe.run(backend="multiprocessing", duration=1.0)   # deploy
 | **[Docs home](https://retriever.build/)** | install, visual quickstart, tutorials |
 | **[Concepts](https://retriever.build/concepts/)** | Flow, clocks, sync policies, streams as values, IR, record/replay |
 | **[Streams as Values](https://retriever.build/concepts/streams/)** | Semantic state & rules over `Stream` (`Behavior`, `EventStream`), `step_program`, `Storage` |
+| **[Connecting to Simulators](https://retriever.build/concepts/simulators/)** | Semantic transitions from MuJoCo, Isaac, Gymnasium, custom loops, or Arrow/NumPy logs via `retriever.sim.Binding` |
 | **[Retriever Hub](https://retriever.build/ecosystem/)** | load packs by name from any repo — no clone |
 | **[GoldenRetriever](https://golden.retriever.build/examples/)** | applied robot examples: perception, memory, language, sim |
 | **[Discord](https://discord.gg/V79H7TwwNg)** | questions, help, and community |
@@ -123,7 +124,7 @@ Given the same ordered timestamped input history — including a fixed order for
 <details>
 <summary><b>Ecosystem boundary</b></summary>
 
-- **Core runtime** — this repo, published as `retriever-core`, imported as `retriever`. Stays focused on the runtime.
+- **Core runtime** — this repo, published as `retriever-core`, imported as `retriever`. Stays focused on the runtime, stream rules (`Behavior`, `EventStream`, `step_program`), columnar storage (`retriever.storage`), and simulator bindings (`retriever.sim`) with zero simulator dependencies in core.
 - **[GoldenRetriever](https://golden.retriever.build/examples/)** — the applied examples + Hub-pack layer (robot payloads, simulator/visualization lanes). Built on the runtime, not a second one.
 - **Retriever Hub** — the manifest + index protocol that turns any repo into a loadable pack of Flows, types, and pipelines.
 - **[openretriever.org](https://openretriever.org/)** — the project home.
