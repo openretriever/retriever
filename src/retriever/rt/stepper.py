@@ -14,6 +14,7 @@ It is **not** a production backend; it is a lightweight debugging tool.
 from __future__ import annotations
 
 import gzip
+import heapq
 import math
 import pickle
 import time
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
 
 from retriever.error import FlowError, RTError, ErrCode
-from retriever.flow.adapter import Adapter, Hold, Latest
+from retriever.flow.adapter import Adapter, Hold, Latest, Prev, tick_key
 from retriever.flow.types import TimedBuffer
 from retriever.flow.base import Flow
 from retriever.flow.clock import Clock, Hybrid, Rate, Trigger
@@ -147,6 +148,45 @@ class InMemoryChannel:
         self._discarded_arrival = None
 
 
+class _PreviousTickChannel(InMemoryChannel):
+    """Read on another clock; publications on this channel never trigger a step."""
+
+    def __init__(self, adapter: Prev):
+        super().__init__(adapter.buffer_size)
+        self._has_initial = adapter.initial is not None
+        self._pending: dict[int, tuple[float, Any]] = {}
+        self._release_keys: list[int] = []
+        self._tick: Optional[int] = None
+
+    def advance(self, now: float) -> None:
+        key = tick_key(now)
+        if self._tick is not None and key < self._tick:
+            raise ValueError("Prev() requires nondecreasing step times; reset before rewinding")
+        while self._release_keys and self._release_keys[0] < key:
+            timestamp, value = self._pending.pop(heapq.heappop(self._release_keys))
+            self._engine.push(timestamp, value)
+        self._tick = key
+
+    def put_one(self, value: Any, timestamp: float, block: bool = True) -> None:
+        stamp = tick_key(timestamp)
+        # Before the first step an injection has no prior local commit tick.
+        release = stamp if self._tick is None else max(stamp, self._tick)
+        if release not in self._pending:
+            heapq.heappush(self._release_keys, release)
+        elif tick_key(self._pending[release][0]) > stamp:
+            return
+        self._pending[release] = (stamp / 1_000_000_000, value)
+
+    def empty(self) -> bool:
+        return not self._has_initial and super().empty()
+
+    def clear(self) -> None:
+        super().clear()
+        self._pending.clear()
+        self._release_keys.clear()
+        self._tick = None
+
+
 @dataclass
 class _SampledInput:
     """An input already sampled by the enclosing stepper."""
@@ -204,6 +244,7 @@ class PipelineStepper:
         self._flows: Dict[str, TemporalFlow] = {n.id: ctx.get_handle_for_node(n.id) for n in self._ir.nodes}
 
         self._channels: Dict[str, InMemoryChannel] = {}
+        self._delayed: list[_PreviousTickChannel] = []
         self._inputs: Dict[str, Dict[str, InMemoryChannel]] = {}
         self._sampled_inputs: dict[str, dict[str, _SampledInput]] = {}
         self._outputs: Dict[str, Dict[str, List[InMemoryChannel]]] = {}
@@ -298,7 +339,7 @@ class PipelineStepper:
                 # Fan-in: share one channel for all edges to same logical port
                 if logical_port not in self._inputs[dst]:
                     adapter = edge.instantiate_adapter()
-                    channel = InMemoryChannel(buffer_size=adapter.buffer_size)
+                    channel = self._channel_for_adapter(adapter)
                     self._inputs[dst][logical_port] = channel
                     self._adapters[dst][logical_port] = adapter
                 # Reuse existing channel for this edge
@@ -306,7 +347,7 @@ class PipelineStepper:
             else:
                 # Normal: one channel per edge
                 adapter = edge.instantiate_adapter()
-                channel = InMemoryChannel(buffer_size=adapter.buffer_size)
+                channel = self._channel_for_adapter(adapter)
                 self._channels[edge.id] = channel
                 self._inputs[dst][logical_port] = channel
                 self._adapters[dst][logical_port] = adapter
@@ -319,6 +360,13 @@ class PipelineStepper:
             port = edge.source.port
 
             self._outputs[src].setdefault(port, []).append(self._channels[edge.id])
+
+    def _channel_for_adapter(self, adapter: Adapter) -> InMemoryChannel:
+        if isinstance(adapter, Prev):
+            channel = _PreviousTickChannel(adapter)
+            self._delayed.append(channel)
+            return channel
+        return InMemoryChannel(buffer_size=adapter.buffer_size)
 
     @staticmethod
     def _is_runtime_edge(edge: IREdge) -> bool:
@@ -487,6 +535,8 @@ class PipelineStepper:
             raise ValueError("Set step(now=...) before using dt with timestamped replay.")
         self._ensure_initialized()
         step_now = self._compute_now(now=now, dt=dt)
+        for channel in self._delayed:
+            channel.advance(step_now)
         step_token = _CURRENT_STEP_TIME.set(step_now)
 
         try:

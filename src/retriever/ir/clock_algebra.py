@@ -23,6 +23,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
+from retriever.flow.adapter import has_strict_prefix
 from retriever.ir.core import IR, IRNode
 
 _RATE_TYPES = ("Rate", "Tick")
@@ -161,7 +162,7 @@ def activation_edges(ir: IR) -> List[Tuple[str, str]]:
     seen: set = set()
     for edge in ir.edges:
         # Prev edges describe delayed samples, not same-instant activations.
-        if next(iter(edge.adapter or {}), "").lower() == "prev":
+        if has_strict_prefix(edge.adapter):
             continue
         dst = edge.destination.node
         if IR.get_logical_port(edge.destination.port) in triggers.get(dst, ()):

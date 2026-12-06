@@ -132,6 +132,27 @@ def list_adapters() -> List[str]:
     return list(_adapter_registry.keys())
 
 
+def has_strict_prefix(tag: dict) -> bool:
+    cls = _adapter_registry.get(next(iter(tag or {}), "").lower())
+    return cls is not None and issubclass(cls, Prev)
+
+
+def adapter_tag(adapter):
+    """Keep existing IR tags; use the registry key for explicitly aliased types."""
+    from retriever._internal import as_tagged
+
+    tag = as_tagged(adapter)
+    alias = type(adapter).__dict__.get("__adapter_name__")
+    if isinstance(adapter, Prev) and alias and alias != type(adapter).__name__.lower():
+        return {alias: tag[type(adapter).__name__]}
+    return tag
+
+
+def tick_key(timestamp: float) -> int:
+    """Nanosecond logical instant for strict-prefix comparisons only."""
+    return round(timestamp * 1_000_000_000)
+
+
 def is_adapter(cls) -> bool:
     """Check if class is a registered adapter."""
     return hasattr(cls, '__adapter_name__')
@@ -154,6 +175,29 @@ class Latest(Adapter[T]):
         if value is None:
             raise IndexError("cannot sample Latest() from buffer before first event")
         return value
+
+
+@register_adapter("prev")
+@dataclass
+class Prev(Adapter[T]):
+    """Latest retained event strictly before the consumer tick."""
+    buffer_size: int = 2
+    initial: Optional[T] = None
+
+    def __call__(self, buffer: TimedBuffer[T], now: Optional[float] = None, **kwargs) -> T:
+        if now is None:
+            raise ValueError("Prev() requires an explicit consumer time (now)")
+        best = None
+        cutoff = tick_key(now)
+        for ts, value in buffer:
+            stamp = tick_key(ts)
+            if stamp < cutoff and (best is None or stamp >= best[0]):
+                best = (stamp, value)
+        if best is None:
+            if self.initial is not None:
+                return self.initial
+            raise IndexError("no event before the consumer tick")
+        return best[1]
 
 
 @register_adapter("hold")
