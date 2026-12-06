@@ -133,7 +133,7 @@ def test_session_reads_equal_time_steps_across_chunks_and_keeps_inputs(tmp_path)
         ([payload(), metadata()], "no matching preceding step metadata"),
         (
             [metadata(), payload(now_ns=100_000_001)],
-            "no matching preceding step metadata",
+            "log_time=100000001.*step 0.*log_time=100000000",
         ),
         ([metadata(), payload(), metadata()], "Duplicate Retriever step index"),
         ([metadata(), payload(), payload(1)], "Duplicate Retriever payload"),
@@ -142,6 +142,69 @@ def test_session_reads_equal_time_steps_across_chunks_and_keeps_inputs(tmp_path)
 )
 def test_session_rejects_ambiguous_payloads(tmp_path, messages, error):
     path = tmp_path / "invalid.mcap"
+    write_messages(path, messages)
+    with pytest.raises(ValueError, match=error):
+        read_steps(path)
+
+
+def test_session_preserves_full_flow_names_in_native_round_trip(tmp_path):
+    path = tmp_path / "named-flows.mcap"
+    names = ["cam", "cam/left", "cam/right", "cam/left/output"]
+    expected = []
+    with MCAPWriter(path) as writer:
+        for index in range(2):
+            outputs = {name: {"value": index * 10 + i} for i, name in enumerate(names)}
+            result = StepResult(now=0.1, executed=names, inputs={}, outputs=outputs)
+            writer.write_step(result, index)
+            expected.append(outputs)
+
+    assert [step["outputs"] for step in read_steps(path)] == expected
+    for name in names:
+        with MCAPReader(path) as reader:
+            assert reader.read_node_stream(name, preserve_step_time=True) == [
+                (0.1, outputs[name]) for outputs in expected
+            ]
+
+
+def test_session_preserves_path_named_inputs_across_equal_time_steps(tmp_path):
+    path = tmp_path / "named-inputs.mcap"
+    write_messages(
+        path,
+        [
+            metadata(),
+            ("/retriever/flows/cam/left/input", 100_000_000, {"value": 1}),
+            ("/retriever/flows/cam/left/output", 100_000_000, {"value": 2}),
+            metadata(index=1),
+            ("/retriever/flows/cam/left/input", 100_000_000, {"value": 3}),
+            ("/retriever/flows/cam/left/output", 100_000_000, {"value": 4}),
+        ],
+    )
+    steps = read_steps(path)
+    assert [step["inputs"] for step in steps] == [
+        {"cam/left": {"value": 1}},
+        {"cam/left": {"value": 3}},
+    ]
+    assert [step["outputs"] for step in steps] == [
+        {"cam/left": {"value": 2}},
+        {"cam/left": {"value": 4}},
+    ]
+
+
+@pytest.mark.parametrize("kind", ["input", "output"])
+@pytest.mark.parametrize("fault", ["orphan", "wrong_timestamp", "duplicate"])
+def test_session_rejects_ambiguous_path_named_payloads(tmp_path, kind, fault):
+    path = tmp_path / "invalid-named-flow.mcap"
+    topic = f"/retriever/flows/cam/left/{kind}"
+    message = (topic, 100_000_000, {"value": 1})
+    if fault == "orphan":
+        messages = [message, metadata()]
+        error = "no matching preceding step metadata"
+    elif fault == "wrong_timestamp":
+        messages = [metadata(), (topic, 100_000_001, {"value": 1})]
+        error = "log_time=100000001.*step 0.*log_time=100000000"
+    else:
+        messages = [metadata(), message, message]
+        error = "Duplicate Retriever payload"
     write_messages(path, messages)
     with pytest.raises(ValueError, match=error):
         read_steps(path)
