@@ -4,6 +4,10 @@ Pre-1.0: `retriever-core` is changing rapidly, so detailed per-release notes
 are deferred for now — see the commit history for what changed between
 releases.
 
+## Unreleased
+
+- Replay Retriever RRD recordings on stable Rerun SDK releases in `>=0.38,<0.46`.
+
 ## [0.0.1] — 2026-07-09
 
 Initial public release of `retriever-core`: the Retriever programming model and

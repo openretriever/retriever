@@ -88,6 +88,8 @@ def parse_args() -> argparse.Namespace:
 def cmd_record(args: argparse.Namespace) -> None:
     if args.out.expanduser().resolve() == args.replay_out.expanduser().resolve():
         raise SystemExit("--out and --replay-out must be different artifact paths.")
+    if args.out.suffix.lower() == ".rrd":
+        args.out.expanduser().parent.mkdir(parents=True, exist_ok=True)
     pipe, _camera = build_record_pipeline(
         camera_index=args.camera_index,
         use_real_camera=args.camera_mode == "real",

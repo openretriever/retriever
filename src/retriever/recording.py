@@ -19,12 +19,14 @@ import io
 import json
 import zlib
 from dataclasses import dataclass, fields, is_dataclass
+from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 try:
     from types import UnionType
 except ImportError:  # pragma: no cover - Python < 3.10
     UnionType = None
-from typing import Any, Literal, Optional, Protocol, Sequence, Type, Union, get_args, get_origin
+from typing import Any, Iterator, Literal, Optional, Protocol, Sequence, Type, Union, get_args, get_origin
 
 import numpy as np
 
@@ -296,49 +298,14 @@ class McapRecordingReader:
         return None
 
 
-# TODO(rerun-latest): this `.rrd` reader depends on rerun's dataframe query API
-# (rr.dataframe / Recording.view), which rerun deprecated in 0.28 and removed by
-# 0.29 (absent in 0.34), so the `recording` extra pins rerun-sdk<0.24. The write/
-# viz path still works on latest; migrate replay to the rerun-independent MCAP
-# reader below, then lift the pin. Tracked in pyproject `recording` extra.
-def _load_rrd_recording(path: str | Path) -> Any:
-    """Open an `.rrd` recording, tolerating rerun-sdk's relocation of the loader."""
-    try:
-        import rerun as rr
-    except ImportError:
-        raise ImportError("rerun-sdk is required to replay from `.rrd` recordings.") from None
-
-    loader = getattr(getattr(rr, "recording", None), "load_recording", None)
-    if loader is None:
-        loader = rr.dataframe.load_recording
-    return loader(str(path))
-
-
-def _read_rrd_columns(recording: Any) -> dict[str, Any]:
-    """Select every column from a recording view.
-
-    `Recording.view()` accepts different keyword arguments across rerun-sdk
-    releases: `include_indicator_columns` was removed in 0.28. Try the richest
-    signature first and degrade only on an unknown-keyword error, so a single
-    build works against both old and new rerun.
-    """
-    base = {"index": "log_time", "contents": "/**"}
-    attempts = (
-        {"include_semantically_empty_columns": True, "include_indicator_columns": True},
-        {"include_semantically_empty_columns": True},
-        {},
-    )
-    for extra in attempts:
-        try:
-            view = recording.view(**base, **extra)
-        except TypeError as exc:
-            if "unexpected keyword argument" not in str(exc):
-                raise
-            continue
-        return view.select().read_all().to_pydict()
-
-    raise RuntimeError(
-        "Unsupported rerun-sdk: `Recording.view()` rejected every known argument set."
+def _rrd_sdk_import_error(rerun: ModuleType | None) -> ImportError:
+    if rerun is None:
+        installed = "rerun-sdk is not installed."
+    else:
+        installed = f"Installed rerun-sdk version: {getattr(rerun, '__version__', 'unknown')}."
+    return ImportError(
+        f"RRD replay requires a stable rerun-sdk release in >=0.38,<0.46. {installed} "
+        'Run `pip install "retriever-core[recording]"` or use the matching Pixi environment.'
     )
 
 
@@ -346,20 +313,51 @@ class RrdRecordingReader:
     """Read node streams from Rerun `.rrd` recordings."""
 
     def __init__(self, path: str | Path):
+        rerun = None
+        try:
+            rerun = import_module("rerun")
+            chunk = import_module("rerun.chunk")
+        except ModuleNotFoundError as exc:
+            expected = "rerun" if rerun is None else "rerun.chunk"
+            if exc.name != expected:
+                raise
+            raise _rrd_sdk_import_error(rerun) from exc
+        try:
+            self._chunk_reader = chunk.RrdReader
+        except AttributeError as exc:
+            raise _rrd_sdk_import_error(rerun) from exc
+
         self.path = Path(path)
 
-    def list_node_ids(self) -> list[str]:
-        columns = _read_rrd_columns(_load_rrd_recording(self.path))
+    def _chunk_tensors(self, entity: str | None = None) -> Iterator[tuple[str, Any, Any]]:
+        # Legacy RRD files have no manifest, so use stream() for both layouts.
         prefix = f"/{_RRD_REPLAY_ROOT}/flows/"
-        payload_suffix = "/output/payload:TensorData"
-        spec_suffix = "/spec:TensorData"
-        node_ids = []
-        for key in columns:
-            if key.startswith(prefix) and key.endswith(payload_suffix):
-                node_ids.append(key[len(prefix) : -len(payload_suffix)])
-            if key.startswith(prefix) and key.endswith(spec_suffix):
-                node_ids.append(key[len(prefix) : -len(spec_suffix)])
-        return sorted(set(node_ids))
+        for chunk in self._chunk_reader(self.path).stream():
+            path = chunk.entity_path
+            if not path.startswith(prefix) or (entity is not None and path != entity):
+                continue
+            batch = chunk.to_record_batch()
+            for field in batch.schema:
+                if (field.metadata or {}).get(b"rerun:component_type") == b"rerun.components.TensorData":
+                    yield path, batch, batch.column(field.name)
+                    break
+
+    def list_node_ids(self) -> list[str]:
+        prefix = f"/{_RRD_REPLAY_ROOT}/flows/"
+        node_ids = set()
+        for entity, _, _ in self._chunk_tensors():
+            for suffix in ("/output/payload", "/spec"):
+                if entity.endswith(suffix):
+                    node_ids.add(entity[len(prefix) : -len(suffix)])
+                    break
+        return sorted(node_ids)
+
+    def _tensor_rows(self, entity: str) -> Iterator[tuple[Any, Any, Any]]:
+        """Yield (step, time, tensor cell) from the entity's chunks."""
+        for _, batch, data in self._chunk_tensors(entity):
+            steps = batch.column("step").to_pylist() if "step" in batch.schema.names else [None] * len(data)
+            times = _rrd_chunk_times(batch)
+            yield from zip(steps, times, data.to_pylist(), strict=True)
 
     def read_node_stream(
         self,
@@ -368,67 +366,70 @@ class RrdRecordingReader:
         output_type: Optional[Type[Any]] = None,
     ) -> list[tuple[float, Any]]:
         recorded_node_id = _resolve_recorded_node_id(node_id, self.list_node_ids())
+        entity = f"/{_rrd_replay_payload_path(recorded_node_id)}"
+        rows: dict[int, tuple[float, bytes]] = {}
+        indexed = None
+        for step, stamp, cell in self._tensor_rows(entity):
+            payload = _unwrap_rrd_cell(cell)
+            if payload in (None, []):
+                continue
+            if not isinstance(payload, dict) or "buffer" not in payload:
+                raise RuntimeError(
+                    f"Malformed replay payload for node `{recorded_node_id}` in `{self.path}`."
+                )
 
-        columns = _read_rrd_columns(_load_rrd_recording(self.path))
-        payload_key = f"/{_rrd_replay_payload_path(recorded_node_id)}:TensorData"
-        if payload_key not in columns:
+            has_step = step is not None
+            if indexed is not None and indexed != has_step:
+                raise RuntimeError(
+                    f"Mixed indexed and unindexed RRD replay rows for node "
+                    f"`{recorded_node_id}` in `{self.path}`."
+                )
+            indexed = has_step
+            index = step if has_step else len(rows)
+            row = (_coerce_recording_time(stamp, float(index)), bytes(payload["buffer"]))
+            if rows.setdefault(index, row) != row:
+                raise RuntimeError(
+                    f"Conflicting RRD replay rows for node `{recorded_node_id}` "
+                    f"at step {index} in `{self.path}`. Payloads or timestamps differ."
+                )
+
+        if not rows:
             raise RuntimeError(
                 f"No replay payload found for node `{recorded_node_id}` in `{self.path}`. "
                 "Re-record with the current build to enable generic `.rrd` replay."
             )
 
-        raw_payloads = columns.get(payload_key) or []
-        raw_steps = columns.get("step") or []
-        raw_times = columns.get("retriever_time") or columns.get("log_time") or []
-        row_count = max((len(col) for col in columns.values() if isinstance(col, list)), default=0)
-
-        grouped: dict[Any, dict[str, Any]] = {}
-        for idx in range(row_count):
-            step_value = raw_steps[idx] if idx < len(raw_steps) else idx
-            group = grouped.setdefault(step_value, {"time": None, "payload": None})
-
-            payload_cell = _unwrap_rrd_cell(raw_payloads[idx]) if idx < len(raw_payloads) else None
-            if payload_cell not in (None, []):
-                group["payload"] = payload_cell
-                if idx < len(raw_times):
-                    group["time"] = raw_times[idx]
-
-        buffer: list[tuple[float, Any]] = []
-        for step_idx, group in grouped.items():
-            payload_cell = group["payload"]
-            if payload_cell in (None, []):
-                continue
-            if not isinstance(payload_cell, dict) or "buffer" not in payload_cell:
-                raise RuntimeError(
-                    f"Malformed replay payload for node `{recorded_node_id}` in `{self.path}`."
-                )
-
-            value = _deserialize_rrd_replay_value(bytes(payload_cell["buffer"]))
-            value = _hydrate_recorded_value(value, output_type)
-            ts = _coerce_recording_time(group["time"], float(step_idx) if isinstance(step_idx, int) else float(len(buffer)))
-            buffer.append((ts, value))
-
-        if not buffer:
-            raise RuntimeError(
-                f"Replay payload for node `{recorded_node_id}` in `{self.path}` contained no steps."
-            )
+        buffer = []
+        for _, (stamp, data) in sorted(rows.items()):
+            value = _deserialize_rrd_replay_value(data)
+            buffer.append((stamp, _hydrate_recorded_value(value, output_type)))
         return buffer
 
     def get_stream_spec(self, node_id: str) -> Optional[RecordingStreamSpec]:
-        available = self.list_node_ids()
-        recorded_node_id = _resolve_recorded_node_id(node_id, available)
-
-        columns = _read_rrd_columns(_load_rrd_recording(self.path))
-        spec_key = f"/{_rrd_replay_spec_path(recorded_node_id)}:TensorData"
-        raw_specs = columns.get(spec_key) or []
-        for cell in raw_specs:
-            payload_cell = _unwrap_rrd_cell(cell)
-            if payload_cell in (None, []):
-                continue
-            if not isinstance(payload_cell, dict) or "buffer" not in payload_cell:
-                continue
-            return _deserialize_rrd_stream_spec(bytes(payload_cell["buffer"]))
+        recorded_node_id = _resolve_recorded_node_id(node_id, self.list_node_ids())
+        entity = f"/{_rrd_replay_spec_path(recorded_node_id)}"
+        for _, _, cell in self._tensor_rows(entity):
+            payload = _unwrap_rrd_cell(cell)
+            if isinstance(payload, dict) and "buffer" in payload:
+                return _deserialize_rrd_stream_spec(bytes(payload["buffer"]))
         return None
+
+
+def _rrd_chunk_times(batch: Any) -> list[Any]:
+    from pyarrow.types import is_duration, is_timestamp
+
+    for name in ("retriever_time", "log_time"):
+        if name not in batch.schema.names:
+            continue
+        times = batch.column(name)
+        if is_duration(times.type):
+            # Use the step index for relative durations.
+            break
+        if is_timestamp(times.type):
+            nanos = times.cast("timestamp[ns]").cast("int64").to_pylist()
+            return [ns / 1e9 if ns is not None else None for ns in nanos]
+        return times.to_pylist()
+    return [None] * batch.num_rows
 
 
 def build_recording_artifacts(record_config: Any) -> tuple[RecordingArtifactSpec, ...]:
