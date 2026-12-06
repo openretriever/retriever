@@ -587,7 +587,7 @@ def _build_pipeline_flow_from_surface(
     ir: IR,
 ):
     from retriever.flow import Flow
-    from retriever.rt.stepper import PipelineStepper, current_fresh_inputs, current_step_time
+    from retriever.rt.stepper import PipelineStepper, current_step_time, current_wrapper_inputs
 
     input_bindings, output_bindings = _build_surface_bindings(ctx, surface)
     class_stem = _sanitize_identifier(name.title())
@@ -642,21 +642,33 @@ def _build_pipeline_flow_from_surface(
                 step_now = time.time()
 
             if input is not None:
-                # Inside an outer PipelineStepper, inject only inputs that received a new
-                # event; a held (e.g. Latest-sampled) value must not reach the inner flows
-                # as a new arrival. A direct `flow.step(...)` call injects what it is given.
-                fresh = current_fresh_inputs(self)
-                injected: Dict[str, Dict[str, Any]] = {}
+                outer = current_wrapper_inputs(self)
+                wrapper_id, boundary_inputs = outer if outer is not None else (None, None)
                 for binding in self.input_bindings:
-                    ext = binding.surface_port.external_name
-                    if fresh is not None and ext not in fresh:
-                        continue
-                    if input._has_signal(ext):
-                        injected.setdefault(binding.surface_port.node_id, {})[
-                            binding.surface_port.port
-                        ] = input._get_signal(ext)
-                if injected:
-                    stepper.inject_inputs(injected, timestamp=step_now)
+                    port = binding.surface_port
+                    ext = port.external_name
+                    latest_timestamp = None
+                    if boundary_inputs is None:
+                        if not input._has_signal(ext):
+                            continue
+                        adapter, arrived = None, True
+                    else:
+                        boundary = boundary_inputs.get(ext)
+                        if boundary is None:
+                            continue
+                        adapter, arrived = boundary.adapter, boundary.arrived
+                        latest_timestamp = boundary.latest_timestamp
+                    stepper.set_wrapper_input(
+                        port.node_id,
+                        port.port,
+                        input._get_signal(ext),
+                        timestamp=step_now,
+                        latest_timestamp=latest_timestamp,
+                        adapter=adapter,
+                        arrived=arrived,
+                        wrapper_id=wrapper_id,
+                        wrapper_port=ext,
+                    )
 
             result = stepper.step(now=step_now)
 

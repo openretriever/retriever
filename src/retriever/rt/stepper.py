@@ -20,10 +20,10 @@ import types
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Generic, List, Optional, Type, TypeVar
+from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
 
 from retriever.error import FlowError, RTError, ErrCode
-from retriever.flow.adapter import Adapter, Latest
+from retriever.flow.adapter import Adapter, Hold, Latest
 from retriever.flow.types import TimedBuffer
 from retriever.flow.base import Flow
 from retriever.flow.clock import Clock, Hybrid, Rate, Trigger
@@ -46,16 +46,24 @@ def current_step_time() -> Optional[float]:
     return _CURRENT_STEP_TIME.get()
 
 
-_CURRENT_FRESH_INPUTS: ContextVar[Optional[tuple[object, FrozenSet[str]]]] = ContextVar(
-    "retriever_current_fresh_inputs",
+@dataclass(frozen=True)
+class _WrapperInput:
+    adapter: Adapter | None
+    arrived: bool
+    # Present only when the selected Latest sample is a new delivery.
+    latest_timestamp: float | None
+
+
+_CURRENT_WRAPPER_INPUTS: ContextVar[tuple[object, str, dict[str, _WrapperInput]] | None] = ContextVar(
+    "retriever_current_wrapper_inputs",
     default=None,
 )
 
 
-def current_fresh_inputs(flow: object) -> Optional[FrozenSet[str]]:
-    """Return fresh ports only for the wrapper that the stepper invoked."""
-    context = _CURRENT_FRESH_INPUTS.get()
-    return context[1] if context is not None and context[0] is flow else None
+def current_wrapper_inputs(flow: object) -> tuple[str, dict[str, _WrapperInput]] | None:
+    """Return the wrapper node ID and sampling metadata for its bound inputs."""
+    context = _CURRENT_WRAPPER_INPUTS.get()
+    return (context[1], context[2]) if context is not None and context[0] is flow else None
 
 
 class InMemoryChannel:
@@ -74,12 +82,27 @@ class InMemoryChannel:
     def __init__(self, buffer_size: int):
         self._engine: PythonBufferEngine[Any] = PythonBufferEngine(buffer_size=buffer_size)
         self._arrival_flag = False
-        self._pending_stamps: List[float] = []
+        # Track the actual buffered tuples so equal timestamps retain their
+        # independent arrival state.
+        self._pending_stamps: dict[int, float] = {}
+        self._discarded_arrival: float | None = None
 
     def put_one(self, value: Any, timestamp: float, block: bool = True) -> None:  # noqa: ARG002
-        self._engine.push(timestamp, value)
+        event = (timestamp, value)
+        evicted = self._engine.push_event(event)
+        if evicted is event:
+            self.note_arrival(timestamp)
+            return
+        if evicted is not None:
+            self._pending_stamps.pop(id(evicted), None)
+        self._pending_stamps[id(event)] = timestamp
         self._arrival_flag = True
-        self._pending_stamps.append(timestamp)
+
+    def note_arrival(self, timestamp: float) -> None:
+        """Record an arrival that leaves the buffer unchanged."""
+        if self._discarded_arrival is None or timestamp < self._discarded_arrival:
+            self._discarded_arrival = timestamp
+        self._arrival_flag = True
 
     def get_all(self):
         return self._engine.events()
@@ -88,23 +111,30 @@ class InMemoryChannel:
         result = self._arrival_flag
         self._arrival_flag = False
         self._pending_stamps.clear()
+        self._discarded_arrival = None
         return result
 
-    def take_visible_arrival(self, now: Optional[float]) -> bool:
-        """Consume the arrivals whose timestamps are visible at ``now``.
+    def take_visible_arrival(self, now: float) -> bool:
+        """Consume visible retained arrivals and the coalesced discarded arrival.
 
-        Arrivals stamped after ``now`` stay pending, so they count as new on
-        the first step that can sample them. Each arrival is consumed once.
+        Retained arrivals wait until visible or evicted by another delivery.
+        Events discarded at insertion share one pending notification.
         """
-        if not self._arrival_flag:
+        discarded_visible = self._discarded_arrival is not None and self._discarded_arrival <= now
+        if not discarded_visible and not any(ts <= now for ts in self._pending_stamps.values()):
             return False
-        if now is None:
-            return self.new_arrival()
-        if not any(ts <= now for ts in self._pending_stamps):
-            return False
-        self._pending_stamps = [ts for ts in self._pending_stamps if ts > now]
-        self._arrival_flag = bool(self._pending_stamps)
+        if discarded_visible:
+            self._discarded_arrival = None
+        self._pending_stamps = {
+            event_id: ts for event_id, ts in self._pending_stamps.items() if ts > now
+        }
+        self._arrival_flag = bool(self._pending_stamps) or self._discarded_arrival is not None
         return True
+
+    def take_wrapper_input(self, adapter: Adapter, now: float) -> _WrapperInput:
+        latest = self._engine.latest_event(now=now) if type(adapter) is Latest else None
+        timestamp = self._pending_stamps.get(id(latest)) if latest is not None else None
+        return _WrapperInput(adapter, self.take_visible_arrival(now), timestamp)
 
     def empty(self) -> bool:
         return self._engine.empty()
@@ -113,6 +143,39 @@ class InMemoryChannel:
         self._engine.clear()
         self._arrival_flag = False
         self._pending_stamps.clear()
+        self._discarded_arrival = None
+
+
+@dataclass
+class _SampledInput:
+    """An input already sampled by the enclosing stepper."""
+
+    value: Any
+    timestamp: float
+    adapter: Adapter | None
+    arrived: bool
+    latest_timestamp: float | None
+
+    def new_arrival(self) -> bool:
+        arrived = self.arrived
+        self.arrived = False
+        self.latest_timestamp = None
+        return arrived
+
+    def take_wrapper_input(self) -> _WrapperInput:
+        timestamp = self.latest_timestamp
+        return _WrapperInput(self.adapter, self.new_arrival(), timestamp)
+
+    def empty(self) -> bool:
+        return self.value is None
+
+    def get_all(self) -> TimedBuffer[Any]:
+        return TimedBuffer() if self.empty() else TimedBuffer([(self.timestamp, self.value)])
+
+    def clear(self) -> None:
+        self.value = None
+        self.arrived = False
+        self.latest_timestamp = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +204,7 @@ class PipelineStepper:
 
         self._channels: Dict[str, InMemoryChannel] = {}
         self._inputs: Dict[str, Dict[str, InMemoryChannel]] = {}
+        self._sampled_inputs: dict[str, dict[str, _SampledInput]] = {}
         self._outputs: Dict[str, Dict[str, List[InMemoryChannel]]] = {}
         self._adapters: Dict[str, Dict[str, Adapter]] = {}
 
@@ -175,6 +239,7 @@ class PipelineStepper:
         self.reset_buffers()
 
     def reset_buffers(self) -> None:
+        self._sampled_inputs.clear()
         seen: set[int] = set()
         for ch in self._channels.values():
             if id(ch) in seen:
@@ -314,6 +379,65 @@ class PipelineStepper:
             for port, value in ports.items():
                 self.inject_input(node_id, port, value, timestamp=timestamp)
 
+    def set_wrapper_input(
+        self,
+        node_id: str,
+        port: str,
+        value: Any,
+        *,
+        timestamp: float,
+        latest_timestamp: float | None,
+        adapter: Adapter | None,
+        arrived: bool,
+        wrapper_id: str | None,
+        wrapper_port: str,
+    ) -> None:
+        """Pass a boundary sample and its independent arrival state to a bound port."""
+        port = IR.get_logical_port(port)
+        channel = self._inputs[node_id].get(port)
+        if channel is not None:
+            if adapter is not None:
+                internal_adapter = self._adapters[node_id][port]
+                if type(adapter) is not Latest or type(internal_adapter) is not Latest:
+                    raise FlowError(
+                        ErrCode.FLOW_ADAPTER_INVALID,
+                        f"Stepped wrapper {wrapper_id!r} port {wrapper_port!r} has "
+                        f"{adapter!r} externally and {internal_adapter!r} internally. "
+                        "A shared input requires Latest() on both.",
+                        node=wrapper_id,
+                        port=wrapper_port,
+                    )
+            if arrived:
+                if value is not None and (latest_timestamp is not None or adapter is None):
+                    channel.put_one(value, timestamp if latest_timestamp is None else latest_timestamp)
+                else:
+                    channel.note_arrival(timestamp)
+            return
+
+        clock = self._flows[node_id].config.clock
+        if (
+            isinstance(adapter, Hold)
+            and adapter.debounce > 0
+            and node_id not in self._composite_nodes
+            and isinstance(clock, Trigger)
+            and port not in clock.fields
+        ):
+            raise FlowError(
+                ErrCode.FLOW_ADAPTER_INVALID,
+                f"Stepped wrapper {wrapper_id!r} port {wrapper_port!r} has {adapter!r} "
+                f"and an inner consumer clocked by {clock!r}. Debounced Hold requires "
+                "the inner consumer to sample each arrival on that port.",
+                node=wrapper_id,
+                port=wrapper_port,
+            )
+
+        inputs = self._sampled_inputs.setdefault(node_id, {})
+        previous = inputs.get(port)
+        inputs[port] = _SampledInput(
+            value, timestamp, adapter, arrived or (previous is not None and previous.arrived),
+            latest_timestamp,
+        )
+
     def _ensure_external_input_channel(self, node_id: str, logical_port: str) -> None:
         if logical_port in self._inputs[node_id]:
             return
@@ -340,8 +464,8 @@ class PipelineStepper:
           - Trigger flows execute when a new arrival is observed on a trigger field.
           - Hybrid flows prefer trigger execution; otherwise execute once per step.
           - Nested Pipeline-Flow wrappers execute once per step whatever clock is
-            attached to them, and see which of their inputs are new (see
-            `current_fresh_inputs`), so they behave like their inner flows inlined.
+            attached to them. Their inner flows receive the current samples and
+            the arrival state independently.
 
         Args:
             now: Optional wall-clock timestamp to associate with this step.
@@ -362,22 +486,28 @@ class PipelineStepper:
             for node_id in self._node_order:
                 handle = self._flows[node_id]
                 clock = handle.config.clock
+                node_channels = self._inputs[node_id]
+                sampled = self._sampled_inputs.get(node_id)
+                inputs = node_channels | sampled if sampled else node_channels
 
                 composite = node_id in self._composite_nodes
                 if composite:
                     should_execute, fields = True, ["..."]
-                    fresh = frozenset(
-                        port
-                        for port, ch in self._inputs[node_id].items()
-                        if ch.take_visible_arrival(step_now)
-                    )
+                    boundary_inputs = {
+                        port: channel.take_wrapper_input(self._adapters[node_id][port], step_now)
+                        for port, channel in node_channels.items()
+                    }
+                    if sampled:
+                        boundary_inputs.update(
+                            (port, sample.take_wrapper_input()) for port, sample in sampled.items()
+                        )
                 else:
-                    should_execute, fields = self._should_execute(clock, self._inputs[node_id])
+                    should_execute, fields = self._should_execute(clock, inputs)
                 if not should_execute:
                     continue
 
                 signal = IOStep(
-                    self._inputs[node_id],
+                    inputs,
                     fields_filter=fields,
                     output_types=handle.flow.output_types,
                     now=step_now,
@@ -386,11 +516,11 @@ class PipelineStepper:
                 inputs_snapshot[node_id] = signal.instance
 
                 if composite:
-                    fresh_token = _CURRENT_FRESH_INPUTS.set((handle.flow, fresh))
+                    input_token = _CURRENT_WRAPPER_INPUTS.set((handle.flow, node_id, boundary_inputs))
                     try:
                         signal.transform(handle.flow.step)
                     finally:
-                        _CURRENT_FRESH_INPUTS.reset(fresh_token)
+                        _CURRENT_WRAPPER_INPUTS.reset(input_token)
                 else:
                     signal.transform(handle.flow.step)
 
@@ -417,7 +547,9 @@ class PipelineStepper:
             _CURRENT_STEP_TIME.reset(step_token)
 
     @staticmethod
-    def _should_execute(clock: Clock, inputs: Dict[str, InMemoryChannel]) -> tuple[bool, List[str]]:
+    def _should_execute(
+        clock: Clock, inputs: Mapping[str, InMemoryChannel | _SampledInput]
+    ) -> tuple[bool, List[str]]:
         if isinstance(clock, Rate):
             return True, ["..."]
 

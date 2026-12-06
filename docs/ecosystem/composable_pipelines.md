@@ -40,7 +40,14 @@ Important boundary:
 Timing of a nested wrapper:
 
 - the inner Flows keep their own clocks; the clock attached to the wrapper (`@ Rate(hz=10)` above) does not gate them, on any backend
-- in `Pipeline.step()`, the wrapper runs on every step, passes in only inputs that received a new event, and emits only outputs that an inner Flow produced in that step, so a stepped nested pipeline behaves like the same Flows inlined
+- in `Pipeline.step()`, the wrapper passes the current input samples on every step. A sample can change when a window expires. Only an arriving event can activate an inner Trigger clock.
+- a port with both an internal and an external source requires `Latest()` on both connections when using `Pipeline.step()`. The flattened backend combines the original streams before sampling.
+- on a shared one-slot `Latest()` input, a future event can evict the visible sample in the flat graph before its timestamp becomes visible, while the stepped wrapper keeps the internal sample until the future arrival is visible.
+- equal timestamps on a shared input resolve by delivery order, which can differ across backends.
+- `Hold(debounce=...)` with a positive debounce requires an inner consumer that samples each arrival on that port. A Rate clock or a Trigger on the same port works.
+- for a future-stamped input using `Latest()`, a stepped wrapper keeps the arrival pending until the timestamp is visible. A flat Trigger consumes the arrival when it first runs. If that step precedes the timestamp, it sees no signal and needs another arrival to run again.
+- a flat Trigger can sample a future event through `Hold()` or `Linear()`, while a stepped wrapper defers the arrival until its timestamp is visible, including when an unstamped injection takes the previous step time and the next step rewinds.
+- the wrapper emits only outputs that an inner Flow produced in that step
 - an output with no new value carries no event; use `sync=Latest()` downstream to keep the previous value
 
 ## Surface Grammar
