@@ -1,9 +1,11 @@
 """Opt-in replay timing and legacy sequential compatibility."""
 
+import json
+
 import pytest
 
 from retriever.flow import Flow, Latest, Pipeline, Rate, Trigger, io
-from retriever.rt.stepper import replay_flow, replay_handle
+from retriever.rt.stepper import StepResult, replay_flow, replay_handle
 
 
 @io
@@ -286,3 +288,86 @@ def test_timestamped_mcap_rejects_missing_step_metadata(tmp_path):
     with MCAPReader(path) as reader:
         with pytest.raises(ValueError, match="matching step time metadata"):
             reader.read_node_stream("source", preserve_step_time=True)
+
+
+@pytest.mark.parametrize("now", [100.0, True, float("nan"), float("inf"), -1e308])
+def test_timestamped_mcap_rejects_invalid_step_time(tmp_path, now):
+    from retriever.lib.mcap import MCAPReader, MCAPWriter
+
+    path = tmp_path / "invalid_step.mcap"
+    log_time = 1_000_000_000
+    with MCAPWriter(path) as writer:
+        for topic, data in (
+            ("/retriever/step", {"step": 0, "now": now, "executed": ["source"]}),
+            ("/retriever/flows/source/output", {"value": 1}),
+        ):
+            channel = writer._get_channel_id(topic, "json", b'{"type":"object"}')
+            writer._writer.add_message(
+                channel_id=channel,
+                log_time=log_time,
+                publish_time=log_time,
+                data=json.dumps(data).encode("utf-8"),
+            )
+
+    with MCAPReader(path) as reader:
+        assert reader.read_node_stream("source") == [(1.0, {"value": 1})]
+        with pytest.raises(ValueError, match="step time metadata"):
+            reader.read_node_stream("source", preserve_step_time=True)
+
+
+def test_timestamped_mcap_rejects_non_object_step_metadata(tmp_path):
+    from retriever.lib.mcap import MCAPReader, MCAPWriter
+
+    path = tmp_path / "non_object_step.mcap"
+    log_time = 1_000_000_000
+    with MCAPWriter(path) as writer:
+        channel = writer._get_channel_id("/retriever/step", "retriever.Step", b"{}")
+        writer._writer.add_message(
+            channel_id=channel, log_time=log_time, publish_time=log_time, data=b"[1, 2]"
+        )
+
+    with MCAPReader(path) as reader:
+        with pytest.raises(ValueError, match=rf"/retriever/step at log_time={log_time}"):
+            reader.read_node_stream("source", preserve_step_time=True)
+
+
+def test_timestamped_mcap_rejects_reusing_step_metadata(tmp_path):
+    from retriever.lib.mcap import MCAPReader, MCAPWriter
+
+    path = tmp_path / "reused_step.mcap"
+    log_time = 1_000_000_000
+    with MCAPWriter(path) as writer:
+        writer.write_step(
+            StepResult(now=1.0, executed=["source"], inputs={}, outputs={"source": {"value": 1}}),
+            0,
+        )
+        channel = writer._get_channel_id(
+            "/retriever/flows/source/output", "retriever.source", b'{"type": "object"}'
+        )
+        writer._writer.add_message(
+            channel_id=channel, log_time=log_time, publish_time=log_time, data=b'{"value": 2}'
+        )
+
+    with MCAPReader(path) as reader:
+        assert reader.read_node_stream("source") == [(1.0, {"value": 1}), (1.0, {"value": 2})]
+        with pytest.raises(ValueError, match="matching step time metadata"):
+            reader.read_node_stream("source", preserve_step_time=True)
+
+
+def test_timestamped_mcap_preserves_distinct_times_within_one_nanosecond(tmp_path):
+    from retriever.lib.mcap import MCAPReader, MCAPWriter
+
+    path = tmp_path / "same_nanosecond.mcap"
+    times = [1.0000000001, 1.0000000008]
+    assert times[0] < times[1]
+    assert int(times[0] * 1e9) == int(times[1] * 1e9)
+    expected = [(now, {"value": index}) for index, now in enumerate(times)]
+    with MCAPWriter(path) as writer:
+        for index, (now, value) in enumerate(expected):
+            writer.write_step(
+                StepResult(now=now, executed=["source"], inputs={}, outputs={"source": value}),
+                index,
+            )
+
+    with MCAPReader(path) as reader:
+        assert reader.read_node_stream("source", preserve_step_time=True) == expected

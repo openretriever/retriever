@@ -506,7 +506,8 @@ class MCAPReader:
         Args:
             node_id: Node ID to read (e.g. "camera")
             preserve_step_time: Use exact step metadata times for timestamped replay.
-                Requires output messages to follow their step metadata in file order.
+                Each output message requires its own preceding step metadata in file order.
+                Step times must match their MCAP log times at nanosecond precision.
                 The default keeps nanosecond-derived message timestamps.
 
         Returns:
@@ -525,19 +526,36 @@ class MCAPReader:
             ):
                 if channel.topic == "/retriever/step":
                     meta = json.loads(message.data.decode("utf-8"))
+                    if not isinstance(meta, dict):
+                        raise ValueError(
+                            f"Timestamped MCAP replay expects a JSON object on "
+                            f"{channel.topic} at log_time={message.log_time}."
+                        )
                     step_time = meta.get("now")
+                    if type(step_time) not in (int, float):
+                        raise ValueError(
+                            "Timestamped MCAP replay requires numeric step time metadata."
+                        )
+                    try:
+                        timestamp_ns = int(step_time * 1e9)
+                    except (ValueError, OverflowError):
+                        raise ValueError(
+                            "Timestamped MCAP replay requires finite step time metadata."
+                        ) from None
                     step_log_time = message.log_time
+                    if timestamp_ns != step_log_time:
+                        raise ValueError(
+                            "Timestamped MCAP replay requires step time metadata to match its log time."
+                        )
                 else:
-                    if (
-                        not isinstance(step_time, (int, float))
-                        or step_log_time != message.log_time
-                    ):
+                    if step_log_time != message.log_time:
                         raise ValueError(
                             "Timestamped MCAP replay requires matching step time metadata."
                         )
                     buffer.append(
                         (float(step_time), _deserialize_value(message.data, schema.name))
                     )
+                    step_log_time = None
             return buffer
 
         # Filter by topic
