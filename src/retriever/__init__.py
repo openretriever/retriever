@@ -51,6 +51,7 @@ from retriever.flow.pipeline import (
     view,
 )
 from retriever.flow import io, TemporalFlow, PipelineBuilder, compose, select
+from retriever.flow.types import Behavior, EventStream, Stream, behavior, event_stream, stream
 
 
 from typing import Any, Optional, Union
@@ -171,6 +172,13 @@ __all__ = [
     "select",
     "TemporalFlow",
     "PipelineBuilder",
+    # Values over time
+    "Stream",
+    "stream",
+    "behavior",
+    "event_stream",
+    "Behavior",
+    "EventStream",
     # Registry
     "register_flow",
     "get_flow",

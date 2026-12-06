@@ -72,7 +72,7 @@ class InMemoryChannel:
     """
     In-process timestamped channel.
 
-    Implements the minimal Publisher/Subscriber protocol used by `Signal` and
+    Implements the minimal Publisher/Subscriber protocol used by `IOStep` and
     schedulers: `put_one`, `get_all`, `new_arrival`, `empty`, `clear`.
 
     Backed by the same `PythonBufferEngine` the backend channels use, so
