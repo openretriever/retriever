@@ -63,7 +63,7 @@ recording = [
     "rerun-sdk>=0.21.0,<0.24",
 ]
 
-mcp = ["mcp>=1.25.0,<2"]
+mcp = ["mcp>=1.25.0,<3"]
 
 docs = [
     "mkdocs>=1.6",
