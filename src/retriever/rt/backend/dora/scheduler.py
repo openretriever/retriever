@@ -4,6 +4,7 @@ DoraScheduler - Scheduler implementation for dora backend.
 Non-blocking event-driven scheduling with external tick events.
 """
 
+import math
 import time
 from typing import Dict, Any, Optional
 
@@ -193,7 +194,7 @@ class DoraScheduler(Scheduler):
             return ScheduleResult(should_execute=False)
             
         # Found common timestamps!
-        sorted_ts = sorted(list(candidates))
+        sorted_ts = sorted(ts for ts in candidates if math.isfinite(ts))
         
         for ts in sorted_ts:
             if self._last_tick_ts is None or ts > self._last_tick_ts:
