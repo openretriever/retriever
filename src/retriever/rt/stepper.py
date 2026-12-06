@@ -14,16 +14,17 @@ It is **not** a production backend; it is a lightweight debugging tool.
 from __future__ import annotations
 
 import gzip
+import math
 import pickle
 import time
 import types
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Generic, List, Optional, Type, TypeVar
+from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
 
 from retriever.error import FlowError, RTError, ErrCode
-from retriever.flow.adapter import Adapter, Latest
+from retriever.flow.adapter import Adapter, Hold, Latest
 from retriever.flow.types import TimedBuffer
 from retriever.flow.base import Flow
 from retriever.flow.clock import Clock, Hybrid, Rate, Trigger
@@ -46,6 +47,26 @@ def current_step_time() -> Optional[float]:
     return _CURRENT_STEP_TIME.get()
 
 
+@dataclass(frozen=True)
+class _WrapperInput:
+    adapter: Adapter | None
+    arrived: bool
+    # Present only when the selected Latest sample is a new delivery.
+    latest_timestamp: float | None
+
+
+_CURRENT_WRAPPER_INPUTS: ContextVar[tuple[object, str, dict[str, _WrapperInput]] | None] = ContextVar(
+    "retriever_current_wrapper_inputs",
+    default=None,
+)
+
+
+def current_wrapper_inputs(flow: object) -> tuple[str, dict[str, _WrapperInput]] | None:
+    """Return the wrapper node ID and sampling metadata for its bound inputs."""
+    context = _CURRENT_WRAPPER_INPUTS.get()
+    return (context[1], context[2]) if context is not None and context[0] is flow else None
+
+
 class InMemoryChannel:
     """
     In-process timestamped channel.
@@ -62,9 +83,26 @@ class InMemoryChannel:
     def __init__(self, buffer_size: int):
         self._engine: PythonBufferEngine[Any] = PythonBufferEngine(buffer_size=buffer_size)
         self._arrival_flag = False
+        # Track the actual buffered tuples so equal timestamps retain their
+        # independent arrival state.
+        self._pending_stamps: dict[int, float] = {}
+        self._discarded_arrival: float | None = None
 
     def put_one(self, value: Any, timestamp: float, block: bool = True) -> None:  # noqa: ARG002
-        self._engine.push(timestamp, value)
+        event = (timestamp, value)
+        evicted = self._engine.push_event(event)
+        if evicted is event:
+            self.note_arrival(timestamp)
+            return
+        if evicted is not None:
+            self._pending_stamps.pop(id(evicted), None)
+        self._pending_stamps[id(event)] = timestamp
+        self._arrival_flag = True
+
+    def note_arrival(self, timestamp: float) -> None:
+        """Record an arrival that leaves the buffer unchanged."""
+        if self._discarded_arrival is None or timestamp < self._discarded_arrival:
+            self._discarded_arrival = timestamp
         self._arrival_flag = True
 
     def get_all(self):
@@ -73,7 +111,31 @@ class InMemoryChannel:
     def new_arrival(self) -> bool:
         result = self._arrival_flag
         self._arrival_flag = False
+        self._pending_stamps.clear()
+        self._discarded_arrival = None
         return result
+
+    def take_visible_arrival(self, now: float) -> bool:
+        """Consume visible retained arrivals and the coalesced discarded arrival.
+
+        Retained arrivals wait until visible or evicted by another delivery.
+        Events discarded at insertion share one pending notification.
+        """
+        discarded_visible = self._discarded_arrival is not None and self._discarded_arrival <= now
+        if not discarded_visible and not any(ts <= now for ts in self._pending_stamps.values()):
+            return False
+        if discarded_visible:
+            self._discarded_arrival = None
+        self._pending_stamps = {
+            event_id: ts for event_id, ts in self._pending_stamps.items() if ts > now
+        }
+        self._arrival_flag = bool(self._pending_stamps) or self._discarded_arrival is not None
+        return True
+
+    def take_wrapper_input(self, adapter: Adapter, now: float) -> _WrapperInput:
+        latest = self._engine.latest_event(now=now) if type(adapter) is Latest else None
+        timestamp = self._pending_stamps.get(id(latest)) if latest is not None else None
+        return _WrapperInput(adapter, self.take_visible_arrival(now), timestamp)
 
     def empty(self) -> bool:
         return self._engine.empty()
@@ -81,6 +143,40 @@ class InMemoryChannel:
     def clear(self) -> None:
         self._engine.clear()
         self._arrival_flag = False
+        self._pending_stamps.clear()
+        self._discarded_arrival = None
+
+
+@dataclass
+class _SampledInput:
+    """An input already sampled by the enclosing stepper."""
+
+    value: Any
+    timestamp: float
+    adapter: Adapter | None
+    arrived: bool
+    latest_timestamp: float | None
+
+    def new_arrival(self) -> bool:
+        arrived = self.arrived
+        self.arrived = False
+        self.latest_timestamp = None
+        return arrived
+
+    def take_wrapper_input(self) -> _WrapperInput:
+        timestamp = self.latest_timestamp
+        return _WrapperInput(self.adapter, self.new_arrival(), timestamp)
+
+    def empty(self) -> bool:
+        return self.value is None
+
+    def get_all(self) -> TimedBuffer[Any]:
+        return TimedBuffer() if self.empty() else TimedBuffer([(self.timestamp, self.value)])
+
+    def clear(self) -> None:
+        self.value = None
+        self.arrived = False
+        self.latest_timestamp = None
 
 
 @dataclass(frozen=True)
@@ -109,10 +205,17 @@ class PipelineStepper:
 
         self._channels: Dict[str, InMemoryChannel] = {}
         self._inputs: Dict[str, Dict[str, InMemoryChannel]] = {}
+        self._sampled_inputs: dict[str, dict[str, _SampledInput]] = {}
         self._outputs: Dict[str, Dict[str, List[InMemoryChannel]]] = {}
         self._adapters: Dict[str, Dict[str, Adapter]] = {}
 
         self._node_order: List[str] = [nid for group in self._ir.topology.groups for nid in group]
+        # Nested Pipeline-Flow wrappers stand for their inner flows. They run on every
+        # step (their own attached clock is ignored, as it is when backends lower them),
+        # and they learn which inputs are new so held values do not re-trigger inner flows.
+        self._composite_nodes: FrozenSet[str] = frozenset(
+            nid for nid, handle in self._flows.items() if getattr(handle.flow, "_pipeline_flow_wrapper", False)
+        )
 
         self._initialized = False
         self._now: Optional[float] = None
@@ -137,6 +240,7 @@ class PipelineStepper:
         self.reset_buffers()
 
     def reset_buffers(self) -> None:
+        self._sampled_inputs.clear()
         seen: set[int] = set()
         for ch in self._channels.values():
             if id(ch) in seen:
@@ -276,6 +380,65 @@ class PipelineStepper:
             for port, value in ports.items():
                 self.inject_input(node_id, port, value, timestamp=timestamp)
 
+    def set_wrapper_input(
+        self,
+        node_id: str,
+        port: str,
+        value: Any,
+        *,
+        timestamp: float,
+        latest_timestamp: float | None,
+        adapter: Adapter | None,
+        arrived: bool,
+        wrapper_id: str | None,
+        wrapper_port: str,
+    ) -> None:
+        """Pass a boundary sample and its independent arrival state to a bound port."""
+        port = IR.get_logical_port(port)
+        channel = self._inputs[node_id].get(port)
+        if channel is not None:
+            if adapter is not None:
+                internal_adapter = self._adapters[node_id][port]
+                if type(adapter) is not Latest or type(internal_adapter) is not Latest:
+                    raise FlowError(
+                        ErrCode.FLOW_ADAPTER_INVALID,
+                        f"Stepped wrapper {wrapper_id!r} port {wrapper_port!r} has "
+                        f"{adapter!r} externally and {internal_adapter!r} internally. "
+                        "A shared input requires Latest() on both.",
+                        node=wrapper_id,
+                        port=wrapper_port,
+                    )
+            if arrived:
+                if value is not None and (latest_timestamp is not None or adapter is None):
+                    channel.put_one(value, timestamp if latest_timestamp is None else latest_timestamp)
+                else:
+                    channel.note_arrival(timestamp)
+            return
+
+        clock = self._flows[node_id].config.clock
+        if (
+            isinstance(adapter, Hold)
+            and adapter.debounce > 0
+            and node_id not in self._composite_nodes
+            and isinstance(clock, Trigger)
+            and port not in clock.fields
+        ):
+            raise FlowError(
+                ErrCode.FLOW_ADAPTER_INVALID,
+                f"Stepped wrapper {wrapper_id!r} port {wrapper_port!r} has {adapter!r} "
+                f"and an inner consumer clocked by {clock!r}. Debounced Hold requires "
+                "the inner consumer to sample each arrival on that port.",
+                node=wrapper_id,
+                port=wrapper_port,
+            )
+
+        inputs = self._sampled_inputs.setdefault(node_id, {})
+        previous = inputs.get(port)
+        inputs[port] = _SampledInput(
+            value, timestamp, adapter, arrived or (previous is not None and previous.arrived),
+            latest_timestamp,
+        )
+
     def _ensure_external_input_channel(self, node_id: str, logical_port: str) -> None:
         if logical_port in self._inputs[node_id]:
             return
@@ -301,6 +464,9 @@ class PipelineStepper:
           - Rate/Tick flows execute once per step.
           - Trigger flows execute when a new arrival is observed on a trigger field.
           - Hybrid flows prefer trigger execution; otherwise execute once per step.
+          - Nested Pipeline-Flow wrappers execute once per step whatever clock is
+            attached to them. Their inner flows receive the current samples and
+            the arrival state independently.
 
         Args:
             now: Optional wall-clock timestamp to associate with this step.
@@ -309,6 +475,16 @@ class PipelineStepper:
         Returns:
             StepResult with per-node input/output snapshots.
         """
+        if (
+            now is None
+            and dt is not None
+            and self._now is None
+            and any(
+                isinstance(handle.flow, _ReplaySource) and handle.flow.requires_time_anchor
+                for handle in self._flows.values()
+            )
+        ):
+            raise ValueError("Set step(now=...) before using dt with timestamped replay.")
         self._ensure_initialized()
         step_now = self._compute_now(now=now, dt=dt)
         step_token = _CURRENT_STEP_TIME.set(step_now)
@@ -321,13 +497,28 @@ class PipelineStepper:
             for node_id in self._node_order:
                 handle = self._flows[node_id]
                 clock = handle.config.clock
+                node_channels = self._inputs[node_id]
+                sampled = self._sampled_inputs.get(node_id)
+                inputs = node_channels | sampled if sampled else node_channels
 
-                should_execute, fields = self._should_execute(clock, self._inputs[node_id])
+                composite = node_id in self._composite_nodes
+                if composite:
+                    should_execute, fields = True, ["..."]
+                    boundary_inputs = {
+                        port: channel.take_wrapper_input(self._adapters[node_id][port], step_now)
+                        for port, channel in node_channels.items()
+                    }
+                    if sampled:
+                        boundary_inputs.update(
+                            (port, sample.take_wrapper_input()) for port, sample in sampled.items()
+                        )
+                else:
+                    should_execute, fields = self._should_execute(clock, inputs)
                 if not should_execute:
                     continue
 
                 signal = IOStep(
-                    self._inputs[node_id],
+                    inputs,
                     fields_filter=fields,
                     output_types=handle.flow.output_types,
                     now=step_now,
@@ -335,7 +526,14 @@ class PipelineStepper:
                 signal.sample(handle.flow.input_types, self._adapters[node_id], now=step_now)
                 inputs_snapshot[node_id] = signal.instance
 
-                signal.transform(handle.flow.step)
+                if composite:
+                    input_token = _CURRENT_WRAPPER_INPUTS.set((handle.flow, node_id, boundary_inputs))
+                    try:
+                        signal.transform(handle.flow.step)
+                    finally:
+                        _CURRENT_WRAPPER_INPUTS.reset(input_token)
+                else:
+                    signal.transform(handle.flow.step)
 
                 # Basic support for generator-returning flows (services not supported here)
                 if isinstance(signal.instance, types.GeneratorType):
@@ -346,6 +544,11 @@ class PipelineStepper:
                     )
 
                 outputs_snapshot[node_id] = signal.instance
+                if (
+                    isinstance(handle.flow, _ReplaySource)
+                    and handle.flow.publication_time is not None
+                ):
+                    signal.now = handle.flow.publication_time
                 signal.publish(self._outputs[node_id])
 
                 executed.append(node_id)
@@ -360,7 +563,9 @@ class PipelineStepper:
             _CURRENT_STEP_TIME.reset(step_token)
 
     @staticmethod
-    def _should_execute(clock: Clock, inputs: Dict[str, InMemoryChannel]) -> tuple[bool, List[str]]:
+    def _should_execute(
+        clock: Clock, inputs: Mapping[str, InMemoryChannel | _SampledInput]
+    ) -> tuple[bool, List[str]]:
         if isinstance(clock, Rate):
             return True, ["..."]
 
@@ -406,9 +611,27 @@ def load_timed_buffer(path: str | Path) -> TimedBuffer[Any]:
         return pickle.load(f)
 
 
-def replay_flow(buffer: TimedBuffer[T], *, output_type: Type[T]) -> Flow[None, T]:
+class _ReplaySource:
+    """Internal publication-time marker for the in-process stepper."""
+
+    publication_time: Optional[float] = None
+    requires_time_anchor: bool = False
+
+
+def replay_flow(
+    buffer: TimedBuffer[T], *, output_type: Type[T], timestamped: bool = False
+) -> Flow[None, T]:
     """
     Create a replay source flow that outputs recorded items sequentially.
+
+    By default, emit one item per call and ignore recorded timestamps. With
+    `timestamped=True`, require in-process stepping and emit at most one item
+    whose timestamp is <= the current step time. Times are finite, nondecreasing
+    seconds in the same time origin as `Pipeline.step(now=...)`; no rebasing or
+    sleeping occurs. Equal timestamps retain input order. Publication retains
+    the recorded timestamp, even when a step is late. Coarse steps can therefore
+    delay delivery; replay does not recreate an asynchronous execution schedule.
+    Anchor with `Pipeline.step(now=...)` before using `dt` stepping.
 
     Notes:
     - `output_type` must be an `@io` dataclass type.
@@ -416,19 +639,44 @@ def replay_flow(buffer: TimedBuffer[T], *, output_type: Type[T]) -> Flow[None, T
       so no outputs are published.
     """
     items = list(buffer)
+    if timestamped:
+        times = [float(ts) for ts, _ in items]
+        if any(not math.isfinite(ts) for ts in times) or any(
+            later < earlier for earlier, later in zip(times, times[1:])
+        ):
+            raise ValueError("Replay timestamps must be finite and nondecreasing seconds.")
+        items = list(zip(times, (value for _, value in items)))
 
     Base = Flow[None, output_type]  # type: ignore[misc]
 
-    class _ReplayFlow(Base):
+    class _ReplayFlow(_ReplaySource, Base):
+        requires_time_anchor = timestamped
+
         def reset(self) -> None:
             self._i = 0
             self.done = False
+            self.publication_time = None
+            self._last_now = None
 
         def step(self, _):  # type: ignore[override]
+            self.publication_time = None
+            if timestamped:
+                now = current_step_time()
+                if now is None:
+                    raise RuntimeError("Timestamped replay requires in-process Pipeline.step().")
+                if not math.isfinite(now) or (
+                    self._last_now is not None and now < self._last_now
+                ):
+                    raise ValueError("Replay step times must be finite and nondecreasing.")
+                self._last_now = now
             if self._i >= len(items):
                 self.done = True
                 return output_type()
-            _ts, value = items[self._i]
+            ts, value = items[self._i]
+            if timestamped:
+                if ts > now:
+                    return output_type()
+                self.publication_time = ts
             self._i += 1
             return value
 
@@ -436,9 +684,11 @@ def replay_flow(buffer: TimedBuffer[T], *, output_type: Type[T]) -> Flow[None, T
     return _ReplayFlow()
 
 
-def replay_handle(buffer: TimedBuffer[T], clock: Any, *, output_type: Type[T]) -> TemporalFlow:
+def replay_handle(
+    buffer: TimedBuffer[T], clock: Any, *, output_type: Type[T], timestamped: bool = False
+) -> TemporalFlow:
     """Convenience: bind `replay_flow(...)` to a clock via `@`."""
-    return replay_flow(buffer, output_type=output_type) @ clock
+    return replay_flow(buffer, output_type=output_type, timestamped=timestamped) @ clock
 
 
 class EventStreamRecorder(Generic[T]):

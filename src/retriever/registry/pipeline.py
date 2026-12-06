@@ -587,7 +587,7 @@ def _build_pipeline_flow_from_surface(
     ir: IR,
 ):
     from retriever.flow import Flow
-    from retriever.rt.stepper import PipelineStepper, current_step_time
+    from retriever.rt.stepper import PipelineStepper, current_step_time, current_wrapper_inputs
 
     input_bindings, output_bindings = _build_surface_bindings(ctx, surface)
     class_stem = _sanitize_identifier(name.title())
@@ -596,7 +596,6 @@ def _build_pipeline_flow_from_surface(
     pipeline_viz = _build_pipeline_viz_metadata(name, ir, surface)
 
     base = Flow[input_type or None, output_type or None]  # type: ignore[misc]
-    output_cache_init = {binding.surface_port.external_name: None for binding in output_bindings}
 
     class _PipelineFlow(base):
         in_process_only = True
@@ -612,7 +611,6 @@ def _build_pipeline_flow_from_surface(
             self.input_bindings = input_bindings
             self.output_bindings = output_bindings
             self._stepper = None
-            self._output_cache = dict(output_cache_init)
 
         def init_config(self) -> dict:
             # Validation still needs a serializable placeholder when this wrapper is
@@ -629,7 +627,6 @@ def _build_pipeline_flow_from_surface(
             return self._stepper
 
         def reset(self) -> None:
-            self._output_cache = dict(output_cache_init)
             if self._stepper is not None:
                 self._stepper.reset()
 
@@ -640,36 +637,56 @@ def _build_pipeline_flow_from_surface(
 
         def step(self, input):  # type: ignore[override]
             stepper = self._ensure_stepper()
-            step_now = current_step_time() or time.time()
+            step_now = current_step_time()
+            if step_now is None:  # 0.0 is a valid outer step time
+                step_now = time.time()
 
             if input is not None:
-                injected: Dict[str, Dict[str, Any]] = {}
+                outer = current_wrapper_inputs(self)
+                wrapper_id, boundary_inputs = outer if outer is not None else (None, None)
                 for binding in self.input_bindings:
-                    ext = binding.surface_port.external_name
-                    if input._has_signal(ext):
-                        injected.setdefault(binding.surface_port.node_id, {})[
-                            binding.surface_port.port
-                        ] = input._get_signal(ext)
-                if injected:
-                    stepper.inject_inputs(injected, timestamp=step_now)
+                    port = binding.surface_port
+                    ext = port.external_name
+                    latest_timestamp = None
+                    if boundary_inputs is None:
+                        if not input._has_signal(ext):
+                            continue
+                        adapter, arrived = None, True
+                    else:
+                        boundary = boundary_inputs.get(ext)
+                        if boundary is None:
+                            continue
+                        adapter, arrived = boundary.adapter, boundary.arrived
+                        latest_timestamp = boundary.latest_timestamp
+                    stepper.set_wrapper_input(
+                        port.node_id,
+                        port.port,
+                        input._get_signal(ext),
+                        timestamp=step_now,
+                        latest_timestamp=latest_timestamp,
+                        adapter=adapter,
+                        arrived=arrived,
+                        wrapper_id=wrapper_id,
+                        wrapper_port=ext,
+                    )
 
             result = stepper.step(now=step_now)
 
+            if output_type is None:
+                return None
+
+            # Emit only values the inner flows produced in this step: a surfaced output
+            # whose producer did not run carries no event (downstream sync policies such
+            # as Latest() keep the previous value where that is wanted).
+            payload: Dict[str, Any] = {}
             for binding in self.output_bindings:
                 node_output = result.outputs.get(binding.surface_port.node_id)
                 if node_output is None:
                     continue
                 if node_output._has_signal(binding.surface_port.port):
-                    self._output_cache[binding.surface_port.external_name] = node_output._get_signal(
+                    payload[binding.surface_port.external_name] = node_output._get_signal(
                         binding.surface_port.port
                     )
-
-            if output_type is None:
-                return None
-
-            payload = {
-                key: value for key, value in self._output_cache.items() if value is not None
-            }
             return output_type(**payload)
 
     _PipelineFlow.__name__ = f"{class_stem}Flow"

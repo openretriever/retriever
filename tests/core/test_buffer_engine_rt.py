@@ -216,6 +216,59 @@ def test_stepper_channel_buffers_identically_to_backend_engine():
     assert Latest()(chan.get_all(), now=1.0) == eng.sample(Latest(), now=1.0) == "n2-tie"
 
 
+def test_stepper_channel_bounds_pending_arrivals_to_retained_events():
+    from retriever.rt.stepper import InMemoryChannel
+
+    channel = InMemoryChannel(buffer_size=1)
+    for timestamp in range(1000):
+        channel.put_one(timestamp, timestamp)
+
+    assert channel.get_all() == [(999, 999)]
+    assert len(channel._pending_stamps) == 1
+    assert not channel.take_visible_arrival(998)
+    assert channel.take_visible_arrival(999)
+
+    for timestamp in range(998, -1, -1):
+        channel.put_one("late", timestamp)
+    assert channel.get_all() == [(999, 999)]
+    assert not channel._pending_stamps
+    assert channel._discarded_arrival == 0
+    assert not channel.take_visible_arrival(-1)
+    assert channel.take_visible_arrival(0)
+    assert not channel.take_visible_arrival(1000)
+
+    channel.put_one("same timestamp", 999)
+    assert channel.get_all() == [(999, "same timestamp")]
+    assert channel.take_visible_arrival(1000)
+    assert not channel.take_visible_arrival(1000)
+
+
+def test_stepper_channel_preserves_retained_future_arrival_after_discarded_arrival():
+    from retriever.rt.stepper import InMemoryChannel
+
+    channel = InMemoryChannel(buffer_size=1)
+    channel.put_one("future", 2.0)
+    channel.put_one("discarded", 1.0)
+
+    assert not channel.take_visible_arrival(0.0)
+    assert channel.take_visible_arrival(1.0)
+    assert channel.take_visible_arrival(2.0)
+    assert not channel.take_visible_arrival(3.0)
+
+
+def test_dora_subscriber_signals_arrival_when_insert_discards_event():
+    from retriever.rt.backend.dora.channel import DoraSubscriber
+    from retriever.rt.backend.dora.serde import serialize_arrow
+
+    channel = DoraSubscriber(buffer_size=1)
+    for timestamp, value in [(2.0, 2), (1.0, 1)]:
+        arrow, metadata = serialize_arrow(value)
+        channel.add_event({"value": arrow, "metadata": {**metadata, "_timestamp": timestamp}})
+        assert channel.new_arrival()
+    assert channel.get_all() == [(2.0, 2)]
+    assert not channel.new_arrival()
+
+
 def test_multiprocessing_fanin_latest_is_independent_of_queue_drain_order():
     # This exercises MPChannel's drain + buffer semantics, not the transport.
     # multiprocessing.Queue hands puts to a feeder thread, so an immediate
