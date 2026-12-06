@@ -251,22 +251,15 @@ class MPExecutor(MP_CTX.Process, Executor):
         return True
 
     def _clear_input_queues(self) -> None:
-        """
-        Drain all input queues to remove stale messages.
-
-        Called during reset to ensure downstream flows don't process
-        messages from before the reset point.
-        """
-        from queue import Empty
-
+        """Drop stale input records + arrival state on reset."""
         for port_name, subscriber in self.inputs.items():
-            count = 0
-            try:
-                while not subscriber.empty():
-                    subscriber.get_nowait()
-                    count += 1
-            except Empty:
-                pass
+            purge = getattr(subscriber, "purge", None)
+            if purge is not None:
+                count = purge()
+            else:
+                count = len(subscriber.get_all())
+                subscriber.clear()
+                subscriber.new_arrival()
 
             if count > 0:
                 logger.info(f"[{self.node_id}] Cleared {count} stale messages from '{port_name}'")
