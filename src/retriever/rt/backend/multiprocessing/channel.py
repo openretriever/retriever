@@ -4,6 +4,8 @@ MPChannel - Queue-based channel implementation for multiprocessing backend.
 Wraps multiprocessing.Queue and maintains temporal buffer for history.
 """
 
+import logging
+import math
 from multiprocessing import Queue
 from multiprocessing.connection import Connection
 from queue import Empty
@@ -14,6 +16,8 @@ from retriever.flow.types import TimedBuffer
 from retriever.ir.core import IRVizPolicy
 from retriever.rt.buffer_engine import BufferEngineKind, create_buffer_engine
 from retriever.lib.rerun import log_value_from_env
+
+logger = logging.getLogger(__name__)
 
 
 class MPChannel:
@@ -80,6 +84,9 @@ class MPChannel:
                 try:
                     item = queue.get_nowait()
                     ts, value = item
+                    if not math.isfinite(ts):
+                        logger.warning("Dropping message with non-finite timestamp: %r", ts)
+                        continue
                     self._engine.push(ts, value)
                     self.arrival_flag = True
                 except Empty:
