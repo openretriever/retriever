@@ -56,6 +56,10 @@ recording = [
     "rerun-sdk>=0.38,<0.46",
 ]
 
+# Arrow storage (retriever.storage): IPC files, mmap and zero-copy sharing.
+# pyarrow 18+ for the arrow.bool8 extension type.
+arrow = ["pyarrow>=18", "numpy"]
+
 mcp = ["mcp>=1.25.0,<2"]
 
 docs = [
@@ -141,7 +145,7 @@ exclude = ["venv/*"]
 plugins = ["numpy.typing.mypy_plugin"]
 
 [[tool.mypy.overrides]]
-module = ["matplotlib.*", "scipy.*", "opencv-python.*", "wandb.*"]
+module = ["matplotlib.*", "scipy.*", "opencv-python.*", "wandb.*", "pyarrow.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
