@@ -3,6 +3,28 @@
 Minor releases (0.x.0) may include breaking changes; each release lists them
 under "Changed" or "Breaking changes".
 
+## [Unreleased]
+
+### Added
+
+- **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:
+  - Top-level exports on `retriever`: `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, and `event_stream` (`Stream`, `Behavior`, and `EventStream` are also exported on `retriever.rt`, with full classes and `TimedBuffer`/`StreamExpr` in `retriever.flow.types`).
+  - Pointwise operators (`+`, `-`, `*`, `/`, unary `-`, `abs`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `.eq()`, `.ne()`, three-valued `&`, `|`, `~`), dynamic masking and indexing (`b[key]`), reductions (`all`, `any`, `sum`, `max`, `min`, `mean`, `norm`), `between`, `clip`, `maximum`, `minimum`, `stack`, `single`, `is_set`, `is_missing`, and `default`.
+  - Sampling schedules (`.schedule`, `.on()`), incremental time-aware folds (`EventStream.fold_timed`, `Behavior.scan`), memory methods (`prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min`, `latch`, `accumulated_when`, `held_time`, `held_for`, `rising`), `Behavior.apply`, static `dtype`/`shape` metadata (weak scalars matching NumPy 2 / NEP 50), and inspectable expression nodes (`StreamExpr` on `.expr`).
+- **Per-step stream compilation (`retriever.flow.step_program`)**: added `step_program()`, `StepProgram`, `StepCompileError` (subclasses `TypeError`), `StepState`, `StepFlow`, `StepInput`, `StepOutput`, and `Masked` to evaluate `Stream` expression graphs causally one step at a time (`step()` and `replay()`) with cycle detection on mutated expression graphs and host-callback nodes (`apply`, `scan`).
+- **Columnar storage (`retriever.storage`)**: added `Storage`, `Column`, `ColumnMeta`, `EventTable`, `sources()`, `resolve_backend()`, `recorded_run_metadata()`, `column_to_numpy()`, `numpy_to_column()`, and zero-copy slice/column/time views (`select()`, `rows()`, `between()`, `Column[...]`) across `"arrow"` (`pyarrow>=18` via `pip install "retriever-core[arrow]"`), `"numpy"`, and `"python"` backends.
+
+### Changed
+
+- Breaking: use `EventStream.events()` to read events and `Behavior.at(t)` to sample a value. The alternate accessors have been removed.
+
+- **Missing values and `NaN` handling**: a missing scalar is `None` and missing array elements are masked in `numpy.ma.MaskedArray`. Built-in `Behavior` operators, `Behavior.apply()`, and `Behavior.scan()` treat `NaN` scalars as `None` and `NaN` array elements as masked (`Behavior.map()`, `EventStream.map()`, and `EventStream.fold_timed()` pass raw values unchanged, including `NaN`).
+
+### Breaking
+
+- **`Behavior` equality, hashing, truthiness, and iteration**: `Behavior` no longer uses dataclass field equality. `==`, `!=`, `<`, `<=`, `>`, and `>=` now return a `Behavior` (or an `EventStream` when combined with an `EventStream`) instead of a `bool`. `Behavior` hashes by object identity, while `bool(b)` and `iter(b)` raise `TypeError`. Existing list searches (`b in items`, `items.index(b)`, `items.remove(b)`) raise `TypeError` when comparing unequal `Behavior` instances; use a `dict`, a `set`, or `any(x is b for x in items)`. `Behavior(fn)`, `.at(t)`, and `.sample(t)` are unchanged.
+- **Lazy `EventStream` truthiness and `TimedBuffer` operators**: `bool(stream)` raises `TypeError` on a lazy `EventStream` (so `if b == stream:` fails loudly instead of silently taking the branch); check `stream.events()` (`TimedBuffer`) instead. `TimedBuffer` keeps plain Python `list` operators and truthiness (`bool(buf)`) except when paired with a `Behavior` or lazy `EventStream`.
+
 ## [0.1.0] — 2026-12-06
 
 ### Changed

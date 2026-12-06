@@ -21,6 +21,12 @@ python -m pip install retriever-core
 retriever --version
 ```
 
+For zero-copy Arrow IPC storage (`retriever.storage` with `pyarrow>=18` and `numpy`), install the `arrow` extra:
+
+```bash
+python -m pip install 'retriever-core[arrow]'
+```
+
 After package install, create a tiny reproducible starter workspace:
 
 ```bash

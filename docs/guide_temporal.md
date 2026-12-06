@@ -33,8 +33,9 @@ graph LR
 
 Retriever implements a pragmatic variation of Functional Reactive Programming:
 
+- **`Stream[T]`**: The common type for values indexed by time. Its two kinds are `EventStream[T]` and `Behavior[T]`.
 - **`EventStream[T]`**: A sequence of distinct events `(timestamp, value)`. In Retriever, every Port acts as an Event Stream.
-- **`Behavior[T]`**: A continuous time-varying value `t -> value`.
+- **`Behavior[T]`**: A total time-varying value `t -> value` (see [Streams as Values](guide_streams.md)).
   - In practice, a Behavior is formed by **holding** the last value of an Event Stream.
   - When you sample an input port using `Latest()` or `Hold()`, you are effectively treating it as a Behavior.
 
@@ -268,7 +269,7 @@ do not provide this timestamp barrier.
 
 At each step `now`:
 1.  **Scheduler** (Dora/MP) triggers the node.
-2.  **Sample**: `Signal` reads input buffers and applies the configured **Adapter** for each port using `now`.
+2.  **Sample**: `IOStep` reads input buffers and applies the configured **Adapter** for each port using `now`.
 3.  **Step**: The node's `step()` method executes with the sampled inputs.
 4.  **Publish**: Outputs are broadcast with timestamp `now`.
 

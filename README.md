@@ -40,7 +40,8 @@ This pulls the [`openretriever/webcam-demo`](https://github.com/openretriever/we
 ## Install
 
 ```bash
-python -m pip install retriever-core     # runtime + `retriever` CLI; imports as `retriever`
+python -m pip install retriever-core             # runtime + `retriever` CLI; imports as `retriever`
+python -m pip install 'retriever-core[arrow]'    # optional: Arrow IPC / zero-copy `retriever.storage`
 ```
 
 Python 3.11+. For the bundled demos, renderers, and tests, use a source checkout: `git clone https://github.com/openretriever/retriever && cd retriever && retriever install`.
@@ -93,7 +94,8 @@ pipe.run(backend="multiprocessing", duration=1.0)   # deploy
 | Guide | What's there |
 | --- | --- |
 | **[Docs home](https://retriever.build/)** | install, visual quickstart, tutorials |
-| **[Concepts](https://retriever.build/concepts/)** | Flow, clocks, sync policies, IR, record/replay |
+| **[Concepts](https://retriever.build/concepts/)** | Flow, clocks, sync policies, streams as values, IR, record/replay |
+| **[Streams as Values](https://retriever.build/concepts/streams/)** | Semantic state & rules over `Stream` (`Behavior`, `EventStream`), `step_program`, `Storage` |
 | **[Retriever Hub](https://retriever.build/ecosystem/)** | load packs by name from any repo — no clone |
 | **[GoldenRetriever](https://golden.retriever.build/examples/)** | applied robot examples: perception, memory, language, sim |
 | **[Discord](https://discord.gg/V79H7TwwNg)** | questions, help, and community |

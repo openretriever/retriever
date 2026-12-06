@@ -89,9 +89,9 @@ This is what `Subscriber.get_all()` returns.
 EventStream whose `events()` returns the current `TimedBuffer`.
 
 - `EventStream.sample(adapter, now=...)` applies an Adapter to the current TimedBuffer.
-- A `Behavior[T]` is a “continuous-time” sampler derived from an EventStream + Adapter.
+- A `Behavior[T]` is a total-time sampler (`dom = R`) derived from an `EventStream` + Adapter. `Behavior[T]` and `EventStream[T]` are the two kinds of the common `Stream[T]` type. See [Streams as Values](guide_streams.md).
 
-The concrete definitions live in `retriever.flow.types`. `retriever.rt` re-exports `Behavior` and `EventStream` for runtime-facing imports. Higher-level stream operations such as `map`, `filter`, `merge`, `fold`, `snapshot`, `combine_latest`, `flat_map`, `Behavior.select(...)`, and `Behavior.until(...)` are methods on those classes rather than a separate `retriever.flow.frp` module.
+The concrete definitions live in `retriever.flow.types`. `retriever.rt` re-exports `Stream`, `Behavior`, and `EventStream` for runtime-facing imports. Higher-level stream operations such as `map`, `filter`, `merge`, `fold`, `snapshot`, `combine_latest`, `flat_map`, `Behavior.select(...)`, and `Behavior.until(...)` are methods on those classes rather than a separate `retriever.flow.frp` module.
 
 ### 2.3 Step execution helper
 

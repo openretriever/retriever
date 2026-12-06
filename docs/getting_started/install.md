@@ -63,6 +63,9 @@ python -m pip install -e .
 Optional extras:
 
 ```bash
+# Arrow columnar storage (retriever.storage: IPC files, mmap, zero-copy)
+python -m pip install 'retriever-core[arrow]'    # or: python -m pip install -e ".[arrow]"
+
 # Local demos, recording, and dora backend support
 python -m pip install -e ".[demo,recording,dora]"
 
