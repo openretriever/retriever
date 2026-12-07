@@ -9,7 +9,7 @@ from retriever.flow.types import Stream
 
 def stream_children(stream: Any, *, include_metadata_clock: bool = True) -> Iterator[tuple[int | str, Stream[Any]]]:
     expr = getattr(stream, "expr", None)
-    value_clock = expr.params.get("value_clock") if expr is not None else None
+    value_clock = getattr(stream, "_value_clock", None)
     if expr is not None:
         for slot, value in enumerate(expr.operands):
             if isinstance(value, Stream):
