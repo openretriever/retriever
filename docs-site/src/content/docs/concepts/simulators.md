@@ -38,9 +38,9 @@ To run Retriever rules inside any step-based physics loop without importing simu
 3. On each physics step, extract plain NumPy/Python values from your simulator (`mjData`, Isaac tensor views, Gymnasium `obs`/`info`, or your custom loop) and pass them into `prog.step(state, sim_time, columns)`.
 
 ```python
-import math
+from scipy.spatial.transform import Rotation
 from retriever.flow.step_program import step_program
-from retriever.sim import Binding, pos, quat, sources, tilt
+from retriever.sim import Binding, pos, quat, sources
 
 # 1. Declare the simulator paths once (no simulator SDK imported here).
 schema = Binding.from_series([0.0], {
@@ -52,7 +52,9 @@ arm_q = schema.joint("arm").q
 
 # 2. Define semantic state & rules once.
 lifted = pos(box_pose)[2] > 0.15
-upright = box_pose.apply(lambda p: math.degrees(tilt(quat(p)))) < 15.0
+upright = box_pose.apply(
+    lambda p: Rotation.from_quat(quat(p)).as_matrix()[2, 2]
+) > 0.96
 task_done = (lifted & upright & (arm_q > 0.1)).held_for(0.5)
 
 # Inspect exact column dependencies before stepping:
@@ -154,20 +156,13 @@ Use `sim.device(name).events(kind)` or `sim.events()` for the reserved events ki
 
 ---
 
-## 5. Pose Helpers (`retriever.sim.pose`) and NaN Rules
+## 5. Pose/Velocity Slicing and External Math Toolboxes
 
 `pos(pose)`, `quat(pose)`, `lin(vel)`, and `ang(vel)` slice pose 7-vectors `(px, py, pz, qx, qy, qz, qw)` and velocity 6-vectors `(vx, vy, vz, wx, wy, wz)`.
 
-For single-sample 3D math inside `Behavior.apply(...)`, `retriever.sim.pose` provides:
+For 3D rotations, frame transforms, or kinematics inside `Behavior.apply(...)`, call an external math or robotics toolbox (such as `scipy.spatial.transform.Rotation`):
 
-- `quat_to_matrix(q)` -> `3x3` float64 rotation matrix (scalar-last quaternion, normalized first)
-- `to_frame(points, pose)` / `from_frame(points, pose)` -> transform 3-vectors or `[n, 3]` points into or out of a pose 7-vector's frame
-- `rotation_angle(a, b)` -> geodesic angle in radians (`2 * atan2(|v|, |w|)`), accurate near `0` and `pi`
-- `tilt(q)` -> angle in radians between body `+z` and world `+z`
-
-Contract details:
-- **Quaternion shape check:** all quaternion functions validate `shape == (4,)` and raise `ValueError` otherwise (so passing a 7-vector pose directly to `rotation_angle` or `tilt` fails loudly instead of slicing silently; extract `quat(pose)` first).
-- **Masked and NaN quaternions:** `MaskedArray` inputs are filled with `NaN`. Zero, non-finite, or masked quaternions return `NaN` with no runtime warnings. Inside a `Stream` expression (such as `pose.apply(lambda p: tilt(quat(p))) < 0.2`), that `NaN` evaluates to **`None` (unknown)** rather than `False` (whereas plain Python scalar comparisons on `math.nan` return `False`).
+- Return `float("nan")` (or a `MaskedArray` / `None`) for missing or invalid samples; built-in stream comparisons evaluate `NaN` to `None` (unknown) rather than `False`.
 
 ---
 

@@ -18,9 +18,6 @@ Clock helpers (:mod:`retriever.sim.clock`) take ticks explicitly; a binding
 supplies the ticks of a named clock (``"rows"``, ``"frames"``, or one an
 adapter registers with :meth:`Binding.add_clock`).
 
-Pose math on one sample (:mod:`retriever.sim.pose`): rotation matrices,
-frame changes and angles, for use inside ``Behavior.apply``.
-
 Event alignment (:mod:`retriever.sim.events`) pairs a reference event list
 with a derived one, kind by kind, with a latency and a time tolerance per kind.
 
@@ -42,7 +39,6 @@ from retriever.sim.binding import (
     quat,
 )
 from retriever.sim.clock import Reference, elapsed, frozen_after_reset, previous_sample, rate_ticks, reference
-from retriever.sim.pose import from_frame, quat_to_matrix, rotation_angle, tilt, to_frame
 from retriever.storage import sources
 
 __all__ = [
@@ -57,17 +53,12 @@ __all__ = [
     "UnknownName",
     "ang",
     "elapsed",
-    "from_frame",
     "frozen_after_reset",
     "lin",
     "pos",
     "previous_sample",
     "quat",
-    "quat_to_matrix",
     "rate_ticks",
     "reference",
-    "rotation_angle",
     "sources",
-    "tilt",
-    "to_frame",
 ]

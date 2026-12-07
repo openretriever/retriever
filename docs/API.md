@@ -238,19 +238,14 @@ from retriever.sim import (
     UnknownName,
     ang,
     elapsed,
-    from_frame,
     frozen_after_reset,
     lin,
     pos,
     previous_sample,
     quat,
-    quat_to_matrix,
     rate_ticks,
     reference,
-    rotation_angle,
     sources,
-    tilt,
-    to_frame,
 )
 from retriever.sim.events import (
     ABSENT,
@@ -277,7 +272,6 @@ from retriever.sim.events import (
 - `Sparse(rows, values)` / `Constant(value)` / `UnknownName` / `InputNotAvailable` / `reads_sparse` (`retriever.sim.binding`).
 - `pos`, `quat`, `lin`, `ang`: slice pose 7-vectors `(px, py, pz, qx, qy, qz, qw)` and velocity 6-vectors `(vx, vy, vz, wx, wy, wz)`.
 - `retriever.sim.clock`: `Reference(value, ready)`, `rate_ticks(times, *, period, tol=None, after=None, on=None)`, `elapsed(ticks, origin=0.0, *, hz=None)`, `reference(value, ticks, *, after, origin=0.0, eps=0.0, hz=None)`, `previous_sample(value, ticks)`, `frozen_after_reset(value, seconds, *, origin=0.0, ticks=None, kept=None, hz=None)`.
-- `retriever.sim.pose`: `quat_to_matrix(q)`, `to_frame(points, pose)`, `from_frame(points, pose)`, `rotation_angle(a, b)`, `tilt(q)` (requires `(4,)` scalar-last quaternions, raises `ValueError` otherwise; fills `MaskedArray` with `NaN`; zero/non-finite/masked quaternions yield `NaN`, which becomes `None` in stream comparisons).
 - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
 
 Guide: `docs/guide_sim.md`.

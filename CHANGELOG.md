@@ -16,7 +16,6 @@ under "Changed" or "Breaking changes".
 - **Simulator stream bindings and helpers (`retriever.sim`)** for semantic transitions from physics state to stream rules without simulator dependencies in `retriever-core` (imports `numpy`):
   - `Binding` (`Binding.from_series`, `Binding.from_storage`, named accessors `device`/`object`/`body`/`group`/`joint`/`contact`/`observer`/`value`, `Group`, `Sparse`, `Constant`, `EventLog`, `LogEvent`, `UnknownName`, `InputNotAvailable`, `pos`/`quat`/`lin`/`ang`, `reads_frames`/`reads_sparse`). `EventLog` is distinct from `retriever.Events`; `unavailable=` and `Binding.events(*, devices=..., kinds=...)` reject bare strings.
   - `retriever.sim.clock`: `Reference`, `rate_ticks(*, period=...)`, `elapsed(..., *, hz=...)`, `reference(..., *, after=..., hz=...)`, `previous_sample`, `frozen_after_reset(..., *, hz=...)`, and `Binding.clock(*, period=...)` using explicit keyword-only `period=` (seconds) and `hz=` (ticks/s).
-  - `retriever.sim.pose`: `quat_to_matrix`, `to_frame`, `from_frame`, `rotation_angle` (requires `(4,)` quaternions), and `tilt` (handles `MaskedArray` via `NaN` fill; non-finite/zero/masked quaternions produce `NaN`, evaluating to `None` in stream comparisons).
   - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
 
 ### Changed
