@@ -94,3 +94,28 @@ def test_sparse_cutoff_between_named_ticks_checks_the_row_actually_frozen():
     sim.add_clock("empty", lambda: [])
     _, ready = sim.frozen_after_reset(sim.value("field", "x"), 2., clock="empty")
     assert ready.at(2.) is False
+
+
+def test_unused_arrow_columns_do_not_decode_at_construction(tmp_path, monkeypatch):
+    pa = pytest.importorskip("pyarrow")
+    from retriever.storage import numpy_to_column
+
+    path = tmp_path / "rows.arrow"
+    items, meta = numpy_to_column(np.array([{"a": 1}, {"a": 2}], dtype=object), encoding="json")
+    table = pa.table({"time_s": [0., 1.], "field.unused": items, "field.used": [5, 6], "device.d.items": items})
+    fields = [field.with_metadata(meta) if field.type == items.type else field for field in table.schema]
+    Storage.from_arrow(table.cast(pa.schema(fields))).save(path)
+    store = Storage.open(path, backend="arrow")
+    names = []
+    original = store._numpy
+
+    def record(name):
+        names.append(name)
+        return original(name)
+
+    monkeypatch.setattr(store, "_numpy", record)
+    sim = Binding.from_storage(store)
+    assert not set(names).intersection(["field.unused", "field.used", "device.d.items"])
+    assert sim.value("field", "used").at(1) == 6
+    assert sim.device("d").items("items", ["a"]).at(1).tolist() == [2.]
+    assert "field.unused" not in names
