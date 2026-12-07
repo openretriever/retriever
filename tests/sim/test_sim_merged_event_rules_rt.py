@@ -1,6 +1,8 @@
 from fractions import Fraction
 
-import numpy as np
+import pytest
+
+np = pytest.importorskip("numpy")
 
 from retriever.sim import Binding, LogEvent
 from retriever.sim.events import ABSENT, AGREE, DIFFER, FAIL, Rule, align, pair_events, summarize
