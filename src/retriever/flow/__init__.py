@@ -13,6 +13,7 @@ from retriever.flow.builder import PipelineBuilder
 from retriever.flow.pipeline import Pipeline, connect, default_pipeline, reset_default_pipeline, clear_default_pipeline
 from retriever.flow.graph import PipelineGraph, PipelineNode, PipelineEdge
 from retriever.flow.io import is_flow_io, io, compose, select
+from retriever.flow.types import always, sequence
 from retriever.flow.service import handle_service, call_service
 
 
@@ -61,6 +62,10 @@ __all__ = [
     'compose',
     'select',
     'is_flow_io',
+
+    # Temporal predicates
+    "always",
+    "sequence",
 
     # Services
     'handle_service',
