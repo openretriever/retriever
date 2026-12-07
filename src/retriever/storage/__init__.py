@@ -39,6 +39,9 @@ from retriever.storage._format import (
 )
 
 
+from retriever.storage._trace import ArrowTrace, open_arrow_trace
+
+
 def column_to_numpy(arr, dtype=None, shape=None, encoding=None):
     """Arrow array -> ndarray, or MaskedArray when any value is null (see ``_arrow``)."""
     from retriever.storage._arrow import column_to_numpy as impl
@@ -55,6 +58,7 @@ def numpy_to_column(values, *, rows_null=None, encoding=None):
 
 __all__ = [
     "ARROW_INSTALL_HINT",
+    "ArrowTrace",
     "BACKENDS",
     "BACKEND_ENV",
     "Column",
@@ -69,6 +73,7 @@ __all__ = [
     "column_to_numpy",
     "np_module",
     "numpy_to_column",
+    "open_arrow_trace",
     "recorded_run_metadata",
     "resolve_backend",
     "sources",
