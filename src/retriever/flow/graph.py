@@ -4,6 +4,7 @@ PipelineGraph - Directed graph for Pipeline connections
 Port-level connections with explicit field names.
 """
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Dict, List, Type, Optional, Any
 
@@ -363,13 +364,80 @@ class PipelineGraph:
 
         return sccs
 
+    def _same_tick_graph(self, nodes) -> "PipelineGraph":
+        from retriever.flow.adapter import has_strict_prefix
+
+        graph = PipelineGraph()
+        graph.nodes = {n: self.nodes[n] for n in sorted(nodes)}
+        graph.edges = sorted((
+            e for e in self.edges if e.src_node in graph.nodes and e.dst_node in graph.nodes
+            and not has_strict_prefix(e.metadata.get("adapter", {}))
+        ), key=lambda e: (e.src_node, e.dst_node, e.src_port, e.dst_port))
+        return graph
+
+    def same_tick_cycles(self):
+        """Yield one real closed path per instantaneous feedback group."""
+        for _, path in self._same_tick_cycle_groups():
+            yield path
+
+    def _same_tick_cycle_groups(self):
+        """Yield one same-tick cycle per strongly connected group, starting at its smallest node.
+
+        One witness per group is enough to warn or reject; listing every simple cycle can take
+        exponential time on large legacy graphs.
+        """
+        graph = self._same_tick_graph(self.nodes)
+        for component in graph.find_strongly_connected_components():
+            if len(component) == 1 and component[0] not in graph.get_successors(component[0]):
+                continue
+            members = set(component)
+            successors = {n: sorted(members.intersection(graph.get_successors(n))) for n in members}
+            start = min(members)
+            # Breadth-first search for the shortest path back to start (always exists in an SCC).
+            parent = {start: None}
+            queue = deque([start])
+            found = None
+            while queue and found is None:
+                node = queue.popleft()
+                for dst in successors[node]:
+                    if dst == start:
+                        found = node
+                        break
+                    if dst not in parent:
+                        parent[dst] = node
+                        queue.append(dst)
+            path = [start]
+            node = found
+            back = []
+            while node is not None and node != start:
+                back.append(node)
+                node = parent[node]
+            path.extend(reversed(back))
+            path.append(start)
+            yield members, path
+
+    def same_tick_cycle_hints(self):
+        """Report backward port edges without assigning a delay or changing the order."""
+        from retriever.flow.adapter import has_strict_prefix
+
+        order = None
+        for members, path in self._same_tick_cycle_groups():
+            if order is None:
+                order = {node: i for group in self.get_topological_groups()
+                         for i, node in enumerate(group)}
+            backward = [e for e in self.edges
+                        if e.src_node in members and e.dst_node in members
+                        and order[e.src_node] >= order[e.dst_node]
+                        and not has_strict_prefix(e.metadata.get("adapter", {}))]
+            yield path, backward
+
     def get_topological_groups(self) -> List[List[str]]:
         """
         Get SCCs in topological order, with nodes ordered within each SCC.
 
         Returns list where each element is a group (SCC) of node IDs:
         - Single-node list: node not in a cycle
-        - Multi-node list: nodes in same cycle, ordered by in-degree + DFS
+        - Multi-node list: feedback group, respecting same-tick dependencies
 
         Example:
             Graph: A -> B <-> C -> D
@@ -432,8 +500,13 @@ class PipelineGraph:
             if len(scc) == 1:
                 groups.append(scc)
             else:
-                # Cycle: order nodes within SCC
-                groups.append(self._order_nodes_in_scc(scc))
+                local = self._same_tick_graph(scc)
+                members = set(scc)
+                internal = sum(e.src_node in members and e.dst_node in members for e in self.edges)
+                if len(local.edges) == internal:
+                    groups.append(self._order_nodes_in_scc(scc))
+                else:
+                    groups.append([n for group in local.get_topological_groups() for n in group])
 
         return groups
 

@@ -277,6 +277,11 @@ class IR:
             topology=topology,
             optimization=optimization
         )
+        if ir.has_previous_edges() and ir.version != "1.1.0":
+            from retriever.error import ErrCode, IRError
+
+            raise IRError(ErrCode.IR_VAL_INVALID,
+                          f"Unsupported IR version {ir.version!r} for this graph. Prev() requires 1.1.0.")
         # Loaded IRs are untrusted input: fail here with a named node/edge/port
         # instead of deep inside backend execution.
         ir.validate_structure()
@@ -419,6 +424,27 @@ class IR:
         self._validate_topology_metadata(nodes_by_id)
         return self
 
+    def has_previous_edges(self) -> bool:
+        from retriever.flow.adapter import has_strict_prefix
+
+        return any(has_strict_prefix(edge.adapter) for edge in self.edges)
+
+    def data_graph(self):
+        """Reconstruct port-level data edges, including their sampling policies."""
+        from retriever.flow.graph import PipelineGraph
+
+        graph = PipelineGraph()
+        for node in self.nodes:
+            graph.add_node(node.id, {}, {})
+        for edge in self.edges:
+            src, dst = edge.source, edge.destination
+            if any(self.get_logical_port(p).startswith("_") for p in (src.port, dst.port)):
+                continue
+            graph.nodes[src.node].output_ports[src.port] = object
+            graph.nodes[dst.node].input_ports[dst.port] = object
+            graph.connect(src.node, src.port, dst.node, dst.port, {"adapter": edge.adapter})
+        return graph
+
     def _validate_topology_metadata(self, nodes_by_id: Mapping[str, IRNode]) -> None:
         """Ensure serialized topology cannot change runtime execution order."""
         from retriever.error import ErrCode, IRError
@@ -465,6 +491,11 @@ class IR:
                 continue
             seen_pairs.add(pair)
             topo_graph.connect(edge.source.node, "_out", edge.destination.node, "_in", {})
+
+        # The legacy writer also saved port-count topology for authored graphs.
+        # A saved pair-count graph retains the original lookup and execution order.
+        if self.version == "1.1.0" or topo.edge_count > topo_graph.get_edge_count():
+            topo_graph = self.data_graph()
 
         expected_sources = topo_graph.find_sources()
         expected_sinks = topo_graph.find_sinks()

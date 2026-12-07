@@ -99,6 +99,9 @@ def execute_ir(
     else:
         ir_struct = ir
 
+    if backend in {"multiprocessing", "dora"} and ir_struct.has_previous_edges():
+        raise NotImplementedError(f"Prev() requires the in-process stepper; backend {backend!r} is unsupported.")
+
     in_process_only_nodes = [
         node.id for node in ir_struct.nodes if node.config.get("in_process_only")
     ]

@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 import sys
+import warnings
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Type, Union
 
 from retriever.error import ErrCode, FlowError
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 
 # Thread-safe context storage
+_lowering_child = ContextVar("lowering_child", default=False)
 _active_context: ContextVar[Optional["PipelineBuilder"]] = ContextVar(
     "flow_context", default=None
 )
@@ -75,8 +77,11 @@ class PipelineBuilder:
             graph = ctx.build_graph()
     """
 
-    def __init__(self, name: str = "pipeline"):
+    def __init__(self, name: str = "pipeline", *, cycles: str = "warn"):
         """Initialize empty context."""
+        if cycles not in ("warn", "strict"):
+            raise ValueError("cycles must be 'warn' or 'strict'")
+        self._cycles = cycles
         self._name: str = name
         self._context_token = None
 
@@ -274,6 +279,42 @@ class PipelineBuilder:
         )
         return graph
 
+    def _check_cycles(self, graph: PipelineGraph, trigger_nodes: set) -> None:
+        from keyword import iskeyword
+
+        for cycle, backward in graph.same_tick_cycle_hints():
+            def handle_name(node):
+                name = node.lower()
+                if name.isidentifier() and not iskeyword(name) and name != "pipe":
+                    return name
+                return f"pipe.get_handle_for_node({node!r})"
+
+            hints = []
+            for e in backward:
+                src, dst = e.src_node, e.dst_node
+                matching = graph.nodes[src].output_ports.keys() & graph.nodes[dst].input_ports.keys()
+                mapping = "" if e.src_port == e.dst_port and matching == {e.src_port} else (
+                    f"map={{{e.src_port!r}: {e.dst_port!r}}}, "
+                )
+                hints.append(f"{src}.{e.src_port} -> {dst}.{e.dst_port}: "
+                             f"pipe.connect({handle_name(src)}, {handle_name(dst)}, {mapping}sync=Prev())")
+            message = (f"Same-tick data cycle: {' -> '.join(cycle)}; "
+                       "backward edges in the legacy step order (candidates for sync=Prev()). "
+                       "Edit the existing connections (handles shown by node name): " + "; ".join(hints))
+            if self._cycles == "strict":
+                raise FlowError(ErrCode.FLOW_CONNECTION_INVALID, message)
+            warnings.warn(message, UserWarning, stacklevel=3)
+
+        if self._cycles == "strict" and trigger_nodes:
+            trigger_graph = PipelineGraph()
+            trigger_graph.nodes = {n: graph.nodes[n] for n in trigger_nodes}
+            trigger_graph.edges = [e for e in graph.edges
+                                   if e.src_node in trigger_nodes and e.dst_node in trigger_nodes]
+            for group in trigger_graph.get_cycles():
+                raise FlowError(ErrCode.FLOW_CONNECTION_INVALID,
+                                f"Feedback loop among {', '.join(sorted(group))} needs a clock-driven node; "
+                                "Prev() is sampled but never triggers its consumer.")
+
     def _extract_ports(
         self, io_types: Union[Type, Tuple[Type, ...]]
     ) -> Dict[str, Type]:
@@ -319,7 +360,7 @@ class PipelineBuilder:
         self, graph: PipelineGraph, src_id: str, dst_id: str, conn: Pipe
     ) -> None:
         """Create edges for connection with adapter and qsize metadata."""
-        from retriever._internal import as_tagged
+        from retriever.flow.adapter import adapter_tag
 
         def resolve_port_config(port: str):
             """Resolve qsize, on_full, and adapter for a specific port."""
@@ -376,7 +417,7 @@ class PipelineBuilder:
                         dst_id,
                         src_port,
                         {
-                            "adapter": as_tagged(adapter),
+                            "adapter": adapter_tag(adapter),
                             "qsize": qsize,
                             "on_full": on_full,
                         },
@@ -395,7 +436,7 @@ class PipelineBuilder:
                     src_field,
                     dst_id,
                     dst_field,
-                    {"adapter": as_tagged(adapter), "qsize": qsize, "on_full": on_full},
+                    {"adapter": adapter_tag(adapter), "qsize": qsize, "on_full": on_full},
                 )
                 logger.debug(
                     f"Created composite edge: {src_id}.{src_field} -> "
@@ -536,8 +577,18 @@ class PipelineBuilder:
             edges=ir_edges,
             topology=topology,
         )
+        check_graph = flow_graph
         if lower_composite_flows:
             ir = self._lower_composite_flow_nodes(ir)
+            if any(self._is_composite_flow_wrapper(handle.flow) for handle in self._handles.values()):
+                check_graph = ir.data_graph()
+        if ir.has_previous_edges():
+            ir.version = "1.1.0"
+        if self._cycles == "strict" or not _lowering_child.get():
+            self._check_cycles(check_graph, {
+                n.id for n in ir.nodes
+                if {"Trigger", "Synchronized"}.intersection(n.config.get("clock") or {})
+            })
 
         logger.info(
             f"Compilation complete: {len(ir.nodes)} nodes, "
@@ -663,7 +714,11 @@ class PipelineBuilder:
 
     def _inline_composite_flow_node(self, ir: IR, node_id: str, flow: Any) -> IR:
         nested_ctx = flow._pipeline_flow_context
-        nested_ir = nested_ctx.validate(lower_composite_flows=True)
+        token = _lowering_child.set(True)
+        try:
+            nested_ir = nested_ctx.validate(lower_composite_flows=True)
+        finally:
+            _lowering_child.reset(token)
         node_map = self._make_lowered_node_map(ir, node_id, nested_ir.nodes)
         pipeline_group = self._build_lowered_pipeline_group(flow, node_id, node_map)
 
@@ -933,12 +988,16 @@ class PipelineBuilder:
             seen_pairs.add(pair)
             topo_graph.connect(edge.source.node, "_out", edge.destination.node, "_in", {})
 
+        has_previous = ir.has_previous_edges()
+        if has_previous:
+            topo_graph = ir.data_graph()
+
         ir.topology = IRTopology(
             sources=topo_graph.find_sources(),
             sinks=topo_graph.find_sinks(),
             groups=topo_graph.get_topological_groups(),
             node_count=len(ir.nodes),
-            edge_count=len(ir.edges),
+            edge_count=topo_graph.get_edge_count() if has_previous else len(ir.edges),
             has_cycle=topo_graph.has_cycles(),
             is_connected=topo_graph.is_connected(),
         )
