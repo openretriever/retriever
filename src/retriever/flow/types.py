@@ -2077,6 +2077,8 @@ class Behavior(Stream[T]):
             def sample_fn(t: float) -> Any:
                 return proj(tf.acc_at(t))
 
+        if isinstance(sched, _bv.EventTimes):
+            params = {**params, "value_clock": sched}
         return Behavior(
             sample_fn,
             schedule=sched,
@@ -2229,6 +2231,8 @@ class Behavior(Stream[T]):
             if skip_missing
             else _params(T=T, origin=origin, eps=eps)
         )
+        if isinstance(sched, _bv.EventTimes):
+            params = _params(**params, value_clock=sched)
         return Behavior(
             captured,
             schedule=sched,
@@ -2466,8 +2470,9 @@ class Behavior(Stream[T]):
             acc = tf.acc_at(math.inf)
             return TimedBuffer([(t, True) for t in list(acc[1])])
 
+        params = _params(value_clock=sched) if isinstance(sched, _bv.EventTimes) else _params()
         return EventStream(
-            edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), _params())
+            edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), params)
         )
 
 

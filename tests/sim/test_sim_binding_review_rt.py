@@ -119,3 +119,23 @@ def test_unused_arrow_columns_do_not_decode_at_construction(tmp_path, monkeypatc
     assert sim.value("field", "used").at(1) == 6
     assert sim.device("d").items("items", ["a"]).at(1).tolist() == [2.]
     assert "field.unused" not in names
+def test_reported_event_clock_only_counts_when_it_affects_the_value():
+    from retriever.flow.types import Behavior
+    from retriever.sim.binding import reads_sparse
+    from retriever.storage import sources
+
+    sim = Binding.from_series([0, 1, 2], {"body/b/x": Sparse([0, 2], [1, 3])})
+    raw = sim.body("b").x
+    clock = (raw > 0).rising()
+    scheduled = Behavior.constant(7).on(clock)
+    assert sources(scheduled) == ("body/b/x",)
+    assert scheduled.at(1) == 7
+    assert not reads_sparse(scheduled) and not sim.reads_frames(scheduled)
+    sample = sim.frozen_after_reset(scheduled, 1)
+    assert sample.value.at(2) == 7 and sample.ready.at(2) is True
+
+    gate = Behavior.constant(True).on(clock)
+    latched = gate.latch()
+    for computed in (latched, latched.on([0, 1, 2]), gate.captured_at(0), gate.rising().hold()):
+        assert reads_sparse(computed) and sim.reads_frames(computed)
+        assert sim.frozen_after_reset(computed, 1).ready.at(2) is False

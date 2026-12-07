@@ -567,8 +567,8 @@ def _column(times: Any, path: str, values: Any) -> Behavior:
 
 
 def reads_sparse(value: Any) -> bool:
-    """True when ``value`` reads a leaf marked ``sparse`` (walks ``expr.operands`` and stream ``params``)."""
-    for b in walk_streams((value,)):
+    """True when a sparse leaf affects the sampled value, not just its schedule."""
+    for b in walk_streams((value,), include_metadata_clock=False):
         e = getattr(b, "expr", None)
         if e is not None and e.params.get("sparse") is True:
             return True
@@ -1047,7 +1047,7 @@ class Binding:
     def _sparse_leaf_ids(self, value: Any) -> list[int]:
         """IDs of sparse leaves belonging to this binding reachable from ``value``."""
         found: list[int] = []
-        for b in walk_streams((value,)):
+        for b in walk_streams((value,), include_metadata_clock=False):
             if self._sparse_leaves.get(id(b)) is b:
                 found.append(id(b))
         return found
