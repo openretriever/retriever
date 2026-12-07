@@ -1699,6 +1699,19 @@ class Behavior(Stream[T]):
         """
         return Behavior._pointwise("all", lambda v: _bv.reduce_all(v, axis), (self,), axis=axis)
 
+    def count(self) -> "Behavior[Any]":
+        """Count true entries of a boolean item mask. Missing entries give a missing count."""
+        return (self & True).sum()
+
+    def each(self, expr: "Behavior[Any]") -> "Behavior[Any]":
+        """Require expr for every selected item. An empty selection is true.
+
+        An unknown selection yields missing. Selected predicates use the
+        three-valued logic of all(); unselected predicates are ignored.
+        """
+        selected = self & True
+        return ~selected.any(axis=None) | (expr & True)[selected].all()
+
     def any(self, axis: Optional[int] = 0) -> "Behavior[Any]":
         """
         True when some element is True, over the item axis (axis 0).
@@ -2454,6 +2467,31 @@ class Behavior(Stream[T]):
         return EventStream(
             edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), _params())
         )
+
+
+def always(expr: Behavior) -> Behavior:
+    """Conjunction of all scheduled observations so far (missing before the first).
+
+    A false observation latches failure. A missing observation leaves the
+    verdict unknown until a failure proves it false.
+    """
+    no_failure = ~(~expr).latch()
+    all_known = ~expr.is_missing().latch()
+    return no_failure & (all_known | Behavior.constant(None))
+
+
+def sequence(*stages: Behavior) -> Behavior:
+    """Latch completion of ordered stages, at most one stage per sample.
+
+    Stages are level predicates on the same schedule. Missing observations
+    never advance a stage; a completed stage remains complete.
+    """
+    if not stages:
+        raise ValueError("sequence requires at least one stage")
+    complete = stages[0].latch()
+    for stage in stages[1:]:
+        complete = (complete.prev(False) & stage).latch()
+    return complete
 
 
 def stream(
