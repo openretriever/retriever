@@ -150,8 +150,8 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 addopts = "-v"
-# Collect every runtime-facing test (test_*_rt.py) across the tree; files
-# without the _rt suffix are not part of the maintained suite.
+# Collect runtime-facing tests in all topic folders under tests/.
+# Files without the _rt suffix are not part of the maintained suite.
 testpaths = ["tests"]
 python_files = ["test_*_rt.py"]
 
@@ -174,7 +174,6 @@ python_files = ["test_*_rt.py"]
 # typecheck = "mypy src/retriever/"
 # test = "pytest"
 # test-verbose = "pytest -v -s"
-# test-core = "pytest tests/core/"
 
 # Examples and demos
 # demo-flow = "python examples/simple_oracle_flow.py"

@@ -45,6 +45,12 @@ class Drain(Flow[TickOut, None]):
 
 
 def _install_fake_rerun(monkeypatch):
+    # execute_ir sets these for its workers and the current process.
+    for key in ("RERUN_CONNECT_ADDR", "RERUN_APP_ID", "RERUN_RECORDING_ID"):
+        # Register absent keys for restoration too.
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+
     state = {
         "inits": [],
         "connects": [],
@@ -367,6 +373,7 @@ def test_ir_viz_policy_validates_and_loads_from_json():
 def test_execute_ir_preserves_default_viz_as_runtime_fallback(monkeypatch):
     import retriever.rt.runtime as runtime_module
 
+    _install_fake_rerun(monkeypatch)
     captured = {}
 
     class DummyEngine:

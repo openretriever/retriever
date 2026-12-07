@@ -409,7 +409,7 @@ jobs:
           pixi run mypy src/retriever
           pixi run python -m pytest tests -q
       - name: Run focused runtime sweep
-        run: pixi run python -m pytest tests/core/test_public_surface_rt.py tests/core/test_pipeline_step_rt.py
+        run: pixi run python -m pytest tests/packaging/test_public_surface_rt.py tests/rt/test_pipeline_step_rt.py
 ```
 
 ## Contributing Guidelines
@@ -557,13 +557,13 @@ python -c "import retriever; print(retriever.__version__)"
 pixi run python -m examples.tutorial.b_ir_and_execution.09_backend_parity_benchmark
 
 # Or run a focused test module under the debugger / profiler of your choice
-pixi run python -m pytest tests/core/test_pipeline_step_rt.py -v
+pixi run python -m pytest tests/rt/test_pipeline_step_rt.py -v
 ```
 
 **Testing Failures**:
 ```bash
 # Run specific test module
-pixi run python -m pytest tests/core/test_pipeline_step_rt.py
+pixi run python -m pytest tests/rt/test_pipeline_step_rt.py
 
 # Run with verbose output
 pixi run python -m pytest -v
