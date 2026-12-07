@@ -5,6 +5,7 @@ DoraSubscriber: Maintains temporal buffer for received events
 DoraPublisher: Sends messages via dora with sender timestamps
 """
 
+import math
 from typing import Any, Dict, Iterable, Optional
 
 from retriever.flow.adapter import Adapter
@@ -44,6 +45,9 @@ class DoraSubscriber:
             )
 
         timestamp = float(meta['_timestamp'])
+        if not math.isfinite(timestamp):
+            logger.warning("Dropping Dora event with non-finite timestamp: %r", timestamp)
+            return
         value = deserialize_arrow(arrow, meta)
         self._engine.push(timestamp, value)
         self._arrival_flag = True

@@ -289,3 +289,139 @@ def test_multiprocessing_fanin_latest_is_independent_of_queue_drain_order():
     channel.drain()  # drains q1 fully, then q2: the older event is pushed LAST
 
     assert channel.sample(Latest(), now=0.04) == "newer-from-q1"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "inf", "minus_inf"],
+)
+def test_python_buffer_engine_rejects_nonfinite_push_and_preserves_state(invalid):
+    eng = PythonBufferEngine(buffer_size=3)
+    eng.push(1.0, "a")
+    eng.push(3.0, "c")
+
+    with pytest.raises(ValueError, match="finite"):
+        eng.push(invalid, "bad")
+
+    eng.push(2.0, "b")
+    assert list(eng.events()) == [(1.0, "a"), (2.0, "b"), (3.0, "c")]
+    assert eng.sample(Latest(), now=3.0) == "c"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "inf", "minus_inf"],
+)
+def test_python_buffer_engine_rejects_nonfinite_sample_now(invalid):
+    empty_eng = PythonBufferEngine(buffer_size=2)
+    with pytest.raises(ValueError, match="finite"):
+        empty_eng.sample(Latest(), now=invalid)
+
+    eng = PythonBufferEngine(buffer_size=2)
+    eng.push(1.0, "ok")
+    with pytest.raises(ValueError, match="finite"):
+        eng.sample(Latest(), now=invalid)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "inf", "minus_inf"],
+)
+def test_mp_channel_drain_drops_nonfinite_timestamps_without_stalling_latest(invalid):
+    from queue import Queue
+
+    from retriever.rt.backend.multiprocessing.channel import MPChannel
+
+    q = Queue()
+    channel = MPChannel(q, buffer_size=1)
+
+    q.put((invalid, "bad-only"))
+    channel.drain()
+    assert channel.empty()
+    assert not channel.new_arrival()
+
+    q.put((1.0, "first"))
+    channel.drain()
+    assert channel.new_arrival()
+    assert channel.sample(Latest(), now=1.5) == "first"
+
+    q.put((invalid, "bad-after-first"))
+    channel.drain()
+    assert not channel.new_arrival()
+    assert list(channel.get_all()) == [(1.0, "first")]
+    assert channel.sample(Latest(), now=1.5) == "first"
+
+    q.put((2.0, "second"))
+    channel.drain()
+    assert channel.new_arrival()
+    assert list(channel.get_all()) == [(2.0, "second")]
+    assert channel.sample(Latest(), now=2.5) == "second"
+
+
+def test_mp_channel_drain_drops_nan_and_preserves_sorted_order_for_later_events():
+    from queue import Queue
+
+    from retriever.rt.backend.multiprocessing.channel import MPChannel
+
+    q = Queue()
+    channel = MPChannel(q, buffer_size=4)
+
+    q.put((float("nan"), "bad"))
+    q.put((1.5, "later"))
+    q.put((0.5, "earlier"))
+    channel.drain()
+
+    assert channel.new_arrival()
+    assert list(channel.get_all()) == [(0.5, "earlier"), (1.5, "later")]
+    assert channel.sample(Latest(), now=2.0) == "later"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "inf", "minus_inf"],
+)
+def test_dora_subscriber_drops_nonfinite_timestamps_without_stalling(invalid):
+    from retriever.rt.backend.dora.channel import DoraSubscriber
+    from retriever.rt.backend.dora.serde import serialize_arrow
+
+    channel = DoraSubscriber(buffer_size=1)
+
+    bad_arrow, bad_meta = serialize_arrow(999)
+    channel.add_event({"value": bad_arrow, "metadata": {**bad_meta, "_timestamp": str(invalid)}})
+    assert channel.empty()
+    assert not channel.new_arrival()
+
+    ok1_arrow, ok1_meta = serialize_arrow(10)
+    channel.add_event({"value": ok1_arrow, "metadata": {**ok1_meta, "_timestamp": "1.0"}})
+    assert channel.new_arrival()
+    assert channel.sample(Latest(), now=1.5) == 10
+
+    bad2_arrow, bad2_meta = serialize_arrow(888)
+    channel.add_event({"value": bad2_arrow, "metadata": {**bad2_meta, "_timestamp": invalid}})
+    assert not channel.new_arrival()
+    assert list(channel.get_all()) == [(1.0, 10)]
+
+    ok2_arrow, ok2_meta = serialize_arrow(20)
+    channel.add_event({"value": ok2_arrow, "metadata": {**ok2_meta, "_timestamp": "2.0"}})
+    assert channel.new_arrival()
+    assert list(channel.get_all()) == [(2.0, 20)]
+    assert channel.sample(Latest(), now=2.5) == 20
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "inf", "minus_inf"],
+)
+def test_stepper_channel_rejects_nonfinite_timestamps(invalid):
+    from retriever.rt.stepper import InMemoryChannel
+
+    channel = InMemoryChannel(buffer_size=2)
+    channel.put_one("ok", 1.0)
+    with pytest.raises(ValueError, match="finite"):
+        channel.put_one("bad", invalid)
+    assert list(channel.get_all()) == [(1.0, "ok")]

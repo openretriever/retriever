@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from bisect import insort_right
 from dataclasses import dataclass
+import math
 from operator import itemgetter
 from typing import Any, Generic, Literal, Optional, TypeVar
 
@@ -70,6 +71,9 @@ class PythonBufferEngine(BufferEngine[T]):
 
     def push_event(self, event: tuple[float, T]) -> tuple[float, T] | None:
         """Insert an event and return the exact tuple evicted, if any."""
+        timestamp = event[0]
+        if not math.isfinite(timestamp):
+            raise ValueError(f"timestamp must be finite (got {timestamp!r})")
         # Sorted insert keeps buffer semantics timestamp-based even when transports
         # drain fan-in queues in a different append order. `insort_right` places an
         # equal timestamp after existing ones, so ties preserve arrival order.
@@ -91,12 +95,16 @@ class PythonBufferEngine(BufferEngine[T]):
 
     def latest_event(self, *, now: Optional[float] = None) -> tuple[float, T] | None:
         """Return the newest visible event, with insertion order breaking ties."""
+        if now is not None and not math.isfinite(now):
+            raise ValueError(f"now must be finite (got {now!r})")
         for event in reversed(self._buffer):
             if now is None or event[0] <= now:
                 return event
         return None
 
     def sample(self, adapter: Adapter[T], *, now: Optional[float] = None) -> Any:
+        if now is not None and not math.isfinite(now):
+            raise ValueError(f"now must be finite (got {now!r})")
         if not self._buffer:
             raise IndexError("cannot sample empty buffer")
 
