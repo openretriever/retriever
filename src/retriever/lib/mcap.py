@@ -132,7 +132,11 @@ def _restore_numpy(obj: Any) -> Any:
     """Restore numpy arrays from JSON format."""
     if isinstance(obj, dict):
         if obj.get("__numpy__"):
-            return np.array(obj["data"], dtype=obj["dtype"])
+            array = np.array(obj["data"], dtype=obj["dtype"])
+            if array.size == 0 and "shape" in obj:
+                # A JSON list cannot carry dimensions after a zero-length axis.
+                array = array.reshape(obj["shape"])
+            return array
         return {k: _restore_numpy(v) for k, v in obj.items()}
     elif isinstance(obj, list):
         return [_restore_numpy(x) for x in obj]
