@@ -3,19 +3,22 @@
 from collections.abc import Iterable, Iterator
 from typing import Any
 
+from retriever.flow._behavior_values import EventTimes
 from retriever.flow.types import Stream
 
 
 def stream_children(stream: Any) -> Iterator[tuple[int | str, Stream[Any]]]:
     expr = getattr(stream, "expr", None)
-    if expr is None:
-        return
-    for slot, value in enumerate(expr.operands):
-        if isinstance(value, Stream):
-            yield slot, value
-    for slot, value in expr.params.items():
-        if isinstance(value, Stream):
-            yield slot, value
+    if expr is not None:
+        for slot, value in enumerate(expr.operands):
+            if isinstance(value, Stream):
+                yield slot, value
+        for slot, value in expr.params.items():
+            if isinstance(value, Stream):
+                yield slot, value
+    schedule = getattr(stream, "schedule", None)
+    if isinstance(schedule, EventTimes):
+        yield "schedule", schedule.stream
 
 
 def walk_streams(roots: Iterable[Any]) -> Iterator[Any]:

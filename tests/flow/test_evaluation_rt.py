@@ -79,3 +79,19 @@ def test_adapter_storage_paths_mix_with_external_sparse_samples():
     assert sources(ready) == ("device/d/state.ready", "raw")
     assert [ready.at(t) for t in sim.rows] == [False, None, True]
     assert [sim.joint("j").q.at(t) for t in sim.rows] == [None, 3, None]
+
+
+def test_graph_includes_event_clock_without_sampling_it():
+    store = Storage.from_pylists([0, 1], {"reading": [0, 1], "tick": [True, False]})
+    clock = store.events("tick")
+    scheduled = store.behavior("reading").on(clock)
+    borrowed = Behavior.constant(2).on(scheduled)
+    opaque = Behavior(lambda _: 0, schedule=scheduled.schedule)
+    streams = {"scheduled": scheduled, "borrowed": borrowed, "opaque": opaque, "clock": clock}
+    result = graph(streams)
+    for name in ("scheduled", "borrowed", "opaque"):
+        edges = [edge for edge in result.edges if edge.consumer_id == result.roots[name]
+                 and edge.slot == "schedule"]
+        assert [edge.operand_id for edge in edges] == [result.roots["clock"]]
+    assert set(sources(scheduled)) == {"reading", "tick"}
+    assert sources(borrowed) == sources(opaque) == ("tick",)
