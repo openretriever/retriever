@@ -87,6 +87,8 @@ import operator
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
+from retriever._internal import sample_values as _samples
+from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
 from retriever.flow.base import Flow
 from retriever.flow.io import io
@@ -141,7 +143,7 @@ _CACHE: Dict[str, Any] = {}
 
 
 def _np() -> Any:
-    return _bv.np_module()
+    return np_module()
 
 
 def _missing() -> _V:
@@ -563,7 +565,7 @@ def _k_default(v: _V, fill: Any, dtype: Any, shape: Any) -> _V:
     if not is_array:
         if v.p and bool(v.k):
             return v
-        return _ingest(_bv.out(np.array(fill_arr)))
+        return _ingest(_samples.out(np.array(fill_arr)))
     res = np.where(v.k, v.d, fill if dtype is None else fill_arr)
     if dtype is not None:
         res = res.astype(dtype, copy=False)
@@ -622,7 +624,7 @@ def _k_apply(values: Sequence[_V], fn: Callable[..., Any], pass_missing: bool, m
         for a in args:
             if a is None or a is np.ma.masked:
                 return _missing()
-    return _ingest(_bv.out(fn(*args)))
+    return _ingest(_samples.out(fn(*args)))
 
 
 # ---------------------------------------------------------------------------

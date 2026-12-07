@@ -36,7 +36,7 @@ import json
 import math
 from typing import Any, Dict, Optional, Tuple
 
-from retriever.flow._behavior_values import arrow_module, np_module
+from retriever._internal.optional import arrow_module, np_module
 
 META_DTYPE = "retriever.dtype"
 META_SHAPE = "retriever.shape"

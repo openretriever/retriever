@@ -39,6 +39,8 @@ from typing import (
     overload,
 )
 
+from retriever._internal import sample_values as _samples
+from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
 from retriever.flow._behavior_values import StreamExpr  # noqa: F401
 
@@ -124,7 +126,7 @@ def _snapshot_binary(
 def _meta(x: Any) -> "_bv.Meta":
     """Static metadata of an operand (a plain value counts as a constant)."""
     if isinstance(x, Behavior):
-        value: Any = _bv.NO_VALUE
+        value: Any = _samples.NO_VALUE
         e = x.expr
         if e is not None and e.op == "constant" and x.dtype is not None and x.shape == ():
             v = _bv.py_scalar(e.params.get("value"))
@@ -140,7 +142,7 @@ def _normalize_meta(obj: Any, what: str) -> None:
     """Normalize the ``dtype`` / ``shape`` fields of a frozen stream in place."""
     dtype, shape = obj.dtype, obj.shape
     if dtype is not None:
-        np = _bv.np_module()
+        np = np_module()
         if not isinstance(dtype, np.dtype):
             object.__setattr__(obj, "dtype", _bv.as_dtype(dtype, what))
     if shape is not None and not (
@@ -952,7 +954,7 @@ _GATE_FOLDS = frozenset({"latch", "accumulated_when", "held_time", "held_for"})
 
 
 def _validate_sampled_times_values(times: Any, values: Any, what: str) -> Tuple[Any, bool]:
-    np = _bv.np_module()
+    np = np_module()
     arr = np.asarray(times, dtype=float)
     if arr.ndim != 1:
         raise ValueError(f"{what}: times must be 1-D (got shape {arr.shape})")
@@ -987,7 +989,7 @@ def _pairs_to_event_stream(pairs_iterable: Iterable[Any], what: str) -> "EventSt
         pairs.append((ts, item[1]))
         prev_t = ts
     frozen = tuple(pairs)
-    dtype, shape = _bv.uniform_meta(v for _, v in frozen)
+    dtype, shape = _samples.uniform_meta(v for _, v in frozen)
     return EventStream(lambda: TimedBuffer(frozen), dtype=dtype, shape=shape)
 
 
@@ -1034,7 +1036,7 @@ class Behavior(Stream[T]):
         _normalize_meta(self, "Behavior")
         expr = self.expr
         if expr is not None and (
-            not _bv.same_dtype(expr.dtype, self.dtype) or expr.shape != self.shape
+            not _samples.same_dtype(expr.dtype, self.dtype) or expr.shape != self.shape
         ):
             object.__setattr__(self, "expr", expr._replace(dtype=self.dtype, shape=self.shape))
 
@@ -1060,7 +1062,7 @@ class Behavior(Stream[T]):
         Example:
             gravity = Behavior.constant(9.81)
         """
-        dtype, shape = _bv.value_meta(value)
+        dtype, shape = _samples.value_meta(value)
         return Behavior(
             lambda t: value,
             expr=StreamExpr("constant", (), _params(value=value)),
@@ -1171,7 +1173,7 @@ class Behavior(Stream[T]):
             # Number of events at or before time t; the last of them is the value.
             k = _bv.count_at_or_before(events, t)
             return events[k - 1][1] if k else initial
-        dtype, shape = _bv.merge_initial(
+        dtype, shape = _samples.merge_initial(
             getattr(event_stream, "dtype", None), getattr(event_stream, "shape", None), initial
         )
         return Behavior(
@@ -1220,9 +1222,9 @@ class Behavior(Stream[T]):
             k = int(search(t, side="right")) - 1
             if k < 0:
                 return initial
-            return _bv.out(values[k]) if is_array else values[k]
+            return _samples.out(values[k]) if is_array else values[k]
 
-        dtype, shape = _bv.merge_initial(*_bv.sampled_meta(values), initial)
+        dtype, shape = _samples.merge_initial(*_samples.sampled_meta(values), initial)
         return Behavior(
             sample,
             schedule=_bv.SampleTimes(times, arr),
@@ -1973,7 +1975,7 @@ class Behavior(Stream[T]):
             raise ValueError(f'Behavior.apply: missing must be "none" or "any" (got {missing!r})')
         if pass_missing and missing == "any":
             raise ValueError('Behavior.apply: pass_missing=True cannot be combined with missing="any"')
-        masked = _bv.np_module().ma.masked
+        masked = np_module().ma.masked
         any_missing = missing == "any"
 
         def value_fn(*values: Any) -> Any:
@@ -1986,7 +1988,7 @@ class Behavior(Stream[T]):
                 for v in values:
                     if v is None or v is masked:
                         return None
-            return _bv.out(fn(*values))
+            return _samples.out(fn(*values))
 
         b = Behavior._pointwise("apply", value_fn, (self, *others))
         assert b.expr is not None  # _pointwise always records its StreamExpr
@@ -2137,7 +2139,7 @@ class Behavior(Stream[T]):
             project,
             (self,),
             {"initial": initial},
-            *_bv.merge_initial(self.dtype, self.shape, initial),
+            *_samples.merge_initial(self.dtype, self.shape, initial),
         )
 
     def frozen_after(self, T: float, origin: float = 0.0) -> "Behavior[T]":
@@ -2192,7 +2194,7 @@ class Behavior(Stream[T]):
         sched = self._require_schedule("captured_at")
         cutoff = origin + T - eps
         sample = self.sample
-        np = _bv.np_module()
+        np = np_module()
 
         def captured(t: float) -> Any:
             times = sched()
@@ -2273,7 +2275,7 @@ class Behavior(Stream[T]):
             None,
             (self, gate),
             {"initial": initial},
-            *_bv.merge_initial(self.dtype, self.shape, initial),
+            *_samples.merge_initial(self.dtype, self.shape, initial),
         )
 
     def running_max(self) -> "Behavior[Any]":
@@ -2390,7 +2392,7 @@ class Behavior(Stream[T]):
         def step(acc: Any, t: float, dt: float, v: Any) -> Any:
             since = math.nan if acc is _START else acc[0]
             since, held, _ = _bv.held_time_step(since, t, v)
-            return since, _bv.out(held)
+            return since, _samples.out(held)
 
         return self._scheduled_fold(
             "held_time",
@@ -2624,13 +2626,13 @@ def _declare_meta(
     known_d, known_s = result.dtype, result.shape  # type: ignore[attr-defined]
     if s is not None and known_s is not None and s != known_s:
         raise ValueError(f"{what}: shape={s} does not match the value's shape {known_s}")
-    if d is not None and known_d is not None and not _bv.same_dtype(d, known_d):
+    if d is not None and known_d is not None and not _samples.same_dtype(d, known_d):
         # A Python number is returned as it is; it may carry a narrower dtype
         # that holds it exactly (1.0 as float32), not another kind (1 as float).
         weak_ok = (
             isinstance(result, Behavior)
             and _bv.is_weak_scalar(value)
-            and _bv.value_agrees(value, d)
+            and _samples.value_agrees(value, d)
         )
         if not weak_ok:
             note = (
@@ -2701,10 +2703,10 @@ def _stream_from(
                 )
             arr, is_array = _validate_sampled_times_values(times, value, what)
             pairs = tuple(
-                (float(t), _bv.out(v) if is_array else v)
+                (float(t), _samples.out(v) if is_array else v)
                 for t, v in zip(arr, value)
             )
-            dtype, shape = _bv.sampled_meta(value)
+            dtype, shape = _samples.sampled_meta(value)
             return EventStream(lambda: TimedBuffer(pairs), dtype=dtype, shape=shape)
         return Behavior.sampled(times, value, initial=initial)
 

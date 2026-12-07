@@ -19,7 +19,7 @@ backend needs the ``retriever-core[arrow]`` extra (``pip install
 See ``retriever.storage._format`` for the recorded-run file layout.
 """
 
-from retriever.flow._behavior_values import ARROW_INSTALL_HINT, arrow_module, np_module
+from retriever._internal.optional import ARROW_INSTALL_HINT, arrow_module, np_module
 from retriever.storage._core import (
     BACKEND_ENV,
     BACKENDS,
