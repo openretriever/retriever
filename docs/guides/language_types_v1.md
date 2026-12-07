@@ -111,7 +111,7 @@ of core.
 Mirror tests cover the canonical surface directly:
 
 ```bash
-pixi run pytest -q tests/core/test_language_type_surface_rt.py
+pixi run pytest -q tests/typing/test_language_type_surface_rt.py
 ```
 
 At the core-repo level, this surface is currently grounded by the canonical language type tests and the composition examples in this guide.

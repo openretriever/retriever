@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 EXCLUDED_DIFF_PATHS = (
     "AGENTS.md",
     "scripts/release/check_public_history.py",
-    "tests/core/test_public_history_rt.py",
+    "tests/packaging/test_public_history_rt.py",
 )
 MARKERS = (
     (

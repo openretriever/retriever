@@ -122,8 +122,8 @@ pipe.run(backend="multiprocessing", duration=1.0, blocking=True)
 
 ## Editing rules for this repo
 
-- Tests live next to the behavior they pin: add `test_*_rt.py` under
-  `tests/core/` or the change will not be collected.
+- Add `test_*_rt.py` under the matching topic in `tests/`, such as
+  `tests/flow/`, `tests/rt/`, or `tests/ir/`. Discovery is recursive.
 - The deployed public docs are Starlight under `docs-site/`; edit there first.
   If a concept is also covered by the parallel MkDocs content in `docs/`,
   update both so they do not drift during the migration.
