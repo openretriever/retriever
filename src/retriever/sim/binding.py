@@ -96,7 +96,7 @@ import numpy as np
 import retriever
 from retriever.flow._stream_walk import walk_streams
 from retriever.flow.types import Behavior, StreamExpr, TimedBuffer
-from retriever.sim.clock import (Reference, _hz, _leaf_types, _real_array, _real_scalar, _real_times, _ticks,
+from retriever.sim.clock import (Reference, _hz, _leaf_types, _real_scalar, _real_times, _real_values, _ticks,
                                  frozen_after_reset, previous_sample, rate_ticks, reference)
 from retriever.sim.events import _event_time
 from retriever.storage import Column, Storage
@@ -246,8 +246,20 @@ def _vectors(present: list) -> Any:
         return None                                   # values of several shapes
     if arr.ndim < 2:
         return None
+    if any(np.ma.isMaskedArray(value) for value in present):
+        # np.asarray discards element masks. Combine them independently of
+        # numeric type inference (including mixed bool/int checks below).
+        mask = np.stack([np.ma.getmaskarray(value) for value in present])
+        if mask.any():
+            arr = np.ma.array(arr, mask=mask)
     if arr.dtype.kind == "O":                         # object arrays among the values: the scalars they hold
-        types = set(map(type, arr.ravel().tolist()))
+        if np.ma.isMaskedArray(arr):
+            scalars = arr.compressed()
+            # A masked object may itself be unconvertible; do not cast it.
+            arr = np.ma.array(arr.filled(0), mask=arr.mask)
+        else:
+            scalars = arr.ravel()
+        types = set(map(type, scalars.tolist()))
         if types and types <= set(_BOOLS):
             return arr.astype(bool)
         if all(map(_is_number_type, types)):          # (lists inside an object array are not numbers)
@@ -302,17 +314,17 @@ def _item_array(rows: list) -> Any:
         values = _vectors(present)
     if values is not None:
         shape = values.shape[1:]
-        if values.dtype == bool:
-            data = np.zeros((n_t * n,) + shape, dtype=bool)
-            data[keep] = values
-            data = data.reshape((n_t, n) + shape)
-            if not missing.any():
-                return data
-            mask = np.broadcast_to(missing.reshape((n_t, n) + (1,) * len(shape)), data.shape).copy()
-            return np.ma.array(data, mask=mask)
-        data = np.full((n_t * n,) + shape, np.nan)
-        data[keep] = values
-        return _values(data.reshape((n_t, n) + shape))
+        data = np.zeros((n_t * n,) + shape, dtype=values.dtype)
+        data[keep] = np.ma.getdata(values)
+        if not missing.any() and not np.ma.isMaskedArray(values):
+            return _values(data.reshape((n_t, n) + shape))
+        mask = np.broadcast_to(missing.reshape((-1,) + (1,) * len(shape)), data.shape).copy()
+        if np.ma.isMaskedArray(values):
+            mask[keep] = np.ma.getmaskarray(values)
+        data = data.reshape((n_t, n) + shape)
+        if mask.any():
+            data = np.ma.array(data, mask=mask.reshape(data.shape))
+        return _values(data)
     data = np.empty((n_t, n), dtype=object)
     for k, row in enumerate(rows):
         for i, v in enumerate(row):
@@ -320,13 +332,22 @@ def _item_array(rows: list) -> Any:
     return data
 
 
+def _array_input(value: Any) -> Any:
+    """Use the CPU DLPack protocol when a producer has no NumPy array protocol."""
+    if (hasattr(value, "__dlpack__") and not hasattr(value, "__array__")
+            and not hasattr(value, "__array_interface__")):
+        return np.from_dlpack(value)
+    return value
+
+
 def _values(array: Any) -> Any:
-    """Series values: NaN in a float array becomes masked; a masked array keeps its mask."""
-    if isinstance(array, np.ma.MaskedArray):
-        return np.ma.masked_invalid(array) if array.dtype.kind == "f" else array
-    array = np.asarray(array)
-    if array.dtype.kind == "f" and np.isnan(array).any():
-        return np.ma.masked_invalid(array)
+    """Mask NaN elements and retain existing masks and infinities."""
+    if not np.ma.isMaskedArray(array):
+        array = np.asarray(_array_input(array))
+    if array.dtype.kind == "f":
+        nan = np.isnan(np.ma.getdata(array))
+        if nan.any():
+            return np.ma.masked_where(nan, array, copy=False)
     return array
 
 
@@ -357,9 +378,19 @@ def _row_indices(what: str, rows: Any, n_rows: int) -> Any:
     (``[True, 0]``, which ``np.asarray`` would turn into ``[1, 0]``), and a
     bool mask is not accepted.
     """
-    array = _real_array(what, rows, "row indices")     # before np.asarray turns True into 1
+    array = _real_values(what, rows, "row indices")     # before np.asarray turns True into 1
     if array.ndim != 1:
         raise ValueError(f"{what} must be a 1-D array of row indices")
+    if array.dtype.kind == "O":
+        # _real_values retains exact integers and Fractions when conversion
+        # to float would round them. Check before converting to an index.
+        for value in array:
+            try:
+                integer = int(value)
+            except (ValueError, OverflowError):
+                raise ValueError(f"{what} must be row indices, got a non-finite value") from None
+            if value != integer:
+                raise ValueError(f"{what} must be row indices, got a fractional value")
     if array.dtype.kind == "f" and array.size:
         if not np.all(np.isfinite(array)):
             raise ValueError(f"{what} must be row indices, got a non-finite value")
@@ -372,6 +403,7 @@ def _row_indices(what: str, rows: Any, n_rows: int) -> Any:
 
 def _sorted_sparse(path: str, entry: Sparse, n_rows: int) -> Sparse:
     """``entry`` with its rows sorted (values move with them); rows must be distinct indices below ``n_rows``."""
+    entry = Sparse(entry.rows, _array_input(entry.values))
     if len(entry.rows) != len(entry.values):
         raise ValueError(f"{path}: {len(entry.values)} values for {len(entry.rows)} rows")
     rows = _row_indices(f"{path}: Sparse rows", entry.rows, n_rows)
@@ -605,7 +637,7 @@ class Group:
 class Binding:
     """Simulator values as leaf streams on one evaluation schedule (see the module text).
 
-    ``times`` is the sorted row clock and ``series`` maps paths to entries.
+    ``times`` is the finite sorted row clock and ``series`` maps paths to entries.
     ``frame_rows`` are the rows that hold sparse values (default: the union of
     the :class:`Sparse` rows). ``unavailable`` lists kinds whose values this
     binding lacks. ``event_order`` gives, per
@@ -646,6 +678,8 @@ class Binding:
                  default_clock: str = "rows", tick_rate: Optional[float] = None,
                  keyless: Iterable[str] = ()) -> None:
         self.rows = _real_times("times", times)
+        if not np.isfinite(self.rows).all():
+            raise ValueError("binding row times must be finite")
         if not isinstance(sep, str) or not sep:
             raise ValueError("sep must be a non-empty string")
         self.sep = sep
@@ -691,7 +725,7 @@ class Binding:
                     try:
                         n_rows = len(entry)
                     except TypeError:
-                        arr = np.asarray(entry)
+                        arr = np.asarray(_array_input(entry))
                         if arr.ndim == 0:
                             raise ValueError(f"{path}: 0-D value is not a per-time series; wrap in Constant(...)"
                                              ) from None
@@ -704,7 +738,7 @@ class Binding:
             sparse = [np.asarray(e.rows) for e in self._series.values() if isinstance(e, Sparse)]
             frame_rows = np.unique(np.concatenate(sparse)) if sparse else None
         self.frame_rows = None if frame_rows is None else _row_indices("frame_rows", frame_rows, len(self.rows))
-        self.frames = None if self.frame_rows is None else self.rows[self.frame_rows]
+        self.frames = None if self.frame_rows is None else np.sort(self.rows[self.frame_rows])
         """Times of the rows that hold sparse values."""
         self.on = on if isinstance(on, str) else "times"
         self.schedule = self._schedule_times(on)
@@ -712,30 +746,23 @@ class Binding:
         self._clock = retriever.stream(np.zeros(len(self.schedule)), times=self.schedule, kind="behavior")
         self._signals: dict = {}
         self._sparse_leaves: dict = {}             # id -> leaf: the sparse leaves of this binding
-        self._sparse_frames: dict = {}             # id -> sorted float64 frame times of that leaf
+        self._sparse_rows: dict = {}               # id -> sorted recorded row indices of that leaf
         self._clocks: dict = {}
         self.default_clock = default_clock
-        self._event_order: dict = {}
-        if event_order is None:                    # dict order of the event paths, then list order
-            seq = 0
-            for path, count in counts.items():
-                self._event_order[path] = range(seq, seq + count)
-                seq += count
-        else:
-            self._event_order = _event_order(event_order, counts)
+        self._event_order = {} if event_order is None else _event_order(event_order, counts)
+        seq = 0
+        for path, count in counts.items():
+            self._event_order.setdefault(path, range(seq, seq + count))
+            seq += count
+        self._event_paths = {path: i for i, path in enumerate(counts)}
         for path, (items, (name, key)) in raw_events.items():
             if len(items) > 1:
-                ord_seq = self._event_order.get(path)
-                if ord_seq is None:
-                    keys = [(t, i) for i, (t, _) in enumerate(items)]
-                else:
-                    keys = [(t, int(ord_seq[i])) for i, (t, _) in enumerate(items)]
+                ord_seq = self._event_order[path]
+                keys = [(t, int(ord_seq[i])) for i, (t, _) in enumerate(items)]
                 if any(keys[i] > keys[i + 1] for i in range(len(keys) - 1)):
                     perm = sorted(range(len(items)), key=keys.__getitem__)
                     items = [items[i] for i in perm]
-                    if ord_seq is None:
-                        self._event_order[path] = perm
-                    elif isinstance(ord_seq, np.ndarray):
+                    if isinstance(ord_seq, np.ndarray):
                         self._event_order[path] = ord_seq[perm]
                     else:
                         self._event_order[path] = [ord_seq[i] for i in perm]
@@ -980,14 +1007,14 @@ class Binding:
                     continue
                 path = self._join("events", name, kind)
                 source.append(path)
-                order = self._event_order.get(path)
-                if order is None:
-                    order = range(len(entries))
-                elif isinstance(order, np.ndarray):
+                order = self._event_order[path]
+                if isinstance(order, np.ndarray):
                     order = order.tolist()            # Python ints: compared exactly across paths
-                log.extend((t, seq, LogEvent(name, kind, payload)) for (t, payload), seq in zip(entries, order))
-        log.sort(key=lambda e: (e[0], e[1]))
-        return EventLog([(t, event) for t, _, event in log], tuple(source))
+                path_rank = self._event_paths[path]
+                log.extend((t, seq, path_rank, LogEvent(name, kind, payload))
+                           for (t, payload), seq in zip(entries, order))
+        log.sort(key=lambda e: e[:3])
+        return EventLog([(t, event) for t, _, _, event in log], tuple(source))
 
     # Leaves ---------------------------------------------------------------------------------
 
@@ -1034,8 +1061,7 @@ class Binding:
     def _bind(self, entry: Any, path: str) -> Behavior:
         """The leaf of one series path; its expression records the path (``source``)."""
         if isinstance(entry, Sparse):
-            frames = self.rows[np.asarray(entry.rows, dtype=np.int64)]
-            return self._sparse_leaf(self._at_rows_of(entry, path), path, frames=frames)
+            return self._sparse_leaf(self._at_rows_of(entry, path), path, rows=entry.rows)
         if _is_constant(entry):
             value = entry.value if isinstance(entry, Constant) else entry
             return _sourced(retriever.stream(value, kind="behavior"), path)      # a constant: no schedule
@@ -1052,9 +1078,9 @@ class Binding:
             rows = [[None] * len(names) if not isinstance(d, dict) else
                     [_item_value(d, name, field, default) for name in names] for d in entry.values]
             sparse = Sparse(entry.rows, _item_array(rows))
-            frames = self.rows[np.asarray(sparse.rows, dtype=np.int64)]
-            return self._sparse_leaf(self._at_rows_of(sparse, path), path, frames=frames,
+            return self._sparse_leaf(self._at_rows_of(sparse, path), path, rows=sparse.rows,
                                      items=len(names), field=field)
+        entry = _array_input(entry)
         constant = _is_constant(entry)
         entries = [entry.value if isinstance(entry, Constant) else entry] if constant else entry
         rows = [[None] * len(names) if not isinstance(d, dict) else
@@ -1090,11 +1116,11 @@ class Binding:
 
         return Behavior(sample)
 
-    def _sparse_leaf(self, raw: Behavior, path: str, *, frames: Optional[np.ndarray] = None,
+    def _sparse_leaf(self, raw: Behavior, path: str, *, rows: Optional[np.ndarray] = None,
                      **extra: Any) -> Behavior:
         leaf = _sourced(raw.on(self._clock), path, sparse=True, **extra)
         self._sparse_leaves[id(leaf)] = leaf
-        self._sparse_frames[id(leaf)] = np.empty(0, dtype=np.float64) if frames is None else frames
+        self._sparse_rows[id(leaf)] = np.empty(0, dtype=np.int64) if rows is None else rows
         return leaf
 
     # Clocks -------------------------------------------------------------------------------------
@@ -1153,18 +1179,27 @@ class Binding:
         """``value`` frozen ``seconds`` after reset, and whether that time's tick of ``clock`` holds it.
 
         For a value read from sparse leaves (:meth:`reads_frames`), ``ready``
-        is False when the last tick at or before the cutoff lacks a frame on
-        any read sparse leaf (always False when reading an unavailable leaf).
+        is False before the first clock tick or when the sampled row at the
+        cutoff lacks an entry on any read sparse leaf (including an unavailable leaf).
         Otherwise ``ready`` is True. The origin is :attr:`reset_time` and the
         frequency is :attr:`tick_rate`. See
         :func:`retriever.sim.clock.frozen_after_reset`.
         """
         ticks = self.ticks(clock)
         leaf_ids = self._sparse_leaf_ids(value)
-        kept = None
-        if leaf_ids:
-            kept = self._sparse_frames[leaf_ids[0]]
-            for lid in leaf_ids[1:]:
-                kept = np.intersect1d(kept, self._sparse_frames[lid])
-        return frozen_after_reset(value, seconds, origin=self.reset_time, ticks=ticks, kept=kept,
-                                  hz=self.tick_rate)
+        options = dict(origin=self.reset_time, ticks=ticks, hz=self.tick_rate)
+        frozen = frozen_after_reset(value, seconds, **options)
+        if not leaf_ids:
+            return frozen
+        common = self._sparse_rows[leaf_ids[0]]
+        for lid in leaf_ids[1:]:
+            common = np.intersect1d(common, self._sparse_rows[lid], assume_unique=True)
+        recorded = np.zeros(len(self.rows), dtype=bool)
+        recorded[common] = True
+        # Sampling this row flag selects the same last row as _at_rows_of,
+        # including repeated times and cutoffs between two named clock ticks.
+        coverage = Behavior.sampled(self.rows, recorded, initial=False)
+        # No reference can be ready before its clock has started.
+        clock_started = Behavior.sampled(ticks, np.ones(len(ticks), dtype=bool), initial=False)
+        ready = frozen_after_reset(coverage & clock_started, seconds, **options)
+        return Reference(frozen.value, ready.value)
