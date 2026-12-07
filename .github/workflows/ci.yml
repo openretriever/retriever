@@ -9,8 +9,6 @@ on:
       - release/**
       - docs/starlight-nova-v1
   pull_request:
-    branches:
-      - main
 
 permissions:
   contents: read
