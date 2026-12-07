@@ -122,15 +122,14 @@ def _read_with_frozen_legacy_reader(path):
     return rows
 
 
-@pytest.mark.parametrize("shape, legacy_shape", [((2, 3, 3), (2, 3, 3)), ((0, 3), (0,))])
-def test_original_writer_file_reads_and_replays_with_current_reader(tmp_path, shape, legacy_shape):
+@pytest.mark.parametrize("shape", [(2, 3, 3), (0, 3)])
+def test_original_writer_file_reads_and_replays_with_current_reader(tmp_path, shape):
     pipe = Pipeline("legacy_session")
     source = LegacySource() @ Rate(hz=10)
     increment = Increment() @ Rate(hz=10)
     pipe.connect(source, increment, sync=Latest())
     path = tmp_path / "legacy.mcap"
     image = np.arange(int(np.prod(shape)), dtype=np.uint8).reshape(shape)
-    legacy_image = image.reshape(legacy_shape)
     samples = [
         (0.1, LegacySample(value=7, image=image)),
         (0.37, LegacySample(value=8, image=image)),
@@ -144,8 +143,8 @@ def test_original_writer_file_reads_and_replays_with_current_reader(tmp_path, sh
     assert [sample.value for _, sample in rows] == [7, 8]
     for _, sample in rows:
         assert sample.image.dtype == image.dtype
-        assert sample.image.shape == legacy_shape
-        np.testing.assert_array_equal(sample.image, legacy_image)
+        assert sample.image.shape == shape
+        np.testing.assert_array_equal(sample.image, image)
 
     pipe.replay(source, path=path)
     try:
@@ -153,7 +152,8 @@ def test_original_writer_file_reads_and_replays_with_current_reader(tmp_path, sh
             result = pipe.step(now=now)
             output = result.outputs[pipe.get_node_id(increment)]
             assert output.value == 107 + index
-            np.testing.assert_array_equal(output.image, legacy_image)
+            assert output.image.shape == shape
+            np.testing.assert_array_equal(output.image, image)
     finally:
         pipe.close_stepper()
 
