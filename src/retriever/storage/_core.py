@@ -16,8 +16,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
-from retriever.flow import _behavior_values as _bv
-from retriever.flow._behavior_values import arrow_module, np_module
+from retriever._internal.optional import arrow_module, np_module, np_or_none
+from retriever._internal.sample_values import merge_initial, out, sampled_meta, uniform_meta
 from retriever.flow.types import Behavior, EventStream, Stream, StreamExpr, TimedBuffer
 
 from retriever.storage import _arrow
@@ -224,17 +224,17 @@ def _numpy_meta(values: Any) -> ColumnMeta:
 
 def _python_meta(values: Sequence[Any]) -> ColumnMeta:
     nullable = any(v is None for v in values)
-    np = _bv._np_or_none()
+    np = np_or_none()
     if np is None:
         return ColumnMeta(None, None, nullable)
-    dtype, shape = _bv.sampled_meta(list(values))
+    dtype, shape = sampled_meta(list(values))
     if shape:
         nullable = any(_has_none(v) for v in values)
     if dtype is None and shape and nullable:
         # Fixed-shape lists with element masks can still have one numeric leaf type.
         leaves = (item for row in values if row is not None
                   for item in np.asarray(row, dtype=object).flat)
-        dtype, _ = _bv.uniform_meta(leaves)
+        dtype, _ = uniform_meta(leaves)
     return ColumnMeta(dtype, shape, nullable)
 
 
@@ -545,7 +545,7 @@ class Storage:
                 raise ValueError(f"column {name!r} has {len(values)} rows, times has {len(t)}")
             base[name] = values
         meta = {name: _python_meta(vals) for name, vals in base.items()}
-        np = _bv._np_or_none()
+        np = np_or_none()
         meta[time] = ColumnMeta(np.dtype(float) if np is not None else None, (), False)
         store = cls(backend="python", base=base, meta=meta, time=time, length=len(t), metadata=metadata)
         return store if chosen == "python" else store._convert(chosen)
@@ -982,7 +982,7 @@ class Storage:
         # Object samples carry storage dimensions for round trips, but do not
         # declare a numeric element type or sample shape on a Behavior.
         dtype, shape = (None, None) if meta.dtype == object else (meta.dtype, meta.shape)
-        dtype, shape = _bv.merge_initial(dtype, shape, initial)
+        dtype, shape = merge_initial(dtype, shape, initial)
         expr = b.expr
         assert expr is not None  # Behavior.sampled records its StreamExpr
         params = dict(expr.params)
@@ -1096,15 +1096,15 @@ class EventTable(EventStream[Any]):
 
         def build() -> TimedBuffer[Any]:
             times = storage.times
-            if storage.backend == "python" and not key and (col.dtype is None or _bv._np_or_none() is None):
+            if storage.backend == "python" and not key and (col.dtype is None or np_or_none() is None):
                 vals = [None if isinstance(v, float) and math.isnan(v) else v for v in col.tolist()]
                 return TimedBuffer(list(zip(times, vals)))
             values = _missing_as_masked(col.numpy())
             np = np_module()
             if values.dtype == object:
-                vals = [_bv.out(v) if isinstance(v, np.ndarray) else v for v in values]
+                vals = [out(v) if isinstance(v, np.ndarray) else v for v in values]
             else:
-                vals = [_bv.out(v) for v in values]
+                vals = [out(v) for v in values]
             return TimedBuffer(list(zip(np.asarray(times).tolist(), vals)))
 
         expr = StreamExpr(EVENTS_OP, (), MappingProxyType(_source_params(name, key)),

@@ -93,10 +93,6 @@ jobs:
       - name: Storage and logic tests
         run: >-
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -rs
-          tests/core/test_storage_imports_rt.py
-          tests/core/test_storage_arrow_rt.py
-          tests/core/test_storage_review_rt.py
-          tests/core/test_storage_npz_names_rt.py
-          tests/core/test_storage_sources_rt.py
+          tests/storage/
           tests/core/test_behavior_nan_logic_rt.py
           tests/core/test_behavior_sampled_rt.py
