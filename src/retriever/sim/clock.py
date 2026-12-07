@@ -288,7 +288,8 @@ def _real_values(name: str, values: Any, noun: str = "real numbers", floats: Opt
     bool raises ``ValueError``, also one nested at any depth in a list, which
     ``np.asarray([True, 2.0])`` would turn into ``1.0``: the item types are
     read first. So do complex numbers, datetimes, timedeltas, strings and
-    other objects. ``floats``: see :func:`_list_reals`.
+    other objects. Masked entries are invalid coordinates.
+    ``floats``: see :func:`_list_reals`.
     """
     if not isinstance(values, np.ndarray):
         if (isinstance(values, Sequence) and not isinstance(values, (list, tuple, str, bytes))
@@ -301,12 +302,16 @@ def _real_values(name: str, values: Any, noun: str = "real numbers", floats: Opt
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"{name} must be {noun}") from None
     kind = values.dtype.kind
-    if kind == "O":
-        return _list_reals(name, values.ravel().tolist(), noun, values.shape, floats)
     if kind == "b":
         raise ValueError(f"{name} must be {noun}, got a bool")
-    if kind not in "iuf":
+    if kind not in "iufO":
         raise ValueError(f"{name} must be {noun}, got {values.dtype} values")
+    if np.ma.isMaskedArray(values):
+        if np.ma.is_masked(values):
+            raise ValueError(f"{name} must be {noun}, got a masked value")
+        values = np.asarray(values)
+    if kind == "O":
+        return _list_reals(name, values.ravel().tolist(), noun, values.shape, floats)
     return values
 
 
