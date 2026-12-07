@@ -270,8 +270,9 @@ class Synchronized(Trigger):
     The multiprocessing and Dora schedulers require exact timestamp equality.
     They currently store but do not apply ``tolerance`` when matching records.
     Matched timestamps execute at most once, in increasing order; records at or
-    before the last execution are skipped. Multiprocessing also skips timestamps
-    at or below zero, while Dora accepts them. The in-process backend and manual
+    before the last execution are skipped. The first matching finite timestamp may
+    be negative, zero, or positive in both backends. Non-finite timestamps are not
+    eligible synchronization candidates. The in-process backend and manual
     stepping use trigger arrival checks instead of this timestamp barrier.
     """
     tolerance: float

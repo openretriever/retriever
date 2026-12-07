@@ -4,6 +4,7 @@ MPScheduler - Scheduler implementation for multiprocessing backend.
 Sleep-based timing for Rate, connection.wait() for Trigger/Hybrid.
 """
 
+import math
 import time
 from typing import Dict
 from multiprocessing.connection import wait as connection_wait
@@ -179,13 +180,10 @@ class MPScheduler(Scheduler):
             
         # Found common timestamps. Peeking does not consume, so track the last
         # executed timestamp in next_tick to avoid re-executing the same one.
-        sorted_ts = sorted(candidates)
-
-        if self.next_tick is None:
-            self.next_tick = 0.0
+        sorted_ts = sorted(ts for ts in candidates if math.isfinite(ts))
 
         for ts in sorted_ts:
-            if ts > self.next_tick:
+            if self.next_tick is None or ts > self.next_tick:
                 self.next_tick = ts
                 return ScheduleResult(
                     should_execute=True,
