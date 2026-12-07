@@ -216,3 +216,62 @@ from retriever.storage import (
 - `EventTable`: lazy columnar `EventStream` backing `Storage.events(name)` with zero-copy `.between(t0, t1)`.
 - `sources(stream) -> tuple[str, ...]`: walks `StreamExpr` operands and parameter streams to list read source names.
 - Backends: `"arrow"` (requires `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"`, and `"python"` (no numpy/pyarrow required); selected via `backend=` or `RETRIEVER_STORAGE_BACKEND`.
+
+---
+
+## 10) Simulator stream bindings & helpers (`retriever.sim`)
+
+Requires `numpy` at import time (zero simulator runtime dependencies in `retriever-core`).
+
+Import path:
+
+```py
+from retriever.sim import (
+    Binding,
+    Constant,
+    EventLog,
+    Group,
+    InputNotAvailable,
+    LogEvent,
+    Reference,
+    Sparse,
+    UnknownName,
+    ang,
+    elapsed,
+    frozen_after_reset,
+    lin,
+    pos,
+    previous_sample,
+    quat,
+    rate_ticks,
+    reference,
+    sources,
+)
+from retriever.sim.events import (
+    ABSENT,
+    AGREE,
+    BLOCKED,
+    DIFFER,
+    FAIL,
+    MISSING_DERIVED,
+    MISSING_REFERENCE,
+    KindSummary,
+    Pair,
+    Rule,
+    align,
+    overall,
+    pair_events,
+    payload_diff,
+    summarize,
+)
+```
+
+- `Binding(times, series, on="rows", *, frame_rows=None, unavailable=(), event_order=None, reset_time=None, sep="/", default_clock="rows", tick_rate=None, keyless=())`: binds simulator series or `Storage` columns (`Binding.from_series`, `Binding.from_storage`) to named `Behavior` and `EventLog` leaves (`device`, `object`, `body`, `group`, `joint`, `contact`, `observer`, `value`), with `clock(*, period, ...)`, `events(*, devices=None, kinds=None, optional=False)`, `has_device`, `add_clock`, `ticks`, `reference(*, after, ...)`, `previous_sample`, `frozen_after_reset`, `at_reset`, `scheduled`, and `reads_frames`.
+- `Group`: accessor view returned by `sim.device(...)`, `sim.body(...)`, etc., exposing `.keys`, `[key]` / `.key`, `items(key, names, field=None, default=None)`, and time-sorted `events(kind, optional=False) -> EventLog`.
+- `EventLog`: `TimedBuffer` subclass carrying `.source`. Its merged log item type is `LogEvent` (distinct from the sync adapter `retriever.Events`).
+- `Sparse(rows, values)` / `Constant(value)` / `UnknownName` / `InputNotAvailable` / `reads_sparse` (`retriever.sim.binding`).
+- `pos`, `quat`, `lin`, `ang`: slice pose 7-vectors `(px, py, pz, qx, qy, qz, qw)` and velocity 6-vectors `(vx, vy, vz, wx, wy, wz)`.
+- `retriever.sim.clock`: `Reference(value, ready)`, `rate_ticks(times, *, period, tol=None, after=None, on=None)`, `elapsed(ticks, origin=0.0, *, hz=None)`, `reference(value, ticks, *, after, origin=0.0, eps=0.0, hz=None)`, `previous_sample(value, ticks)`, `frozen_after_reset(value, seconds, *, origin=0.0, ticks=None, kept=None, hz=None)`.
+- `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
+
+Guide: `docs/guide_sim.md`.

@@ -57,6 +57,7 @@ nav:
       - Flow: guide_flow.md
       - Temporal Model: guide_temporal.md
       - Streams as Values: guide_streams.md
+      - Connecting to Simulators: guide_sim.md
       - Runtime: guide_runtime.md
       - Debugging and Replay: guides/debugging.md
       - Execution: guide_execution.md

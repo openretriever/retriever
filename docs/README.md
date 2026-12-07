@@ -24,6 +24,8 @@ If you only read one operational page, read `docs/handbook.md`.
 
 - `docs/getting_started/install.md` — Pixi, pip/uv, dora CLI notes, and troubleshooting.
 - `docs/guide_flow.md` — `@io`, `Flow`, clocks, sync policies, and `Pipeline` wiring.
+- `docs/guide_streams.md` — `Stream`, `Behavior`, `EventStream`, missing/NaN rules, `step_program`, and `retriever.storage`.
+- `docs/guide_sim.md` — connecting Retriever to simulators via `retriever.sim.Binding` and `StepProgram`.
 - `docs/guide_runtime.md` — validation, IR, execution graph, and backend execution.
 - `docs/architecture.md` — supported runtime architecture and boundary decisions.
 - `docs/guides/debugging.md` — `Pipeline.step(...)`, replay, and backend debugging.
