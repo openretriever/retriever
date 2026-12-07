@@ -657,6 +657,8 @@ class Binding:
 
     A :class:`Sparse` entry may list its rows in any order; they are sorted
     with their values. Its rows must be distinct indices of ``times``.
+    A dense :class:`~retriever.storage.Column` must have the same row times
+    as ``times``. Its values are read only when the column is bound.
 
     A row index (in ``frame_rows`` or :class:`Sparse` rows) is an integer, or
     a finite float that is exactly integral, in ``[0, len(times))``. A
@@ -695,6 +697,7 @@ class Binding:
         self._tree: dict = {}
         counts: dict = {}                          # event path -> its number of events
         raw_events: dict = {}                      # event path -> (parsed pairs, (name, key))
+        checked_column_axes: set[int] = set()
         for path, entry in list(self._series.items()):
             kind, name, key = self._split(path)
             keys = self._tree.get(kind, {}).get(name, {})
@@ -733,6 +736,15 @@ class Binding:
                         n_rows = len(arr)
                     if n_rows != len(self.rows):
                         raise ValueError(f"{path}: leading length {n_rows}, expected {len(self.rows)} (one per time)")
+                if isinstance(entry, Column):
+                    storage = entry._storage
+                    if storage.time_name is None:
+                        raise ValueError(f"{path}: a Column must have row times")
+                    axis = storage.times
+                    if id(axis) not in checked_column_axes:
+                        if axis is not times and not np.array_equal(axis, self.rows):
+                            raise ValueError(f"{path}: Column row times must match the binding row times")
+                        checked_column_axes.add(id(axis))
                 self._tree.setdefault(kind, {}).setdefault(name, {})[key] = entry
         if frame_rows is None:
             sparse = [np.asarray(e.rows) for e in self._series.values() if isinstance(e, Sparse)]
