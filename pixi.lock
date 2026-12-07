@@ -9481,6 +9481,8 @@ packages:
   - mcap>=1.0.0 ; extra == 'recording'
   - numpy ; extra == 'recording'
   - rerun-sdk>=0.38,<0.46 ; extra == 'recording'
+  - pyarrow>=18 ; extra == 'arrow'
+  - numpy ; extra == 'arrow'
   - mcp>=1.25.0,<2 ; extra == 'mcp'
   - mkdocs>=1.6 ; extra == 'docs'
   - mkdocs-material>=9.5 ; extra == 'docs'

@@ -4,8 +4,8 @@ Execution-step I/O pipeline for flow execution.
 This module operates on discrete-time per-port event streams (timestamped buffers)
 provided by `Subscriber.get_all()`.
 
-`Signal` is *not* itself an event stream: it is a small helper used by executors to
-perform one execution step:
+`IOStep` is *not* itself a `Stream` (neither an `EventStream` nor a `Behavior`): it is
+a small helper used by executors to perform one execution step:
   sample → transform → publish
 
 Uses Publisher/Subscriber protocols for backend abstraction.

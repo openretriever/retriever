@@ -14,16 +14,19 @@ Main entry point:
 Components:
 - runtime: High-level execution API (execute_ir)
 - backend: Pluggable execution backends (multiprocessing, dora)
-- executor: Per-node process execution logic
-- signal: FRP-style data pipeline (sample → transform → publish)
-- loader: IR deserialization utilities
+- stepper: In-process stepping and debugging (PipelineStepper)
+- step: Per-step I/O helper (IOStep: sample → transform → publish)
+- buffer_engine: Timestamped channel buffer engine
+- fused: Fused subgraph flow wrapper
+- lifecycle: Runtime initialization helpers
 """
 
 from retriever.rt.runtime import execute_ir
-from retriever.flow.types import Behavior, EventStream
+from retriever.flow.types import Behavior, EventStream, Stream
 
 __all__ = [
     "execute_ir",
+    "Stream",
     "Behavior",
     "EventStream",
 ]

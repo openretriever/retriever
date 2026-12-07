@@ -145,3 +145,74 @@ Use `build_ir(...)` as the explicit execution-adjacent registry surface.
 surface taught in these docs.
 
 See: `docs/architecture.md` (“Registry + plugins”).
+
+---
+
+## 7) Streams as values (`retriever`, `retriever.rt`, `retriever.flow.types`)
+
+Import paths:
+
+```py
+from retriever import Behavior, EventStream, Stream, behavior, event_stream, stream
+from retriever.rt import Behavior, EventStream, Stream
+from retriever.flow.types import StreamExpr, TimedBuffer
+```
+
+- `stream(value, *, times=None, initial=None, kind="auto", dtype=None, shape=None)`, `behavior(...)`, and `event_stream(...)`: constructors for `Behavior` and `EventStream` with static `dtype` / `shape` metadata.
+- `Behavior` supports pointwise arithmetic/comparison/three-valued boolean operators, indexing/masking, reductions (`all`, `any`, `sum`, `max`, `min`, `mean`, `norm`), `between`, `clip`, `maximum`, `minimum`, `stack`, `single`, `is_set`, `is_missing`, `default`, sampling schedules (`.on(...)`), `scan`, memory folds (`prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min`, `latch`, `accumulated_when`, `held_time`, `held_for`, `rising`), and `apply` (which records a `StreamExpr` and treats `NaN` as missing; `Behavior.map` passes raw values including `NaN` and returns an opaque node).
+- **Breaking behavior:** `Behavior` `==`/`!=`/`<`/`<=`/`>`/`>=` build stream expressions rather than `bool`; `Behavior` hashes by object identity; `bool(b)` and `iter(b)` raise `TypeError` on `Behavior`, and `bool(ev)` raises `TypeError` on a lazy `EventStream` (use `ev.events()`).
+
+Guide: `docs/guide_streams.md`.
+
+---
+
+## 8) Per-step stream evaluation (`retriever.flow.step_program`)
+
+Import path:
+
+```py
+from retriever.flow.step_program import (
+    Masked,
+    StepCompileError,
+    StepFlow,
+    StepInput,
+    StepOutput,
+    StepProgram,
+    StepState,
+    step_program,
+)
+```
+
+- `step_program(outputs, inputs=None, *, schedule="own") -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`).
+- `StepCompileError` (subclass of `TypeError`): raised when a node cannot be compiled (for example an opaque node not in `inputs=`, missing schedule on a memory node, non-constant `default` fill, `frozen_after` depending on `Behavior.time()`, or an expression-graph cycle).
+- `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`).
+- `Masked(data, known)`: explicit masked value passed into `StepProgram.step(...)`.
+
+---
+
+## 9) Columnar storage (`retriever.storage`)
+
+Import path:
+
+```py
+from retriever.storage import (
+    ARROW_INSTALL_HINT,
+    BACKENDS,
+    BACKEND_ENV,
+    Column,
+    ColumnMeta,
+    EventTable,
+    Storage,
+    column_to_numpy,
+    numpy_to_column,
+    recorded_run_metadata,
+    resolve_backend,
+    sources,
+)
+```
+
+- `Storage`: immutable columns sharing one sorted time axis (`Storage.open`, `from_numpy`, `from_pylists`, `from_arrow`, `save`, `share`, zero-copy views `select`, `rows`, `between`, plus `.behavior(name)` and `.events(name)`).
+- `Column` / `ColumnMeta`: per-column view supporting sample-axis indexing (`col[..., :3]`), `.numpy()`, `.arrow()`, `.tolist()`, `.row_mask()`, `__dlpack__`, `.behavior()`, and `.events()`.
+- `EventTable`: lazy columnar `EventStream` backing `Storage.events(name)` with zero-copy `.between(t0, t1)`.
+- `sources(stream) -> tuple[str, ...]`: walks `StreamExpr` operands and parameter streams to list read source names.
+- Backends: `"arrow"` (requires `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"`, and `"python"` (no numpy/pyarrow required); selected via `backend=` or `RETRIEVER_STORAGE_BACKEND`.
