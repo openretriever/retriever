@@ -197,6 +197,8 @@ retriever run incident-replay   # replay a captured incident and diff the diagno
 
 Record with `pipe.record(...)` (in-process) to MCAP or RRD; replay drives the same graph from the recording instead of live inputs. See [Debug and Visualize](/tutorials/debug-and-visualize/) for the full record/replay walkthrough.
 
+To preserve bytes, tuples and array shapes in MCAP, use `RecordConfig(path="session.mcap", mcap_lossless=True)` or `MCAPWriter("session.mcap", lossless=True)`. The opt-in format requires string keys in mappings and a reader that supports it.
+
 
 By default, `pipe.replay(source, path="session.mcap")` emits one recorded output
 per tick and ignores its recorded time. Use `timestamped=True` to honor recorded
