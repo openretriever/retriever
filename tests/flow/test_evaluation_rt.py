@@ -1,5 +1,6 @@
-import numpy as np
 import pytest
+
+np = pytest.importorskip("numpy")
 
 from retriever.flow.evaluation import evaluate, graph, step_parity
 from retriever.flow.types import Behavior
