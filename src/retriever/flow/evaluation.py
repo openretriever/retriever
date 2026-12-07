@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any, Literal, NamedTuple
 
+from retriever.flow._behavior_values import EventTimes, FixedTimes, SampleTimes
 from retriever.flow._stream_walk import stream_children, walk_streams
 from retriever.flow.step_program import StepCompileError, step_program
 from retriever.flow.types import Behavior, Stream
@@ -55,7 +56,7 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
 
     Slots are operand indices or parameter names. Opaque nodes include
     streams without a recorded expression and operations with host functions
-    whose dependencies are only partially known.
+    or schedules whose dependencies are only partially known.
     """
     streams = tuple(walk_streams(outputs.values()))
     ids = {id(stream): i for i, stream in enumerate(streams)}
@@ -67,10 +68,12 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
         shape = getattr(stream, "shape", None)
         params = {} if expr is None else expr.params
         source = params.get("source")
+        schedule = getattr(stream, "schedule", None)
+        host_schedule = callable(schedule) and not isinstance(schedule, (EventTimes, FixedTimes, SampleTimes))
         nodes.append(StreamNode(i, expr.op if expr is not None else "opaque",
                                 None if dtype is None else str(dtype), shape,
                                 source if isinstance(source, str) else None,
-                                expr is None or callable(params.get("fn"))))
+                                expr is None or callable(params.get("fn")) or host_schedule))
         edges.extend(StreamEdge(ids[id(child)], i, slot) for slot, child in stream_children(stream))
     return StreamGraph({name: ids[id(stream)] for name, stream in outputs.items()}, tuple(nodes), tuple(edges))
 

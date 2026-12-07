@@ -347,7 +347,9 @@ def _values(array: Any) -> Any:
     if array.dtype.kind == "f":
         nan = np.isnan(np.ma.getdata(array))
         if nan.any():
-            return np.ma.masked_where(nan, array, copy=False)
+            # Combine in the new mask, not in the caller's masked array.
+            np.logical_or(nan, np.ma.getmask(array), out=nan)
+            return np.ma.array(np.ma.getdata(array), mask=nan, copy=False)
     return array
 
 

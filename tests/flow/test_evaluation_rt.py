@@ -96,3 +96,13 @@ def test_graph_includes_event_clock_without_sampling_it():
         assert [edge.operand_id for edge in edges] == [result.roots["clock"]]
     assert set(sources(scheduled)) == {"reading", "tick"}
     assert sources(borrowed) == sources(opaque) == ("tick",)
+
+
+def test_graph_marks_opaque_host_schedules_without_calling_them():
+    def host_clock():
+        pytest.fail("graph must not call a host schedule")
+
+    value = Behavior.constant(1)
+    found = graph({"host": value.on(host_clock), "fixed": value.on([0, 1])})
+    assert found.nodes[found.roots["host"]].opaque
+    assert not found.nodes[found.roots["fixed"]].opaque
