@@ -2,6 +2,8 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
+pytest.importorskip("numpy")
+
 from retriever.sim.source import ResetPatch, SimEffects, SimSample, SimSource
 
 
