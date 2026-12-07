@@ -231,6 +231,12 @@ _MISSING = object()   # a field that a payload does not have (shown as ABSENT)
 
 def _field(payload: Any, name: str) -> Any:
     value = payload
+    if not isinstance(value, Mapping):
+        # The binding depends on this module for timestamp validation.
+        from retriever.sim.binding import LogEvent
+
+        if isinstance(value, LogEvent):
+            value = value.payload
     for part in name.split("."):
         try:
             if isinstance(value, Mapping) and part in value:
@@ -1291,6 +1297,7 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
     """The compared fields that differ: ``{field: [reference value, derived value]}``.
 
     A field one side does not have shows as :data:`ABSENT` and always differs.
+    In a merged event entry, field paths start at the entry's payload.
     Two values are compared by kind, and values of two kinds never agree:
 
     - Bools (Python or numpy) equal only the same bool, never a number.
@@ -1367,6 +1374,8 @@ def _payload_same(a: Any, b: Any, tol: _Tol) -> bool:
 def pair_events(reference: EventList, derived: EventList, rule: Rule = Rule(), kind: str = "") -> list[Pair]:
     """Pair events in timestamp order. Fraction and extended-precision timestamps keep exact seconds in the pair and its delta."""
     ref, der = _events(reference), _events(derived)
+    latency = _finite_float(rule.latency, "Rule.latency")
+    window = _finite_float(rule.tol, "Rule.tol") + _finite_float(rule.eps, "Rule.eps")
     pairs = []
     for k in range(max(len(ref), len(der))):
         if k >= len(der):
@@ -1383,7 +1392,7 @@ def pair_events(reference: EventList, derived: EventList, rule: Rule = Rule(), k
             on_time = abs(dt - _exact_seconds(rule.latency)) <= _exact_seconds(rule.tol) + _exact_seconds(rule.eps)
         else:
             dt = dtime - rt
-            on_time = abs(dt - rule.latency) <= rule.tol + rule.eps
+            on_time = abs(dt - latency) <= window
         diff = payload_diff(rp, dp, rule.fields, rule.field_tol)
         pairs.append(Pair(kind, k, rt, dtime, dt, AGREE if on_time and not diff else DIFFER, diff, rp, dp))
     return pairs
