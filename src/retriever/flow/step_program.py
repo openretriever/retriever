@@ -19,9 +19,10 @@ Values. Inside the program a value is a pair of arrays, ``data`` and ``known`` (
 shape), the form a device backend uses; a missing scalar has ``known == False``. NaN is missing:
 a NaN input element is read as ``known == False``, and so is a NaN that an operation computes.
 Outputs are returned in the public form of ``Behavior.at(t)`` (``None``, a Python scalar, a
-``numpy`` array, or a ``numpy.ma.MaskedArray``), so ``out[name]`` equals ``output.at(t)`` of
+``numpy`` array, or a ``numpy.ma.MaskedArray``) by default, so ``out[name]`` equals ``output.at(t)`` of
 the offline graph at every step time (the parity tests check this), except that a computed NaN
 is reported as missing (``None`` or a masked element).
+The optional Torch backend returns tensor data and masks instead (see :func:`step_program`).
 
 Inputs. ``inputs`` maps names to the Behaviors that are filled from outside (``None`` takes every
 ``Behavior.sampled`` and ``Behavior.hold`` source under the outputs). The caller passes one
@@ -85,7 +86,7 @@ import bisect
 import math
 import operator
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever._internal import sample_values as _samples
 from retriever._internal.optional import np_module
@@ -93,6 +94,10 @@ from retriever.flow import _behavior_values as _bv
 from retriever.flow.base import Flow
 from retriever.flow.io import io
 from retriever.flow.types import Behavior, EventStream, Stream, _meta
+
+if TYPE_CHECKING:
+    from torch import device as TorchDevice
+    from retriever.flow.backend_torch import TorchBackend
 
 __all__ = ["Masked", "StepCompileError", "StepFlow", "StepInput", "StepOutput", "StepProgram", "StepState",
            "step_program"]
@@ -736,9 +741,21 @@ def _describe(stream: Any) -> str:
 class StepProgram:
     """A compiled step program. Make one with :func:`step_program`."""
 
-    def __init__(self, outputs: Any, inputs: Any = None, *, schedule: str = "own"):
+    def __init__(self, outputs: Any, inputs: Any = None, *, schedule: str = "own",
+                 backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None):
         if schedule not in ("own", "tick"):
             raise ValueError(f'step_program: schedule must be "own" or "tick" (got {schedule!r})')
+        self._torch: TorchBackend | None = None
+        self._tensor_ops: frozenset[str] = frozenset()
+        if backend == "torch":
+            from retriever.flow.backend_torch import FOLDS, POINTWISE, TorchBackend
+
+            self._torch = TorchBackend(device)
+            self._tensor_ops = FOLDS | POINTWISE | {"constant", "time"}
+        elif backend != "numpy":
+            raise ValueError(f'step_program: backend must be "numpy" or "torch" (got {backend!r})')
+        elif device is not None:
+            raise ValueError('step_program: device= requires backend="torch"')
         self._schedule_mode = schedule
         self._out_kind, self._out_names, out_streams = _outputs(outputs)
         self._auto_inputs = inputs is None
@@ -847,6 +864,8 @@ class StepProgram:
             return
         e = s.expr
         op = e.op
+        if self._torch is not None and op not in self._tensor_ops:
+            raise StepCompileError(f'step_program: backend="torch" does not support {op!r} at {path}')
         args = tuple(self._ids[id(o)] for o in e.operands)
         node = _Node(idx, op, s, args, path)
         self._nodes.append(node)
@@ -862,11 +881,12 @@ class StepProgram:
                 f"step_program: {_describe(s)} at {path} is a data source; list it in inputs= "
                 "(or pass inputs=None to take every sampled and held source)")
         if op in _POINTWISE:
-            if all(a in self._consts for a in args) and op != "time":
+            if self._torch is None and all(a in self._consts for a in args):
                 # A constant subgraph: evaluate it once.
                 self._consts[idx] = _ingest(s.at(0.0))
                 return
-            self._compile_pointwise(node)
+            if self._torch is None:
+                self._compile_pointwise(node)
             return
         if op == _FROZEN:
             if self._reads_time(node):
@@ -1045,15 +1065,26 @@ class StepProgram:
                 f"step_program: times must increase strictly; got {t!r} after {state.t!r}. "
                 "Replay collapses repeated times, keeping the last row (StepProgram.replay)."
             )
-        values: List[Any] = [None] * len(self._nodes)
-        for idx, v in self._consts.items():
-            values[idx] = v
+        inputs = {}
         for name, idx in self._input_nodes.items():
             if idx < 0:
                 continue                                # declared, but no output reads it
             if name not in columns:
                 raise KeyError(f"step_program: no column for input {name!r} at t={t!r}")
-            values[idx] = _ingest(columns[name])
+            inputs[name] = columns[name]
+        values: List[Any] = [None] * len(self._nodes)
+        tensor = self._torch
+        device = None
+        if tensor is not None:
+            previous = next((slot[0].device for slot in state.slots if slot is not _START), None)
+            inputs, device = tensor.prepare(inputs, previous)
+            for idx, v in self._consts.items():
+                values[idx] = tensor.ingest(Masked(v.d, v.k) if v.p else None, device)
+        else:
+            for idx, v in self._consts.items():
+                values[idx] = v
+        for name, value in inputs.items():
+            values[self._input_nodes[name]] = (tensor.ingest(value, device) if tensor is not None else _ingest(value))
         slots = list(state.slots)
         fired: Dict[int, bool] = {}
         tick_mode = self._schedule_mode == "tick"
@@ -1067,11 +1098,15 @@ class StepProgram:
             op = node.op
             args = [values[a] for a in node.args]
             if op == "time":
-                np = _np()
-                values[i] = _V(np.asarray(t), np.asarray(True), True)
+                if tensor is not None:
+                    values[i] = tensor.ingest(t, device)
+                else:
+                    np = _np()
+                    values[i] = _V(np.asarray(t), np.asarray(True), True)
                 continue
             if node.slot is None:
-                values[i] = _nan_rule(node.run(t, args))
+                values[i] = (tensor.pointwise(op, args, node.params.get("axis")) if tensor is not None
+                             else _nan_rule(node.run(t, args)))
                 continue
             if op == _FROZEN:
                 v, slots[node.slot] = _frozen_after(node, t, args[0], slots[node.slot],
@@ -1088,9 +1123,24 @@ class StepProgram:
                 fire = fired[g] = True
             else:
                 fire = fired[g] = self._groups[g].fires(t, values)
-            v, slots[node.slot] = _FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
+            if tensor is not None:
+                slot = slots[node.slot]
+                if fire:
+                    since, v = tensor.hold_step(
+                        args[0], t, None if slot is _START else slot[0], duration=node.params.get("d"),
+                        eps=node.params.get("eps", 0.0), shape=node.stream.shape)
+                    slots[node.slot] = (since, v)
+                elif slot is _START:
+                    v = tensor.ingest(None, device)
+                else:
+                    v = tensor.ingest(slot[1], device)
+            else:
+                v, slots[node.slot] = _FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
             values[i] = v
-        out = [_public_out(values[i]) for i in self._out_index]
+        if tensor is not None:
+            out = [Masked(values[i].data.clone(), values[i].known.clone()) for i in self._out_index]
+        else:
+            out = [_public_out(values[i]) for i in self._out_index]
         new_state = StepState(t, tuple(slots))
         if self._out_kind == "single":
             return new_state, out[0]
@@ -1413,7 +1463,8 @@ _FOLD_KERNELS: Dict[str, Callable[..., Tuple[_V, Any]]] = {
 }
 
 
-def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own") -> StepProgram:
+def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
+                 backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None) -> StepProgram:
     """Compile a Stream graph into a pure per-step program (see the module text).
 
     ``outputs`` is a Behavior (or a ``rising()`` EventStream), a sequence or a mapping of them;
@@ -1421,8 +1472,17 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own") -> 
     caller fills at each step (``None``: every ``Behavior.sampled`` and ``Behavior.hold`` source).
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
+
+    ``backend="torch"`` supports constants, time, comparisons (using PyTorch dtype promotion),
+    boolean logic, ``all`` and ``any``,
+    missingness checks, ``on``, ``held_time`` and ``held_for``. Other nodes raise
+    :class:`StepCompileError`. Inputs can also be tensors or DLPack producers. Outputs are
+    ``Masked(data, known)`` with tensors, including for scalars, so reading an output does not
+    require transferring it to the host. ``device=None`` uses the input tensors' device, then
+    the hold state device, then CPU. Pass ``device=`` to pin the program to one device.
+    Hold kernels require float64 support on that device.
     """
-    return StepProgram(outputs, inputs, schedule=schedule)
+    return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device)
 
 
 # ---------------------------------------------------------------------------
