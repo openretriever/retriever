@@ -237,3 +237,47 @@ def test_torch_unbatched_hold_does_not_reuse_state_after_shape_change(tensor_dev
     assert_same_value(out, [False, False, False], device)
     _, out = program.step(state, 1.0, {"gate": later})
     assert_same_value(out, [True, True, True], device)
+
+
+@pytest.mark.parametrize("id_kind", ["tensor", "numpy"])
+def test_torch_batch_refill_normalizes_row_ids(tensor_device, id_kind):
+    torch, device = tensor_device
+    gate = Behavior.sampled([0.0], [True])
+    p = step_program(gate.held_time(), inputs={"gate": gate}, schedule="tick", backend="torch")
+    ids = (lambda values: torch.tensor(values, dtype=torch.int64, device=device)) if id_kind == "tensor" else np.array
+    on = torch.ones(3, dtype=torch.bool, device=device)
+    state, _ = p.step_batch(None, 0.0, {"gate": on}, row_ids=ids([0, 1, 2]))
+    state, _ = p.step_batch(state, 0.3, {"gate": on}, row_ids=ids([0, 1, 2]))
+    _, out = p.step_batch(state, 0.6, {"gate": on}, row_ids=ids([1, 9, 0]))
+    assert_same_value(out, [0.6, 0.0, 0.6], device)
+    with pytest.raises(ValueError, match="duplicate row ID"):
+        p.step_batch(None, 0.0, {"gate": on}, row_ids=ids([7, 7, 8]))
+    with pytest.raises(TypeError, match="integer or string"):
+        p.step_batch(None, 0.0, {"gate": on}, row_ids=[0, 1, 2.5])
+
+
+@pytest.mark.parametrize("precision", ["float16", "bfloat16", "float32"])
+def test_torch_batch_preserves_vector_scalar_comparison_precision(tensor_device, precision):
+    torch, device = tensor_device
+    x = Behavior.sampled([0.0], [[0.0, 0.0]])
+    checks = {"above": x > 0.1, "below": x < 0.1, "held": (x > 0.1).all().held_for(0.0)}
+    options = dict(inputs={"x": x}, schedule="tick")
+    p = step_program(checks, **options, backend="torch")
+    host = step_program(checks, **options)
+    values = torch.tensor([0.1, 0.2], dtype=getattr(torch, precision), device=device)
+    # NumPy has no bfloat16 arrays. Compare the exactly widened values against
+    # a threshold rounded to bfloat16 before widening as well.
+    if precision == "bfloat16":
+        rounded = torch.tensor(0.1, dtype=values.dtype).item()
+        checks = {"above": x > rounded, "below": x < rounded, "held": (x > rounded).all().held_for(0.0)}
+        host = step_program(checks, **options)
+        host_values = values.float().cpu().numpy()
+    else:
+        host_values = values.cpu().numpy()
+    _, expected = host.step(host.init(), 0.0, {"x": host_values})
+    _, single = p.step(p.init(), 0.0, {"x": values})
+    _, batch = p.step_batch(None, 0.0, {"x": values.unsqueeze(0)}, row_ids=[0])
+    assert expected["held"] is False
+    for key, want in expected.items():
+        assert_same_value(single[key], want, device)
+        assert_same_value(Masked(batch[key].data[0], batch[key].known[0]), want, device)

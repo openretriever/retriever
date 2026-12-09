@@ -85,7 +85,6 @@ from __future__ import annotations
 import bisect
 import math
 import operator
-from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
@@ -97,6 +96,8 @@ from retriever.flow.io import io
 from retriever.flow.types import Behavior, EventStream, Stream, _meta
 
 if TYPE_CHECKING:
+    from numpy import ndarray
+    from torch import Tensor as TorchTensor
     from torch import device as TorchDevice
     from retriever.flow.backend_torch import TorchBackend
 
@@ -122,7 +123,7 @@ class BatchState(NamedTuple):
     """State and row ordering from the previous call to :meth:`StepProgram.step_batch`."""
 
     step: StepState
-    row_ids: tuple[Hashable, ...]
+    row_ids: tuple[int | str, ...]
 
 
 class StepCompileError(TypeError):
@@ -1070,18 +1071,20 @@ class StepProgram:
         return self._step(state, t, columns, fires)
 
     def step_batch(self, state: BatchState | None, t: float, columns: Mapping[str, Any], *,
-                   row_ids: Sequence[Hashable]) -> tuple[BatchState, Any]:
+                   row_ids: Sequence[int | str] | ndarray | TorchTensor) -> tuple[BatchState, Any]:
         """Step a live Torch batch on one shared tick; pass ``state=None`` on the first tick.
 
         Each column and output has a leading row axis. Sample shape, broadcasting, and
         reduction axes exclude this axis. Use ``None`` for a column missing in every row, or
         ``Masked`` for missing elements. State follows the IDs present on consecutive ticks,
         not their positions. IDs absent for a tick lose their state, including on an empty tick.
+        IDs are integers or strings. A one-dimensional NumPy array or Torch tensor can
+        supply them; passing a CUDA tensor copies its IDs to the host.
         """
         tensor = self._torch
         if tensor is None or self._schedule_mode != "tick":
             raise ValueError('step_batch requires backend="torch" and schedule="tick"')
-        ids = tuple(row_ids)
+        ids = tensor.normalize_row_ids(row_ids)
         if len(set(ids)) != len(ids):
             raise ValueError("step_batch: duplicate row ID")
         previous = self.init() if state is None else state.step

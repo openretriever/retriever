@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
@@ -83,6 +84,23 @@ class TorchBackend:
         shape = (size, *value.data.shape)
         return Masked(value.data.expand(shape), value.known.expand(shape))
 
+    def normalize_row_ids(self, row_ids: Any) -> tuple[int | str, ...]:
+        if isinstance(row_ids, (self.torch.Tensor, np_module().ndarray)):
+            if row_ids.ndim != 1:
+                raise ValueError("step_batch: row IDs must be one-dimensional")
+            row_ids = row_ids.tolist()
+        if isinstance(row_ids, (str, bytes)):
+            raise TypeError("step_batch: row IDs must be a sequence of integer or string values")
+        ids: list[int | str] = []
+        for row in row_ids:
+            if isinstance(row, str):
+                ids.append(str(row))
+            elif isinstance(row, Integral) and not isinstance(row, bool):
+                ids.append(int(row))
+            else:
+                raise TypeError("step_batch: each row ID must be an integer or string")
+        return tuple(ids)
+
     @staticmethod
     def _align_rows(a: Masked, b: Masked) -> tuple[Masked, Masked]:
         # Broadcast sample axes independently of the leading row axis.
@@ -98,12 +116,19 @@ class TorchBackend:
         a = args[0]
         if len(args) == 2:
             b = args[1]
+            sample_scalars = (a.data.ndim == 1, b.data.ndim == 1)
             if batched:
                 a, b = self._align_rows(a, b)
         if op == "on":
             return a
         if op in _COMPARE:
-            return Masked(_COMPARE[op](a.data, b.data), a.known & b.known)
+            left, right = a.data, b.data
+            if batched and left.dtype != right.dtype and sample_scalars[0] != sample_scalars[1]:
+                # Reconstruct scalar-vs-array promotion without reading a device value.
+                scalar, array = (left, right) if sample_scalars[0] else (right, left)
+                dtype = torch.result_type(torch.empty((), dtype=scalar.dtype, device="meta"), array)
+                left, right = left.to(dtype), right.to(dtype)
+            return Masked(_COMPARE[op](left, right), a.known & b.known)
         if op in ("is_set", "is_missing"):
             return Masked(a.known if op == "is_set" else ~a.known, torch.ones_like(a.known))
         true = a.data.bool() & a.known
