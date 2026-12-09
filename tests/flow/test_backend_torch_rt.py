@@ -4,7 +4,7 @@ import sys
 import numpy as np
 import pytest
 
-from retriever import Behavior
+from retriever import Behavior, event_stream
 from retriever.flow.backend_torch import TorchBackend
 from retriever.flow.step_program import Masked, StepCompileError, StepProgram, step_program
 
@@ -155,3 +155,85 @@ def test_torch_program_rejects_unsupported_nodes():
     x = Behavior.sampled([0.0], [1.0])
     with pytest.raises(StepCompileError, match="does not support 'add' at root"):
         step_program({"root": x + 1}, backend="torch")
+
+
+def test_torch_batch_holds_follow_row_identity(tensor_device):
+    torch, device = tensor_device
+    gate = Behavior.sampled([0.0], [False])
+    outputs = {"for": gate.held_for(0.5), "time": gate.held_time()}
+    options = dict(inputs={"gate": gate}, schedule="tick")
+    batch = step_program(outputs, **options, backend="torch", device=device)
+    host = step_program(outputs, **options)
+    single = step_program(outputs, **options, backend="torch", device=device)
+    ticks = [(0.00, [11, 12, 13], [True, True, True], [False, False, False]),
+             (0.25, [13], [True], [False]),
+             (0.50, [13, 12, 14], [True, True, True], [True, False, False]),
+             (0.75, [14, 15, 13], [True, True, True], [False, False, True]),
+             (1.00, [14, 13, 15], [True, None, True], [True, False, False]),
+             (1.25, [], [], []),
+             (1.50, [14, 13], [True, True], [False, False]),
+             (2.00, [13, 14], [True, True], [True, True])]
+    state = None
+    scalar_states = {}
+    for t, ids, values, expected in ticks:
+        device_values = torch.tensor([bool(v) for v in values], device=device, dtype=torch.bool)
+        known = torch.tensor([v is not None for v in values], device=device, dtype=torch.bool)
+        state, out = batch.step_batch(state, t, {"gate": Masked(device_values, known)}, row_ids=ids)
+        assert out["for"].data.tolist() == expected
+        for result in out.values():
+            assert result.data.shape == (len(ids),)
+            assert result.data.device == device and result.known.all()
+        next_scalar_states = {}
+        for i, (row_id, value) in enumerate(zip(ids, values)):
+            a, b = scalar_states.get(row_id, (host.init(), single.init()))
+            a, cpu_out = host.step(a, t, {"gate": value})
+            b, tensor_out = single.step(b, t, {"gate": Masked(device_values[i], known[i])})
+            next_scalar_states[row_id] = a, b
+            for key in outputs:
+                assert_same_value(Masked(out[key].data[i], out[key].known[i]), cpu_out[key], device)
+                assert_same_value(tensor_out[key], cpu_out[key], device)
+        scalar_states = next_scalar_states
+
+
+def test_torch_batch_keeps_lanes_separate_for_array_ops(tensor_device):
+    torch, device = tensor_device
+    times = [0.0]
+    vector = Behavior.sampled(times, [[0.0, 0.0]])
+    limit = Behavior.sampled(times, [0.0])
+    outputs = (vector > limit).all().held_for(0.5)
+    batch = step_program(outputs, inputs={"x": vector, "limit": limit}, schedule="tick", backend="torch")
+    rows = {"x": torch.tensor([[3, 2], [3, 2]], device=device), "limit": torch.tensor([1, 4], device=device)}
+    state, out = batch.step_batch(None, 0.0, rows, row_ids=[0, 1])
+    assert_same_value(out, [False, False], device)
+    _, out = batch.step_batch(state, 0.5, rows, row_ids=[0, 1])
+    assert_same_value(out, [True, False], device)
+    with pytest.raises(ValueError, match="duplicate row ID"):
+        batch.step_batch(state, 0.5, rows, row_ids=[0, 0])
+    with pytest.raises(ValueError, match="leading batch dimension of 1"):
+        batch.step_batch(state, 0.75, rows, row_ids=[0])
+
+
+@pytest.mark.parametrize("op", ["latch", "captured_at", "frozen_after", "accumulated_when", "fold_timed"])
+def test_torch_batch_rejects_unimplemented_stateful_ops(op):
+    pytest.importorskip("torch")
+    value = Behavior.sampled([0.0], [False])
+    if op == "fold_timed":
+        expression = event_stream([(0.0, True)]).fold_timed(False, lambda _, t, v: v)
+    else:
+        args = (0.0,) if op in ("captured_at", "frozen_after") else ()
+        expression = getattr(value, op)(*args)
+    with pytest.raises(StepCompileError, match=f"does not support '{op}' at out"):
+        step_program(expression, schedule="tick", backend="torch")
+
+
+def test_torch_unbatched_hold_does_not_reuse_state_after_shape_change(tensor_device):
+    torch, device = tensor_device
+    gate = Behavior.sampled([0.0], [True])
+    program = step_program(gate.held_for(0.5), inputs={"gate": gate}, schedule="tick", backend="torch")
+    first = torch.ones(1, dtype=torch.bool, device=device)
+    later = torch.ones(3, dtype=torch.bool, device=device)
+    state, _ = program.step(program.init(), 0.0, {"gate": first})
+    state, out = program.step(state, 0.5, {"gate": later})
+    assert_same_value(out, [False, False, False], device)
+    _, out = program.step(state, 1.0, {"gate": later})
+    assert_same_value(out, [True, True, True], device)

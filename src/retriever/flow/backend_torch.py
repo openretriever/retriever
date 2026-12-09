@@ -79,13 +79,30 @@ class TorchBackend:
             known = known & ~torch.isnan(data)
         return Masked(data, known)
 
-    def pointwise(self, op: str, args: list[Masked], axis: Any) -> Masked:
+    def repeat_rows(self, value: Masked, size: int) -> Masked:
+        shape = (size, *value.data.shape)
+        return Masked(value.data.expand(shape), value.known.expand(shape))
+
+    @staticmethod
+    def _align_rows(a: Masked, b: Masked) -> tuple[Masked, Masked]:
+        # Broadcast sample axes independently of the leading row axis.
+        if a.data.ndim < b.data.ndim:
+            shape = (a.data.shape[0], *(1,) * (b.data.ndim - a.data.ndim), *a.data.shape[1:])
+            a = Masked(a.data.reshape(shape), a.known.reshape(shape))
+        elif b.data.ndim < a.data.ndim:
+            b, a = TorchBackend._align_rows(b, a)
+        return a, b
+
+    def pointwise(self, op: str, args: list[Masked], axis: Any, *, batched: bool = False) -> Masked:
         torch = self.torch
         a = args[0]
+        if len(args) == 2:
+            b = args[1]
+            if batched:
+                a, b = self._align_rows(a, b)
         if op == "on":
             return a
         if op in _COMPARE:
-            b = args[1]
             return Masked(_COMPARE[op](a.data, b.data), a.known & b.known)
         if op in ("is_set", "is_missing"):
             return Masked(a.known if op == "is_set" else ~a.known, torch.ones_like(a.known))
@@ -94,7 +111,6 @@ class TorchBackend:
         if op == "not":
             return Masked(false, a.known)
         if op in ("and", "or"):
-            b = args[1]
             b_val = b.data.bool()
             if op == "and":
                 true, false = true & (b_val & b.known), false | (~b_val & b.known)
@@ -103,13 +119,31 @@ class TorchBackend:
             return Masked(true, true | false)
         if isinstance(axis, list):
             axis = tuple(axis)
-        dim = None if a.data.ndim == 0 else axis
+        ndim = a.data.ndim - int(batched)
+        if batched and (ndim == 0 or axis == ()):
+            return Masked(true, a.known)
+        if batched and axis is None:
+            dim = tuple(range(1, a.data.ndim))
+        elif batched:
+            dims = axis if isinstance(axis, tuple) else (axis,)
+            if any(not -ndim <= d < ndim for d in dims):
+                raise IndexError(f"step_program: reduction axis {axis!r} is out of range for a {ndim}-D sample")
+            dim = tuple(d % ndim + 1 for d in dims)
+        else:
+            dim = None if ndim == 0 else axis
         missing = torch.any(~a.known, dim=dim)
         if op == "all":
             false = torch.any(false, dim=dim)
             return Masked(~false, false | ~missing)
         true = torch.any(true, dim=dim)
         return Masked(true, true | ~missing)
+
+    def reorder_hold(self, since: torch.Tensor, indices: list[int]) -> torch.Tensor:
+        # The last row is the initial state. Route new IDs there, including after an empty batch.
+        torch = self.torch
+        initial = since.new_full((1, *since.shape[1:]), float("nan"))
+        take = torch.tensor(indices, dtype=torch.long, device=since.device)
+        return torch.cat((since, initial)).index_select(0, take)
 
     def all(self, k: torch.Tensor) -> torch.Tensor:
         return k.all()
@@ -140,6 +174,8 @@ class TorchBackend:
         torch = self.torch
         now = self.as_tensor(t, value.data.device, torch.float64)
         active = value.data.bool() & value.known
+        if since is not None and active.ndim > 0 and active.shape != since.shape:
+            since = None  # A different shape has no positional state identity.
         if since is not None:
             since = since.to(device=now.device)
         start = now if since is None else torch.where(torch.isnan(since), now, since)

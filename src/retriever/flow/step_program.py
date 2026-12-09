@@ -85,6 +85,7 @@ from __future__ import annotations
 import bisect
 import math
 import operator
+from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
@@ -99,7 +100,7 @@ if TYPE_CHECKING:
     from torch import device as TorchDevice
     from retriever.flow.backend_torch import TorchBackend
 
-__all__ = ["Masked", "StepCompileError", "StepFlow", "StepInput", "StepOutput", "StepProgram", "StepState",
+__all__ = ["BatchState", "Masked", "StepCompileError", "StepFlow", "StepInput", "StepOutput", "StepProgram", "StepState",
            "step_program"]
 
 
@@ -115,6 +116,13 @@ class StepState(NamedTuple):
 
     t: float
     slots: Tuple[Any, ...]
+
+
+class BatchState(NamedTuple):
+    """State and row ordering from the previous call to :meth:`StepProgram.step_batch`."""
+
+    step: StepState
+    row_ids: tuple[Hashable, ...]
 
 
 class StepCompileError(TypeError):
@@ -1056,7 +1064,40 @@ class StepProgram:
         ``Masked``).
         ``fires`` (optional) maps a schedule index (``prog.schedules``) to whether memory nodes on
         that schedule update at ``t``; others follow the program's ``schedule`` mode.
+        Torch holds restart when a non-scalar predicate changes shape. Use :meth:`step_batch`
+        to preserve state for rows with stable identities when the batch changes.
         """
+        return self._step(state, t, columns, fires)
+
+    def step_batch(self, state: BatchState | None, t: float, columns: Mapping[str, Any], *,
+                   row_ids: Sequence[Hashable]) -> tuple[BatchState, Any]:
+        """Step a live Torch batch on one shared tick; pass ``state=None`` on the first tick.
+
+        Each column and output has a leading row axis. Sample shape, broadcasting, and
+        reduction axes exclude this axis. Use ``None`` for a column missing in every row, or
+        ``Masked`` for missing elements. State follows the IDs present on consecutive ticks,
+        not their positions. IDs absent for a tick lose their state, including on an empty tick.
+        """
+        tensor = self._torch
+        if tensor is None or self._schedule_mode != "tick":
+            raise ValueError('step_batch requires backend="torch" and schedule="tick"')
+        ids = tuple(row_ids)
+        if len(set(ids)) != len(ids):
+            raise ValueError("step_batch: duplicate row ID")
+        previous = self.init() if state is None else state.step
+        if state is not None and ids != state.row_ids:
+            lookup = {row: i for i, row in enumerate(state.row_ids)}
+            indices = [lookup.get(row, len(lookup)) for row in ids]
+            # All supported tensor folds keep (since, output). Every fold fires in tick mode,
+            # so the previous output is replaced before a consumer can read it.
+            slots = tuple(_START if slot is _START else (tensor.reorder_hold(slot[0], indices), slot[1])
+                          for slot in previous.slots)
+            previous = StepState(previous.t, slots)
+        next_step, out = self._step(previous, t, columns, None, batch_size=len(ids))
+        return BatchState(next_step, ids), out
+
+    def _step(self, state: StepState, t: float, columns: Mapping[str, Any],
+              fires: Optional[Mapping[int, bool]], batch_size: int | None = None) -> Tuple[StepState, Any]:
         t = float(t)
         if not math.isfinite(t):
             raise ValueError(f"step_program: t must be a finite number (got {t!r})")
@@ -1079,12 +1120,24 @@ class StepProgram:
             previous = next((slot[0].device for slot in state.slots if slot is not _START), None)
             inputs, device = tensor.prepare(inputs, previous)
             for idx, v in self._consts.items():
-                values[idx] = tensor.ingest(Masked(v.d, v.k) if v.p else None, device)
+                constant = tensor.ingest(Masked(v.d, v.k) if v.p else None, device)
+                values[idx] = constant if batch_size is None else tensor.repeat_rows(constant, batch_size)
         else:
             for idx, v in self._consts.items():
                 values[idx] = v
         for name, value in inputs.items():
-            values[self._input_nodes[name]] = (tensor.ingest(value, device) if tensor is not None else _ingest(value))
+            idx = self._input_nodes[name]
+            if tensor is None:
+                values[idx] = _ingest(value)
+                continue
+            sample = tensor.ingest(value, device)
+            if batch_size is not None:
+                if value is None:
+                    shape = (batch_size, *(self._nodes[idx].stream.shape or ()))
+                    sample = Masked(sample.data.expand(shape), sample.known.expand(shape))
+                elif not sample.data.ndim or sample.data.shape[0] != batch_size:
+                    raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
+            values[idx] = sample
         slots = list(state.slots)
         fired: Dict[int, bool] = {}
         tick_mode = self._schedule_mode == "tick"
@@ -1099,13 +1152,15 @@ class StepProgram:
             args = [values[a] for a in node.args]
             if op == "time":
                 if tensor is not None:
-                    values[i] = tensor.ingest(t, device)
+                    now = tensor.ingest(t, device)
+                    values[i] = now if batch_size is None else tensor.repeat_rows(now, batch_size)
                 else:
                     np = _np()
                     values[i] = _V(np.asarray(t), np.asarray(True), True)
                 continue
             if node.slot is None:
-                values[i] = (tensor.pointwise(op, args, node.params.get("axis")) if tensor is not None
+                values[i] = (tensor.pointwise(op, args, node.params.get("axis"), batched=batch_size is not None)
+                             if tensor is not None
                              else _nan_rule(node.run(t, args)))
                 continue
             if op == _FROZEN:
@@ -1126,9 +1181,12 @@ class StepProgram:
             if tensor is not None:
                 slot = slots[node.slot]
                 if fire:
+                    shape = node.stream.shape
+                    if batch_size is not None and shape is not None:
+                        shape = (batch_size, *shape)
                     since, v = tensor.hold_step(
                         args[0], t, None if slot is _START else slot[0], duration=node.params.get("d"),
-                        eps=node.params.get("eps", 0.0), shape=node.stream.shape)
+                        eps=node.params.get("eps", 0.0), shape=shape)
                     slots[node.slot] = (since, v)
                 elif slot is _START:
                     v = tensor.ingest(None, device)
