@@ -13,6 +13,8 @@ Physics runs poses and particles; Retriever defines the **semantic state and rul
 
 For the underlying stream operators, three-valued `NaN`/missing rules, and memory methods, see [Streams as Values](/concepts/streams/).
 
+For a safety monitor around a simulated robot loop, see the [Stream Programs tutorials](https://github.com/openretriever/retriever/tree/main/examples/tutorial/i_stream_programs).
+
 ---
 
 ## 1. Mental Model: Semantic Transitions Over Physics State

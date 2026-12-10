@@ -26,6 +26,7 @@ Run these first:
 - `f_policy_backends/`: backend swapping behind one graph contract
 - `g_operations_interfaces/`: registries, composition, typed boundaries
 - `h_release_readiness/`: manifests, evidence, dataset export contracts
+- [`i_stream_programs/`](i_stream_programs/README.md): stream values, live stepping, replay, and Torch batches
 
 ## Notes
 
