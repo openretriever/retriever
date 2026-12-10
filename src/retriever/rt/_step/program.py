@@ -791,6 +791,8 @@ class StepProgram:
             if name not in self._input_nodes:
                 self._input_nodes[name] = -1            # declared but not used by any output
         self._n_slots = sum(1 for n in self._nodes if n.slot is not None)
+        self._needs_tensor_time = self._torch is not None and any(
+            n.op == "time" or n.slot is not None for n in self._nodes)
 
     # compile --------------------------------------------------------------------------------
 
@@ -874,7 +876,7 @@ class StepProgram:
         self._ids[id(s)] = idx
         if op == "constant":
             value = e.params.get("value")
-            self._consts[idx] = _ingest(value)
+            self._consts[idx] = _ingest(value) if self._torch is None else _copy(_ingest(value, keep_raw=False))
             return
         if op == "time":
             return
@@ -1061,6 +1063,8 @@ class StepProgram:
         Torch holds restart when a non-scalar predicate changes shape. Use :meth:`step_batch`
         to preserve state for rows with stable identities when the batch changes.
         """
+        if isinstance(state, BatchState):
+            raise TypeError("step(): BatchState requires step_batch()")
         return self._step(state, t, columns, fires)
 
     def step_batch(self, state: BatchState | None, t: float, columns: Mapping[str, Any], *,
@@ -1077,6 +1081,8 @@ class StepProgram:
         tensor = self._torch
         if tensor is None or self._schedule_mode != "tick":
             raise ValueError('step_batch requires backend="torch" and schedule="tick"')
+        if state is not None and not isinstance(state, BatchState):
+            raise TypeError("step_batch(): state must be a BatchState or None")
         ids = tensor.normalize_row_ids(row_ids)
         if len(set(ids)) != len(ids):
             raise ValueError("step_batch: duplicate row ID")
@@ -1112,12 +1118,15 @@ class StepProgram:
         values: List[Any] = [None] * len(self._nodes)
         tensor = self._torch
         device = None
+        tick = None
         if tensor is not None:
             previous = next((slot[0].device for slot in state.slots if slot is not _START), None)
             inputs, device = tensor.prepare(inputs, previous)
             for idx, v in self._consts.items():
-                constant = tensor.ingest(Masked(v.d, v.k) if v.p else None, device)
+                constant = tensor.constant(idx, Masked(v.d, v.k), device)
                 values[idx] = constant if batch_size is None else tensor.repeat_rows(constant, batch_size)
+            if self._needs_tensor_time:
+                tick = tensor.tick(t, device)
         else:
             for idx, v in self._consts.items():
                 values[idx] = v
@@ -1148,8 +1157,8 @@ class StepProgram:
             args = [values[a] for a in node.args]
             if op == "time":
                 if tensor is not None:
-                    now = tensor.ingest(t, device)
-                    values[i] = now if batch_size is None else tensor.repeat_rows(now, batch_size)
+                    assert tick is not None
+                    values[i] = tick if batch_size is None else tensor.repeat_rows(tick, batch_size)
                 else:
                     np = _np()
                     values[i] = _V(np.asarray(t), np.asarray(True), True)
@@ -1177,11 +1186,12 @@ class StepProgram:
             if tensor is not None:
                 slot = slots[node.slot]
                 if fire:
+                    assert tick is not None
                     shape = node.stream.shape
                     if batch_size is not None and shape is not None:
                         shape = (batch_size, *shape)
                     since, v = tensor.hold_step(
-                        args[0], t, None if slot is _START else slot[0], duration=node.params.get("d"),
+                        args[0], tick.data, None if slot is _START else slot[0], duration=node.params.get("d"),
                         eps=node.params.get("eps", 0.0), shape=shape)
                     slots[node.slot] = (since, v)
                 elif slot is _START:

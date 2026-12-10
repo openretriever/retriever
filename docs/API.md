@@ -207,6 +207,7 @@ Import path:
 
 ```py
 from retriever.rt.step import (
+    BatchState,
     Masked,
     StepCompileError,
     StepProgram,
@@ -216,10 +217,11 @@ from retriever.rt.step import (
 from retriever.flow import StepFlow, StepInput, StepOutput
 ```
 
-- `step_program(outputs, inputs=None, *, schedule="own") -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`).
+- `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
+- `StepProgram.step_batch(state, t, columns, *, row_ids) -> tuple[BatchState, Any]`: advances a live program compiled with `backend="torch"` and `schedule="tick"`. Pass `state=None` on the first tick and the returned `BatchState` on subsequent ticks. Each input and output has a leading row axis. Pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. State follows the ID across moves or resizes. To refill a slot, pass a new ID and its input values in the same call. The new ID starts fresh. An ID absent for even one tick loses its state.
 - `StepCompileError` (subclass of `TypeError`): raised when a node cannot be compiled (for example an opaque node not in `inputs=`, missing schedule on a memory node, non-constant `default` fill, `frozen_after` depending on `Behavior.time()`, or an expression-graph cycle).
 - `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`).
-- `Masked(data, known)`: explicit masked value passed into `StepProgram.step(...)`.
+- `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The Torch backend also returns each output as `Masked` containing tensors on the selected device. Torch is optional and rejects unsupported expressions without falling back to NumPy.
 
 ---
 

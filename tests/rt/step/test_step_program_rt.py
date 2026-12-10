@@ -10,17 +10,27 @@ import math
 import os
 import subprocess
 import sys
+from importlib import import_module
 
 import numpy as np
 import numpy.ma as MA
 import pytest
 
 import retriever as rt
+import retriever.rt.step as step_api
 from retriever import Behavior
-from retriever.rt._step import program as sp_mod
 from retriever.flow._behavior_values import norm
 from retriever.flow import StepFlow, StepInput
 from retriever.rt.step import Masked, StepCompileError, step_program
+
+
+sp_mod = import_module("retriever.rt._step.program")
+
+
+def test_step_program_public_exports_match_the_defining_module():
+    for name in ("step_program", "StepProgram", "StepState", "BatchState", "Masked", "StepCompileError"):
+        assert name in step_api.__all__
+        assert getattr(step_api, name) is getattr(sp_mod, name)
 
 
 # ---------------------------------------------------------------------------

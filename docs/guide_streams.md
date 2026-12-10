@@ -600,10 +600,10 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 ### Per-step evaluation (`step_program`)
 
-`retriever.rt.step` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics:
+`step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. The [step-program API](API.md#8-per-step-stream-evaluation-retrieverrtstep) lists the exports from `retriever.rt.step` and the row-ID rules for live Torch batches.
 
 ```python
-from retriever.rt.step import StepCompileError, step_program
+from retriever.rt.step import step_program
 
 prog = step_program({"warm": warm, "steady": warm.held_for(1.0)}, schedule="tick")
 state = prog.init()

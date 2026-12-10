@@ -30,6 +30,7 @@ class TorchBackend:
             raise ImportError('step_program: backend="torch" requires PyTorch') from exc
         self.torch = torch
         self.device = torch.device(device) if device is not None else None
+        self._constants: dict[torch.device, dict[int, Masked]] = {}
 
     def _import(self, value: Any) -> Any:
         # Import a foreign producer once, then use the Tensor's own device.
@@ -46,7 +47,10 @@ class TorchBackend:
 
         values = {name: convert(v) for name, v in columns.items()}
         if self.device is not None:
-            return values, self.device
+            device = self.device
+            if device.type == "cuda" and device.index is None:
+                device = self.torch.device("cuda", self.torch.cuda.current_device())
+            return values, device
         devices = {x.device for v in values.values()
                    for x in (v if isinstance(v, Masked) else (v,)) if isinstance(x, self.torch.Tensor)}
         if len(devices) > 1:
@@ -79,6 +83,25 @@ class TorchBackend:
         if data.is_floating_point() or data.is_complex():
             known = known & ~torch.isnan(data)
         return Masked(data, known)
+
+    def constant(self, index: int, value: Masked, device: torch.device) -> Masked:
+        cached = self._constants.setdefault(device, {})
+        result = cached.get(index)
+        if result is None:
+            # The compiler already applied the missing-value rules to this snapshot.
+            result = Masked(self.as_tensor(value.data, device), self.as_tensor(value.known, device))
+            cached[index] = result
+        if device.type == "cuda":
+            stream = self.torch.cuda.current_stream(device)
+            result.data.record_stream(stream)
+            result.known.record_stream(stream)
+        return result
+
+    def tick(self, t: float, device: torch.device) -> Masked:
+        torch = self.torch
+        cpu_time = torch.tensor(t, dtype=torch.float64, device="cpu")
+        time = cpu_time.to(device, non_blocking=device.type == "cuda")
+        return Masked(time, torch.ones_like(time, dtype=torch.bool))
 
     def repeat_rows(self, value: Masked, size: int) -> Masked:
         shape = (size, *value.data.shape)
@@ -167,32 +190,8 @@ class TorchBackend:
         # The last row is the initial state. Route new IDs there, including after an empty batch.
         torch = self.torch
         initial = since.new_full((1, *since.shape[1:]), float("nan"))
-        take = torch.tensor(indices, dtype=torch.long, device=since.device)
+        take = torch.tensor(indices, dtype=torch.long, device="cpu").to(since.device, non_blocking=since.is_cuda)
         return torch.cat((since, initial)).index_select(0, take)
-
-    def all(self, k: torch.Tensor) -> torch.Tensor:
-        return k.all()
-
-    def any(self, k: torch.Tensor) -> torch.Tensor:
-        return k.any()
-
-    def sum(self, d: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-        torch = self.torch
-        masked = torch.where(k, d, torch.zeros_like(d))
-        return masked.sum()
-
-    def norm(self, d: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-        torch = self.torch
-        masked = torch.where(k, d, torch.zeros_like(d))
-        return torch.linalg.norm(masked, dim=-1)
-
-    def between(self, x: torch.Tensor, low: float, high: float) -> torch.Tensor:
-        return (x >= low) & (x <= high)
-
-    def latch(self, condition: torch.Tensor, reset: torch.Tensor,
-              state: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        new_state = (condition if state is None else condition | state) & ~reset
-        return new_state, new_state
 
     def hold(self, value: Masked, t: float | torch.Tensor, since: torch.Tensor | None,
              duration: float | None, eps: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
@@ -209,7 +208,7 @@ class TorchBackend:
         result = elapsed if duration is None else active & (elapsed >= duration - eps)
         return result, since
 
-    def hold_step(self, value: Masked, t: float, since: torch.Tensor | None, *,
+    def hold_step(self, value: Masked, t: float | torch.Tensor, since: torch.Tensor | None, *,
                   duration: float | None, eps: float, shape: tuple[int, ...] | None) -> tuple[torch.Tensor, Masked]:
         data, since = self.hold(value, t, since, duration, eps)
         if shape and data.shape != shape:
@@ -218,9 +217,3 @@ class TorchBackend:
             except RuntimeError:
                 pass  # Keep the live shape when it cannot broadcast, as on NumPy.
         return since, Masked(data, self.torch.ones_like(data, dtype=self.torch.bool))
-
-    def held_for(self, condition: Any, t: float | torch.Tensor, duration_s: float, eps: float = 0.0,
-                 state: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        previous = state.device if state is not None else t.device if isinstance(t, self.torch.Tensor) else None
-        values, device = self.prepare({"condition": condition}, previous)
-        return self.hold(self.ingest(values["condition"], device), t, state, duration_s, eps)

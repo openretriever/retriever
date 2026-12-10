@@ -634,10 +634,10 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 ### Per-step evaluation (`step_program`)
 
-`retriever.rt.step` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics:
+`step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. Import `step_program`, `StepProgram`, `StepState`, `BatchState`, `Masked`, and `StepCompileError` from `retriever.rt.step`.
 
 ```python
-from retriever.rt.step import StepCompileError, step_program
+from retriever.rt.step import step_program
 
 prog = step_program({"warm": warm, "steady": warm.held_for(1.0)}, schedule="tick")
 state = prog.init()
@@ -650,6 +650,31 @@ state, out = prog.step(state, 0.5, {"temp": 21.0})
 - `inputs=` declares the leaf `Behavior` slots filled at each step (defaults to every `Behavior.sampled` and `Behavior.hold` leaf under the outputs).
 - `StepCompileError` (a subclass of `TypeError`) is raised when a node cannot be compiled—for example, an opaque node (`Behavior(fn)`, `.map()`, `.lift2()`, `.select()`) not listed in `inputs=`, a memory node with no schedule, a non-constant `default` fill, `frozen_after` reading `Behavior.time()`, or an expression graph mutated in place into a cycle. The message names the failing node and its path from the output.
 - `StepFlow(prog)` from `retriever.flow` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
+
+#### Live Torch batches
+
+With PyTorch installed, use `backend="torch"` for supported predicates and timed holds. Unsupported expressions raise `StepCompileError`. Use `schedule="tick"` to share a tick across all rows. Pass `None` to `StepProgram.step_batch()` on the first tick and pass its returned `BatchState` on each following tick.
+
+For `row_ids`, pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. State follows each ID across reordering. To refill a row, pass a new ID and its input values on the same tick. The new ID starts fresh. An ID absent for one tick loses its state.
+
+```python
+import torch
+from retriever import Behavior
+from retriever.rt.step import step_program
+
+temperature = Behavior.sampled([0.0], [0.0])
+warm = (temperature > 20.0).held_for(0.5)
+program = step_program(warm, inputs={"temperature": temperature}, schedule="tick", backend="torch")
+state, output = program.step_batch(
+    None, 0.0, {"temperature": torch.tensor([22.0, 25.0])}, row_ids=[10, 11]
+)
+state, output = program.step_batch(
+    state, 0.5, {"temperature": torch.tensor([22.0, 25.0])}, row_ids=[10, 12]
+)
+assert output.data.tolist() == [True, False]
+```
+
+Row `10` keeps its hold timer. Row `12` starts fresh even though it uses the same slot as row `11`. The Torch backend returns `Masked(data, known)` on the input tensors' device, or on the device passed with `device=`. Reduction axes describe each sample, not the leading row axis.
 
 ### Columnar storage (`retriever.storage`)
 
