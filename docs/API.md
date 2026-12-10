@@ -197,6 +197,7 @@ Import path:
 ```py
 from retriever.storage import (
     ARROW_INSTALL_HINT,
+    ArrowTrace,
     BACKENDS,
     BACKEND_ENV,
     Column,
@@ -205,6 +206,7 @@ from retriever.storage import (
     Storage,
     column_to_numpy,
     numpy_to_column,
+    open_arrow_trace,
     recorded_run_metadata,
     resolve_backend,
     sources,
@@ -214,6 +216,7 @@ from retriever.storage import (
 - `Storage`: immutable columns sharing one sorted time axis (`Storage.open`, `from_numpy`, `from_pylists`, `from_arrow`, `save`, `share`, zero-copy views `select`, `rows`, `between`, plus `.behavior(name)` and `.events(name)`).
 - `Column` / `ColumnMeta`: per-column view supporting sample-axis indexing (`col[..., :3]`), `.numpy()`, `.arrow()`, `.tolist()`, `.row_mask()`, `__dlpack__`, `.behavior()`, and `.events()`.
 - `EventTable`: lazy columnar `EventStream` backing `Storage.events(name)` with zero-copy `.between(t0, t1)`.
+- `open_arrow_trace(path, /, *, mmap=True, columns=None) -> ArrowTrace` opens a recording directory or `rows.arrow`. The result holds `rows: Storage` and `events: Storage | None`. `columns` selects row columns. When present, the event table keeps its full file order and its row indices refer to the original rows.
 - `sources(stream) -> tuple[str, ...]`: walks `StreamExpr` operands and parameter streams to list read source names.
 - Backends: `"arrow"` (requires `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"`, and `"python"` (no numpy/pyarrow required); selected via `backend=` or `RETRIEVER_STORAGE_BACKEND`.
 
@@ -267,6 +270,7 @@ from retriever.sim.events import (
 ```
 
 - `Binding(times, series, on="rows", *, frame_rows=None, unavailable=(), event_order=None, reset_time=None, sep="/", default_clock="rows", tick_rate=None, keyless=())`: binds simulator series or `Storage` columns (`Binding.from_series`, `Binding.from_storage`) to named `Behavior` and `EventLog` leaves (`device`, `object`, `body`, `group`, `joint`, `contact`, `observer`, `value`), with `clock(*, period, ...)`, `events(*, devices=None, kinds=None, optional=False)`, `has_device`, `add_clock`, `ticks`, `reference(*, after, ...)`, `previous_sample`, `frozen_after_reset`, `at_reset`, `scheduled`, and `reads_frames`.
+- `Binding.from_storage(...)` accepts `paths=` to map selected column names to binding paths, `extra_series=` to add series alongside the selected columns, and `sep=` to set the path separator (default `"."`).
 - `Group`: accessor view returned by `sim.device(...)`, `sim.body(...)`, etc., exposing `.keys`, `[key]` / `.key`, `items(key, names, field=None, default=None)`, and time-sorted `events(kind, optional=False) -> EventLog`.
 - `EventLog`: `TimedBuffer` subclass carrying `.source`. Its merged log item type is `LogEvent` (distinct from the sync adapter `retriever.Events`).
 - `Sparse(rows, values)` / `Constant(value)` / `UnknownName` / `InputNotAvailable` / `reads_sparse` (`retriever.sim.binding`).
@@ -275,3 +279,48 @@ from retriever.sim.events import (
 - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
 
 Guide: `docs/guide_sim.md`.
+
+---
+
+## 11) Stream evaluation (`retriever.flow.evaluation`)
+
+```py
+def evaluate(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /) -> Iterator[tuple[float, dict[str, Any]]]: ...
+
+def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph: ...
+
+def step_parity(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /, *,
+                equal: Callable[[Any, Any], bool], inputs: Mapping[str, Behavior[Any]] | None = None,
+                schedule: Literal["own", "tick"] = "own") -> StepParity: ...
+```
+
+- `evaluate()` yields `(time, samples)` pairs in the supplied time order. Each sample dictionary maps output names to values from `Behavior.at(time)`.
+- `graph()` reads recorded dependencies without sampling. `StreamGraph(roots, nodes, edges)` maps output names to node IDs in `roots`. Each `StreamNode(id, op, dtype, shape, source, opaque)` describes a stream. `opaque` flags dependencies the graph cannot fully describe. Each `StreamEdge(operand_id, consumer_id, slot)` identifies a dependency by operand index, parameter name, or the `"schedule"` slot.
+- `step_parity()` runs a compiled program on finite, strictly increasing ticks and calls `equal(compiled_value, sampled_value)` for each output. It passes `inputs` and `schedule` to `step_program()`.
+- `StepParity(status, ticks, compared, mismatches, first_mismatch, reason)` reports completed ticks, the number of output comparisons, and counts and first times for mismatches by output name. `status` is `"match"`, `"mismatch"`, or `"incomplete"`. An incomplete result includes a reason, such as an unsupported expression or an empty comparison.
+
+```py
+from operator import eq
+
+from retriever import Behavior
+from retriever.flow.evaluation import evaluate, graph, step_parity
+
+times = [0.0, 1.0]
+values = Behavior.sampled(times, [2, 4])
+outputs = {"doubled": values * 2}
+
+for time, samples in evaluate(outputs, times):
+    print(f"{time:.1f} {samples['doubled']}")
+
+dependencies = graph(outputs)
+assert any(edge.consumer_id == dependencies.roots["doubled"] for edge in dependencies.edges)
+
+result = step_parity(outputs, times, equal=eq)
+print(result.status, result.compared)
+```
+
+```text
+0.0 4
+1.0 8
+match 2
+```
