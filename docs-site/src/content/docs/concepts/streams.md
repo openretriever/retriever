@@ -637,7 +637,7 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 ### Per-step evaluation (`step_program`)
 
-`step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. Import `step_program`, `StepProgram`, `StepState`, `BatchState`, `Masked`, and `StepCompileError` from `retriever.rt.step`.
+`step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. Import the compiler, its state types, and `step_parity()` from `retriever.rt.step`.
 
 ```python
 from retriever.rt.step import step_program

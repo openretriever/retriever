@@ -207,16 +207,18 @@ assert [complete.at(t) for t in times] == [False, False, True, True]
 Import path:
 
 ```py
+from retriever.flow import StepFlow, StepInput, StepOutput
 from retriever.rt.step import (
     BatchState,
     FirstTicks,
     Masked,
     StepCompileError,
+    StepParity,
     StepProgram,
     StepState,
+    step_parity,
     step_program,
 )
-from retriever.flow import StepFlow, StepInput, StepOutput
 ```
 
 - `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None, record_first=False) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
@@ -224,7 +226,8 @@ from retriever.flow import StepFlow, StepInput, StepOutput
 - `StepCompileError` (subclass of `TypeError`): raised when a node cannot be compiled (for example an opaque node not in `inputs=`, missing schedule on a memory node, non-constant `default` fill, `frozen_after` depending on `Behavior.time()`, or an expression-graph cycle).
 - `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`).
 - `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The Torch backend also returns each output as `Masked` containing tensors on the selected device. Torch is optional and rejects unsupported expressions without falling back to NumPy.
-- `retriever.rt.step.step_parity(..., equal=..., backend="numpy", device=None)` compares a compiled program with eager samples. With `backend="torch"`, the equality callback receives a `Masked` tensor pair as the compiled sample.
+- `step_parity(..., equal=..., backend="numpy", device=None) -> StepParity` compares a compiled program with eager samples. With `backend="torch"`, the equality callback receives a `Masked` tensor pair as the compiled sample.
+- `StepParity(status, ticks, compared, mismatches, first_mismatch, reason)` reports completed ticks, the number of output comparisons, and counts and first times for mismatches by output name. `status` is `"match"`, `"mismatch"`, or `"incomplete"`. An incomplete result includes a reason, such as an unsupported expression or an empty comparison.
 
 Torch `getitem` requires a result shape fixed at compile time. Keys can use constant integers, slices, `Ellipsis`, `None`, tuples of these indices, and constant integer index arrays. Boolean masks, Behavior-valued keys and other keys with data-dependent result shapes raise `StepCompileError` with the node key. The NumPy backend supports these forms. Both indexing and `norm(axis)` address the axes within each row's sample.
 
@@ -346,22 +349,19 @@ Guide: `docs/guide_sim.md`.
 def evaluate(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /) -> Iterator[tuple[float, dict[str, Any]]]: ...
 
 def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph: ...
-
-def step_parity(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /, *,
-                equal: Callable[[Any, Any], bool], inputs: Mapping[str, Behavior[Any]] | None = None,
-                schedule: Literal["own", "tick"] = "own") -> StepParity: ...
 ```
 
 - `evaluate()` yields `(time, samples)` pairs in the supplied time order. Each sample dictionary maps output names to values from `Behavior.at(time)`.
 - `graph()` reads recorded dependencies without sampling. `StreamGraph(roots, nodes, edges)` maps output names to node IDs in `roots`. Each `StreamNode(id, op, dtype, shape, source, opaque)` describes a stream. `opaque` flags dependencies the graph cannot fully describe. Each `StreamEdge(operand_id, consumer_id, slot)` identifies a dependency by operand index, parameter name, or the `"schedule"` slot.
-- `step_parity()` runs a compiled program on finite, strictly increasing ticks and calls `equal(compiled_value, sampled_value)` for each output. It passes `inputs` and `schedule` to `step_program()`.
-- `StepParity(status, ticks, compared, mismatches, first_mismatch, reason)` reports completed ticks, the number of output comparisons, and counts and first times for mismatches by output name. `status` is `"match"`, `"mismatch"`, or `"incomplete"`. An incomplete result includes a reason, such as an unsupported expression or an empty comparison.
+
+Use [step_parity()](#8-per-step-stream-evaluation-retrieverrtstep) from `retriever.rt.step` to compare compiled results with eager samples.
 
 ```py
 from operator import eq
 
 from retriever import Behavior
-from retriever.flow.evaluation import evaluate, graph, step_parity
+from retriever.flow.evaluation import evaluate, graph
+from retriever.rt.step import step_parity
 
 times = [0.0, 1.0]
 values = Behavior.sampled(times, [2, 4])

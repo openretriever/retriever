@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
-from retriever.rt._step.program import Masked, StepCompileError
+from retriever.rt._step._types import Masked, StepCompileError
 
 if TYPE_CHECKING:
     import torch
@@ -33,7 +33,7 @@ FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated
 TEMPORAL = FOLDS | {"frozen_after"}
 
 
-class TorchBackend:
+class TorchKernels:
     """Numeric tensors and boolean known masks on one device per tick."""
 
     def __init__(self, device: str | torch.device | None = None):
@@ -255,7 +255,7 @@ class TorchBackend:
             shape = (a.data.shape[0], *(1,) * (b.data.ndim - a.data.ndim), *a.data.shape[1:])
             a = Masked(a.data.reshape(shape), a.known.reshape(shape))
         elif b.data.ndim < a.data.ndim:
-            b, a = TorchBackend._align_rows(b, a)
+            b, a = TorchKernels._align_rows(b, a)
         return a, b
 
     @staticmethod

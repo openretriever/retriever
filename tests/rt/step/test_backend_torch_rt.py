@@ -9,7 +9,7 @@ import pytest
 from retriever import Behavior, event_stream
 from retriever.flow import always, sequence
 from retriever.flow.types import TimedBuffer
-from retriever.rt._step._torch import TorchBackend
+from retriever.rt._step._torch import TorchKernels
 from retriever.rt.step import FirstTicks, Masked, StepCompileError, StepProgram, step_parity, step_program
 
 
@@ -60,7 +60,7 @@ def test_step_program_torch_ingests_foreign_arrays_and_masks(tensor_device, expl
     torch, device = tensor_device
     sample = torch.tensor([1.0, float("nan"), -1.0], device=device, dtype=torch.float64)
     raw = ForeignArray(sample)
-    data, known = TorchBackend().ingest(raw)
+    data, known = TorchKernels().ingest(raw)
     assert raw.exports == 1
     assert data.device == sample.device and data.data_ptr() == sample.data_ptr()
     assert known.tolist() == [True, False, True]
@@ -144,7 +144,7 @@ import sys
 sys.path[:0] = PATHS
 sys.modules['torch'] = None
 from retriever import Behavior
-from retriever.rt._step._torch import TorchBackend
+from retriever.rt._step._torch import TorchKernels
 from retriever.rt.step import step_program
 x = Behavior.constant(True)
 assert step_program(x).replay([0.0])[1] == [True]

@@ -10,27 +10,18 @@ import math
 import os
 import subprocess
 import sys
-from importlib import import_module
 
 import numpy as np
 import numpy.ma as MA
 import pytest
 
 import retriever as rt
-import retriever.rt.step as step_api
 from retriever import Behavior
 from retriever.flow._behavior_values import norm
 from retriever.flow import StepFlow, StepInput
+from retriever.rt._step import _numpy
 from retriever.rt.step import Masked, StepCompileError, step_program
 
-
-sp_mod = import_module("retriever.rt._step.program")
-
-
-def test_step_program_public_exports_match_the_defining_module():
-    for name in ("step_program", "StepProgram", "StepState", "BatchState", "FirstTicks", "Masked", "StepCompileError"):
-        assert name in step_api.__all__
-        assert getattr(step_api, name) is getattr(sp_mod, name)
 
 
 # ---------------------------------------------------------------------------
@@ -216,12 +207,12 @@ def test_negative_control_a_changed_hold_is_detected():
 def test_negative_control_a_broken_kernel_is_detected(monkeypatch):
     times, slow, src = trace(4)
     g, r = src["g"], src["r"]
-    original = sp_mod._FOLD_KERNELS["latch"]
+    original = _numpy._FOLD_KERNELS["latch"]
 
     def no_reset(node, t, args, slot, fire):
         return original(node, t, args[:1], slot, fire)
 
-    monkeypatch.setitem(sp_mod._FOLD_KERNELS, "latch", no_reset)
+    monkeypatch.setitem(_numpy._FOLD_KERNELS, "latch", no_reset)
     mismatches, _, _, _ = parity({"lat": g.latch(r)}, times)
     assert mismatches.get("lat", 0) > 0
 

@@ -28,19 +28,13 @@ from typing import (
 )
 
 from retriever.flow.adapter import Adapter, Latest
-from retriever.flow.evaluation import StepParity, step_parity
 from retriever.flow.types import EventStream
-from retriever.rt._step.program import (
-    BatchState,
-    FirstTicks,
-    Masked,
-    StepCompileError,
-    StepProgram,
-    StepState,
-    step_program,
-)
 from retriever.error import ErrCode, FlowError
 from dataclasses import fields, is_dataclass
+
+from retriever.rt._step._types import BatchState, FirstTicks, Masked, StepCompileError, StepState
+from retriever.rt._step.parity import StepParity, step_parity
+from retriever.rt._step.program import StepProgram, step_program
 
 if TYPE_CHECKING:
     from retriever.rt.backend.interface import Publisher, Subscriber
@@ -58,6 +52,10 @@ __all__ = [
     "step_parity",
     "StepParity",
 ]
+
+for _name in __all__:
+    globals()[_name].__module__ = "retriever.rt.step"
+del _name
 
 logger = logging.getLogger(__name__)
 
