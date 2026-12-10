@@ -410,6 +410,41 @@ door.rising().events()[0]   # (0.5, True)
 len(door.rising().events()) # 1
 ```
 
+### `always(expr)`
+
+Conjunction of all scheduled observations so far (missing before the first).
+
+A false observation latches failure. A missing observation leaves the
+verdict unknown until a failure proves it false.
+
+```python
+from retriever import Behavior
+from retriever.flow import always
+
+times = [0, 1, 2, 3]
+positive = Behavior.sampled(times, [1.0, float("nan"), 0.0, 1.0]) > 0
+verdict = always(positive)
+assert [verdict.at(t) for t in [-1, *times]] == [None, True, None, False, False]
+```
+
+### `sequence(*stages)`
+
+Latch completion of ordered stages, at most one stage per sample.
+
+Stages are level predicates on the same schedule. Missing observations
+never advance a stage; a completed stage remains complete.
+
+```python
+from retriever import Behavior
+from retriever.flow import sequence
+
+times = [0, 1, 2, 3]
+ready = Behavior.sampled(times, [True, False, False, False])
+done = Behavior.sampled(times, [True, None, True, False])
+complete = sequence(ready, done)
+assert [complete.at(t) for t in times] == [False, False, True, True]
+```
+
 ---
 
 ## 9. Sampling with `at(t)`

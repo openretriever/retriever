@@ -7,6 +7,8 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
+- Ship `py.typed` in the distribution and document `retriever.flow.always()`
+  and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:
   - Top-level exports on `retriever`: `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, and `event_stream` (`Stream`, `Behavior`, and `EventStream` are also exported on `retriever.rt`, with full classes and `TimedBuffer`/`StreamExpr` in `retriever.flow.types`).
   - Pointwise operators (`+`, `-`, `*`, `/`, unary `-`, `abs`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `.eq()`, `.ne()`, three-valued `&`, `|`, `~`), dynamic masking and indexing (`b[key]`), reductions (`all`, `any`, `sum`, `max`, `min`, `mean`, `norm`), `between`, `clip`, `maximum`, `minimum`, `stack`, `single`, `is_set`, `is_missing`, and `default`.
