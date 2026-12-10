@@ -42,7 +42,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, cast
 
-from retriever.flow import Flow, Pipeline, Rate, Trigger, io
+from retriever.flow import Flow, Latest, Pipeline, Rate, Trigger, io
 
 
 @io
