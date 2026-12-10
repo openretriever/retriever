@@ -18,6 +18,14 @@ under "Changed" or "Breaking changes".
   - `retriever.sim.clock`: `Reference`, `rate_ticks(*, period=...)`, `elapsed(..., *, hz=...)`, `reference(..., *, after=..., hz=...)`, `previous_sample`, `frozen_after_reset(..., *, hz=...)`, and `Binding.clock(*, period=...)` using explicit keyword-only `period=` (seconds) and `hz=` (ticks/s).
   - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
 
+- `Pipeline.run_logical(until, *, start=0.0)` runs the pipeline in logical
+  time and returns a list of `StepResult` objects, one per tick of the
+  combined Rate clocks in `[start, until)`. It raises `ValueError` if
+  either bound is non-finite or the pipeline has no Rate clock.
+- `Pipeline.step()` and `PipelineStepper.step()` accept the keyword
+  `honor_rates=False`. Set it to `True` to run periodic flows only when
+  their own clocks tick.
+
 ### Changed
 
 - Breaking: use `EventStream.events()` to read events and `Behavior.at(t)` to sample a value. The alternate accessors have been removed.

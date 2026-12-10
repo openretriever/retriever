@@ -43,6 +43,19 @@ _CURRENT_STEP_TIME: ContextVar[Optional[float]] = ContextVar(
 )
 
 
+_CURRENT_HONOR_RATES: ContextVar[bool] = ContextVar(
+    "retriever_current_honor_rates", default=False,
+)
+
+
+def _periodic_tick_due(clock: Rate | Hybrid, previous: float | None, now: float) -> bool:
+    """Check the phase-zero grid using the tolerance for merged covering ticks."""
+    hz = clock.hz
+    if previous is None:
+        return abs(round(now * hz) / hz - now) <= 1e-9
+    return math.floor((now + 1e-9) * hz) > math.floor((previous + 1e-9) * hz)
+
+
 def current_step_time() -> Optional[float]:
     """Return the logical time of the active in-process step, if any."""
     return _CURRENT_STEP_TIME.get()
@@ -134,6 +147,8 @@ class InMemoryChannel:
         return True
 
     def take_wrapper_input(self, adapter: Adapter, now: float) -> _WrapperInput:
+        if isinstance(adapter, Prev):
+            return _WrapperInput(adapter, False, None)
         latest = self._engine.latest_event(now=now) if type(adapter) is Latest else None
         timestamp = self._pending_stamps.get(id(latest)) if latest is not None else None
         return _WrapperInput(adapter, self.take_visible_arrival(now), timestamp)
@@ -261,6 +276,7 @@ class PipelineStepper:
         self._initialized = False
         self._now: Optional[float] = None
         self._logical_start_time: Optional[float] = None
+        self._prev_rate_now: float | None = None
 
         self._build_io()
 
@@ -307,8 +323,17 @@ class PipelineStepper:
             except Exception:
                 pass
         self._now = None
+        self._prev_rate_now = None
         _CURRENT_STEP_TIME.set(None)
         self.reset_buffers()
+
+    def restart_rate_cursor(self) -> None:
+        """Restart periodic scheduling without resetting the flows or buffers."""
+        self._prev_rate_now = None
+        for node_id in self._composite_nodes:
+            inner = self._flows[node_id].flow._stepper
+            if inner is not None:
+                inner.restart_rate_cursor()
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -504,7 +529,8 @@ class PipelineStepper:
         self._inputs[node_id][logical_port] = channel
         self._adapters[node_id][logical_port] = adapter
 
-    def step(self, *, now: Optional[float] = None, dt: Optional[float] = None) -> StepResult:
+    def step(self, *, now: Optional[float] = None, dt: Optional[float] = None,
+             honor_rates: bool = False) -> StepResult:
         """
         Execute one discrete debugging step in-process.
 
@@ -538,6 +564,11 @@ class PipelineStepper:
         for channel in self._delayed:
             channel.advance(step_now)
         step_token = _CURRENT_STEP_TIME.set(step_now)
+        honor_rates = honor_rates or _CURRENT_HONOR_RATES.get()
+        rate_token = _CURRENT_HONOR_RATES.set(honor_rates)
+        previous = self._prev_rate_now
+        if honor_rates:
+            self._prev_rate_now = step_now
 
         try:
             executed: List[str] = []
@@ -563,7 +594,14 @@ class PipelineStepper:
                             (port, sample.take_wrapper_input()) for port, sample in sampled.items()
                         )
                 else:
-                    should_execute, fields = self._should_execute(clock, inputs)
+                    should_execute, fields = self._should_execute(
+                        clock, inputs, now=step_now if honor_rates else None,
+                    )
+                    periodic = isinstance(clock, Rate) or (
+                        isinstance(clock, Hybrid) and fields == ["..."]
+                    )
+                    if honor_rates and periodic:
+                        should_execute = _periodic_tick_due(clock, previous, step_now)
                 if not should_execute:
                     continue
 
@@ -610,26 +648,32 @@ class PipelineStepper:
                 outputs=outputs_snapshot,
             )
         finally:
+            _CURRENT_HONOR_RATES.reset(rate_token)
             _CURRENT_STEP_TIME.reset(step_token)
 
     @staticmethod
     def _should_execute(
-        clock: Clock, inputs: Mapping[str, InMemoryChannel | _SampledInput]
+        clock: Clock, inputs: Mapping[str, InMemoryChannel | _SampledInput],
+        *, now: float | None = None,
     ) -> tuple[bool, List[str]]:
+        def arrived(channel: InMemoryChannel | _SampledInput) -> bool:
+            if now is not None and isinstance(channel, InMemoryChannel):
+                return channel.take_visible_arrival(now)
+            return channel.new_arrival()
         if isinstance(clock, Rate):
             return True, ["..."]
 
         if isinstance(clock, Trigger):
             for field in clock.fields:
                 ch = inputs.get(field)
-                if ch is not None and ch.new_arrival():
+                if ch is not None and arrived(ch):
                     return True, [field]
             return False, []
 
         if isinstance(clock, Hybrid):
             for field in clock.trigger_fields:
                 ch = inputs.get(field)
-                if ch is not None and ch.new_arrival():
+                if ch is not None and arrived(ch):
                     return True, [field]
             return True, ["..."]
 
