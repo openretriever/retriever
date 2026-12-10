@@ -8,7 +8,7 @@ from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
-from retriever.rt._step.program import Masked
+from retriever.rt._step.program import Masked, StepCompileError
 
 if TYPE_CHECKING:
     import torch
@@ -21,12 +21,14 @@ _BINARY_ARITH = {"add": operator.add, "sub": operator.sub, "mul": operator.mul,
 _UNARY_ARITH = {"neg": operator.neg, "abs": operator.abs}
 _NUMPY_UFUNCS = {"add": "add", "sub": "subtract", "mul": "multiply", "truediv": "true_divide"}
 _WEAK_SCALARS = {"i": int, "u": int, "f": float, "c": complex}
+_FOLD_SCALARS = (bool, int, float, complex)
 BINARY_ARITH = frozenset(_BINARY_ARITH)
 POINTWISE = frozenset(_COMPARE | _BINARY_ARITH | _UNARY_ARITH) | {
     "on", "and", "or", "not", "is_set", "is_missing", "all", "any",
 }
-FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when"})
+FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when", "rising", "fold_timed"})
 TEMPORAL = FOLDS | {"frozen_after"}
+
 
 class TorchBackend:
     """Numeric tensors and boolean known masks on one device per tick."""
@@ -440,6 +442,11 @@ class TorchBackend:
         if isinstance(indices, list):
             indices = self.torch.tensor(indices, dtype=self.torch.long, device="cpu")
         take = indices.to(data.device, non_blocking=data.is_cuda)
+        if op == "fold_timed":
+            initial = slot[2]
+            value = Masked(self._take_fold_rows(output.data, initial.data, take),
+                           self._take_fold_rows(output.known, initial.known, take))
+            return value.data, value, initial
         fill = float("nan") if op in ("held_time", "held_for") else 0
         data = self._take_rows(data, take, fill)
         if op == "captured_at":
@@ -452,6 +459,149 @@ class TorchBackend:
             return data, output, self._take_rows(slot[2], take, float("nan"))
         # Tick-mode folds replace their cached output before consumers read it.
         return data, output
+
+    def _take_fold_rows(self, data: torch.Tensor, initial: torch.Tensor, take: torch.Tensor) -> torch.Tensor:
+        storage = self._indexable_storage(data)
+        fill = self._indexable_storage(initial).unsqueeze(0)
+        return self.torch.cat((storage, fill)).index_select(0, take).view(data.dtype)
+
+    def rising(self, sample: Masked, slot: tuple | None, *, fire: bool, batched: bool) -> tuple[tuple, Masked]:
+        if sample.data.ndim != int(batched):
+            raise TypeError("Behavior.rising needs a scalar boolean value (got an array value)")
+        old = self.torch.zeros_like(sample.known) if slot is None else slot[0].to(sample.data.device)
+        current = (sample.data.bool() & sample.known) if fire else old
+        edge = current & ~old
+        return (current, None), Masked(edge, self.torch.ones_like(edge))
+
+    @staticmethod
+    def check_rising_reducer(op: str, initial: Any, path: str) -> None:
+        # A live batch needs one dtype and shape even when only some rows fire.
+        if initial is None or (op == "add" and type(initial) is bool):
+            raise StepCompileError(
+                f"step_program: fold_timed at {path} requires a dtype-stable numeric initial value for rising()")
+        if op in ("max", "min"):
+            choose = max if op == "max" else min
+            try:
+                meta = np_module().asarray(initial)
+                stable = choose(initial, True) is initial or (meta.dtype.kind == "b" and meta.ndim == 0)
+            except (TypeError, ValueError):
+                stable = False
+            if not stable:
+                raise StepCompileError(
+                    f"step_program: fold_timed at {path} with {op} can change the dtype or shape on a rising edge. "
+                    "Use numpy.maximum or numpy.minimum for elementwise extrema.")
+
+    def fold_value(self, raw: Any, device: torch.device) -> tuple[Masked, type | None]:
+        """Import a logged value without replacing raw NaN with a masked operand."""
+        np = np_module()
+        if raw is None:
+            return self.missing((), device), type(None)
+        dtype = type(raw) if type(raw) in _FOLD_SCALARS else None
+        if isinstance(raw, np.ma.MaskedArray):
+            value = Masked(self.as_tensor(np.ma.getdata(raw), device),
+                           self.as_tensor(~np.ma.getmaskarray(raw), device))
+        else:
+            data = self.as_tensor(raw, device)
+            value = Masked(data, self.torch.ones_like(data, dtype=self.torch.bool))
+        return value, dtype
+
+    @staticmethod
+    def move_fold_value(acc: tuple[Masked, type | None], device: torch.device) -> tuple[Masked, type | None]:
+        value, weak = acc
+        return Masked(value.data.to(device), value.known.to(device)), weak
+
+    @staticmethod
+    def fold_output(acc: tuple[Masked, type | None]) -> Masked:
+        value = acc[0]
+        if value.data.is_floating_point() or value.data.is_complex():
+            return Masked(value.data, value.known & ~value.data.isnan())
+        return value
+
+    @classmethod
+    @lru_cache(maxsize=256)
+    def _event_dtype(cls, op: str, left: torch.dtype, right: torch.dtype,
+                     left_weak: type | None, right_weak: type | None) -> tuple[torch.dtype, type | None]:
+        import torch
+
+        if op == "add" and left_weak and right_weak:
+            dtype = max((left_weak, right_weak, int), key=_FOLD_SCALARS.index)
+            return torch.from_numpy(np_module().empty((), dtype=dtype)).dtype, dtype
+        np = np_module()
+        ufunc = getattr(np, op.removeprefix("numpy_"))
+        operands = tuple(weak if weak in (int, float, complex) else cls._numpy_dtype(dtype)
+                         for dtype, weak in ((left, left_weak), (right, right_weak)))
+        result = ufunc.resolve_dtypes((*operands, None))[2]
+        return torch.from_numpy(np.empty((), dtype=result)).dtype, None
+
+    def _fold_where(self, take: torch.Tensor, new: torch.Tensor, old: torch.Tensor) -> torch.Tensor:
+        return self.torch.where(take, self._indexable_storage(new), self._indexable_storage(old)).view(old.dtype)
+
+    def _ordered_fold_operand(self, data: torch.Tensor) -> torch.Tensor:
+        storage = self._indexable_storage(data)
+        if storage.dtype != data.dtype:
+            return storage ^ self.torch.iinfo(storage.dtype).min
+        return storage
+
+    def reduce_event(self, op: str, acc: tuple[Masked, type | None],
+                     event: tuple[Masked, type | None], *, live: bool = False) -> tuple[Masked, type | None]:
+        a, aw = acc
+        b, bw = event
+        if aw is type(None) or bw is type(None):
+            raise TypeError("fold_timed: numeric reducers cannot combine None with an event value")
+        python_extreme = op in ("max", "min")
+        if python_extreme:
+            if not live and (a.data.numel() != 1 or b.data.numel() != 1):
+                raise ValueError("fold_timed: max and min need scalar values. Use numpy.maximum or numpy.minimum for arrays.")
+            if a.data.is_complex() or b.data.is_complex():
+                raise TypeError("fold_timed: max and min cannot order complex values")
+            dtype = a.data.dtype
+            left, right = a.data, b.data.to(dtype)
+            weak = aw
+        else:
+            dtype, weak = self._event_dtype(op, a.data.dtype, b.data.dtype, aw, bw)
+            left, right = a.data.to(dtype), b.data.to(dtype)
+        if op in ("add", "numpy_add"):
+            data = (self._indexable_storage(left) + self._indexable_storage(right)).view(dtype)
+            return Masked(data, a.known & b.known), weak
+
+        compare = operator.gt if op in ("max", "numpy_maximum") else operator.lt
+        x, y = self._ordered_fold_operand(left), self._ordered_fold_operand(right)
+        if left.is_complex():
+            take = compare(y.real, x.real) | ((y.real == x.real) & compare(y.imag, x.imag))
+        else:
+            take = compare(y, x)
+        if python_extreme:
+            # Python keeps the first argument on ties and unordered comparisons.
+            take = take & a.known & b.known
+            known = self.torch.where(take, b.known, a.known)
+        else:
+            if dtype != self.torch.float16 and not left.is_complex():
+                take = take | (y == x)
+            if left.is_floating_point() or left.is_complex():
+                take = ~left.isnan() & (take | right.isnan())
+            known = a.known & b.known
+        return Masked(self._fold_where(take, right, left), known), weak
+
+    def fold_rising(self, op: str, edge: torch.Tensor, initial: Any, slot: tuple | None, *,
+                    batched: bool) -> tuple[tuple, Masked]:
+        if slot is None:
+            start, weak = self.fold_value(initial, edge.device)
+            previous = self.repeat_rows(start, len(edge)) if batched else start
+        else:
+            _, previous, start = slot
+            weak = type(initial) if type(initial) in _FOLD_SCALARS else None
+            start, _ = self.move_fold_value((start, weak), edge.device)
+            previous, _ = self.move_fold_value((previous, None), edge.device)
+        # The payload of a rising edge is always True. Select with the edge
+        # mask, so False ticks leave the accumulator untouched.
+        if batched:
+            edge = self._pad_sample_axes(edge, previous.data.ndim)
+        event = Masked(self.torch.ones_like(edge), self.torch.ones_like(edge))
+        result, _ = self.reduce_event(op, (previous, weak), (event, bool), live=True)
+        current = Masked(self._fold_where(edge, result.data, previous.data.to(result.data.dtype)),
+                         self.torch.where(edge, result.known, previous.known))
+        start = Masked(start.data.to(result.data.dtype), start.known)
+        return (current.data, current, start), self.fold_output((current, None))
 
     def latch_step(self, args: list[Masked], state: torch.Tensor | None, *,
                    shape: tuple[int, ...] | None, batched: bool) -> tuple[torch.Tensor, Masked]:

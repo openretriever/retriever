@@ -998,6 +998,23 @@ class EventTimes:
         return f"EventTimes({self.stream!r})"
 
 
+FOLD_REDUCER_NAMES = "operator.add, max, min, numpy.add, numpy.maximum, numpy.minimum"
+
+
+def fold_reducer(fn: Any) -> Optional[str]:
+    """Recognize binary reducers by identity. Other callbacks take a timestamp."""
+    for reducer, name in ((operator.add, "add"), (max, "max"), (min, "min")):
+        if fn is reducer:
+            return name
+    if type(fn).__name__ != "ufunc":
+        return None
+    np = np_module()
+    for name in ("add", "maximum", "minimum"):
+        if fn is getattr(np, name):
+            return "numpy_" + name
+    return None
+
+
 class FixedTimes:
     """Schedule made of a fixed, sorted tuple of times."""
 

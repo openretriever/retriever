@@ -553,7 +553,7 @@ class EventStream(Stream[T]):
             return acc
         return Behavior(folded, schedule=_bv.EventTimes(self))
 
-    def fold_timed(self, initial: U, fn: Callable[[U, float, T], U]) -> "Behavior[U]":
+    def fold_timed(self, initial: U, fn: Callable[[U, float, T], U] | Callable[[U, T], U]) -> "Behavior[U]":
         """
         Accumulate events with their timestamps into a Behavior.
 
@@ -566,6 +566,12 @@ class EventStream(Stream[T]):
         Events must be in non-decreasing timestamp order (as port buffers
         are); a decreasing timestamp raises ``ValueError``.
 
+        The binary reducers ``operator.add``, ``max``, ``min``, ``numpy.add``,
+        ``numpy.maximum`` and ``numpy.minimum`` are called as ``fn(acc, value)``.
+        They receive the logged value, including any NaN or mask, just as a
+        timestamp-aware callback does. Use the NumPy reducers for elementwise
+        extrema of arrays.
+
         Unlike `fold`, the result keeps an incremental cache: sampling at
         non-decreasing times folds each event once (amortized O(1) per event,
         plus the cost of reading `events()`). Sampling earlier than the last
@@ -575,19 +581,26 @@ class EventStream(Stream[T]):
         Example:
             # Count clicks and remember the time of the last one
             count_and_last = clicks.fold_timed((0, None), lambda acc, ts, v: (acc[0] + 1, ts))
+
+            # Rising events carry True, so adding them to an integer counts them.
+            click_count = button_pressed.rising().fold_timed(0, operator.add)
         """
+        reducer = _bv.fold_reducer(fn)
+        timed = cast(Callable[[U, float, T], U], fn)
+        binary = cast(Callable[[U, T], U], fn)
         tf = _bv.TimeFold(
             self.events,
             key=lambda item: item[0],
             start=lambda: initial,
-            step=lambda acc, item, prev: fn(acc, item[0], item[1]),
+            step=(lambda acc, item, prev: timed(acc, item[0], item[1])) if reducer is None
+                 else lambda acc, item, prev: binary(acc, item[1]),
             dedupe=False,
             what="EventStream.fold_timed",
         )
         return Behavior(
             tf.acc_at,
             schedule=_bv.EventTimes(self),
-            expr=StreamExpr("fold_timed", (), _params(stream=self, initial=initial, fn=fn)),
+            expr=StreamExpr("fold_timed", (), _params(stream=self, initial=initial, fn=fn, reducer=reducer)),
         )
 
     def snapshot(self, behavior: "Behavior[U]") -> "EventStream[Tuple[T, U]]":
@@ -976,6 +989,14 @@ def _is_finite_real(x: Any) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _RecordedEvents:
+    pairs: tuple
+
+    def __call__(self) -> TimedBuffer:
+        return TimedBuffer(self.pairs)
+
+
 def _pairs_to_event_stream(pairs_iterable: Iterable[Any], what: str) -> "EventStream[Any]":
     pairs: List[Tuple[float, Any]] = []
     prev_t: Optional[float] = None
@@ -991,7 +1012,7 @@ def _pairs_to_event_stream(pairs_iterable: Iterable[Any], what: str) -> "EventSt
         prev_t = ts
     frozen = tuple(pairs)
     dtype, shape = _samples.uniform_meta(v for _, v in frozen)
-    return EventStream(lambda: TimedBuffer(frozen), dtype=dtype, shape=shape)
+    return EventStream(_RecordedEvents(frozen), dtype=dtype, shape=shape)
 
 
 @dataclass(frozen=True, eq=False)
@@ -2718,7 +2739,7 @@ def _stream_from(
                 for t, v in zip(arr, value)
             )
             dtype, shape = _samples.sampled_meta(value)
-            return EventStream(lambda: TimedBuffer(pairs), dtype=dtype, shape=shape)
+            return EventStream(_RecordedEvents(pairs), dtype=dtype, shape=shape)
         return Behavior.sampled(times, value, initial=initial)
 
     if callable(value):

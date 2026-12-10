@@ -1,6 +1,7 @@
+import operator
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from retriever import Behavior, event_stream
 from retriever.rt._step._torch import TorchBackend
 from retriever.rt.step import Masked, StepCompileError, StepProgram, step_program
+from retriever.flow.types import TimedBuffer
 
 
 @pytest.fixture(params=["cpu", "cuda"])
@@ -218,11 +220,189 @@ def test_torch_batch_keeps_lanes_separate_for_array_ops(tensor_device):
         batch.step_batch(state, 0.75, rows, row_ids=[0])
 
 
-def test_torch_batch_rejects_fold_timed_callbacks():
-    pytest.importorskip("torch")
-    expression = event_stream([(0.0, True)]).fold_timed(False, lambda _, t, v: v)
-    with pytest.raises(StepCompileError, match="does not support 'fold_timed' at out"):
-        step_program(expression, schedule="tick", backend="torch")
+def test_torch_batch_rejects_fold_timed_callbacks(tensor_device):
+    _, device = tensor_device
+    expression = event_stream([(0.0, True)]).fold_timed(0, lambda acc, t, v: acc + 1)
+    with pytest.raises(StepCompileError, match=r"'fold_timed' at out.*operator.add, max, min, numpy.add,"
+                                               r" numpy.maximum, numpy.minimum"):
+        step_program(expression, schedule="tick", backend="torch", device=device)
+
+
+_EVENT_REDUCERS = (operator.add, max, min, np.add, np.maximum, np.minimum)
+
+
+@pytest.mark.parametrize("reducer", _EVENT_REDUCERS, ids=("add", "max", "min", "np-add", "np-max", "np-min"))
+def test_fold_timed_logged_events(tensor_device, reducer):
+    torch, device = tensor_device
+    initial = np.float32(2)
+    events = [(1.0, np.float32(7)), (1.0, np.float32(-3)), (3.0, np.float32(np.nan)),
+              (4.0, np.float32(10)), (4.0, np.float32(-5))]
+    source = event_stream(events)
+    folded = source.fold_timed(initial, reducer)
+    host = step_program(folded)
+    tensor = step_program(folded, backend="torch", device=device, schedule="tick")
+    single = step_program(folded, backend="torch", device=device, schedule="tick")
+    host_state, batch_state, single_state = host.init(), None, None
+    for t, rows in [(0, [1, 2]), (1, [2, 1, 3]), (2, [3]), (3.5, [4, 3]), (4, []), (5, [1, 4])]:
+        host_state, expected = host.step(host_state, t, {})
+        offline = folded.at(t)
+        if np.isnan(offline):
+            assert expected is None
+        else:
+            assert type(expected) is type(offline) and expected == offline
+        with detect_cuda_sync(torch, device):
+            batch_state, out = tensor.step_batch(batch_state, t, {}, row_ids=np.asarray(rows, dtype=np.int64))
+            single_state, one = single.step_batch(single_state, t, {}, row_ids=(0,))
+        assert out.data.shape == (len(rows),) and out.data.dtype == torch.float32
+        assert_same_value(Masked(one.data[0], one.known[0]), expected, device)
+        for i in range(len(rows)):
+            assert_same_value(Masked(out.data[i], out.known[i]), expected, device)
+
+
+@pytest.mark.parametrize("reducer", (operator.add, np.add, np.maximum, np.minimum))
+def test_fold_timed_vector_masks(tensor_device, reducer):
+    torch, device = tensor_device
+    initial = np.array([1, 2, 3], dtype=np.float32)
+    first = np.ma.array([5, -9, np.nan], dtype=np.float32, mask=[True, False, False])
+    second = np.array([6, -10, 9], dtype=np.float32)
+    folded = event_stream([(1, first), (2, second)]).fold_timed(initial, reducer)
+    host = step_program(folded)
+    batch = step_program(folded, schedule="tick", backend="torch", device=device)
+    one_state, batch_state, host_state = None, None, host.init()
+    for t in range(3):
+        host_state, expected = host.step(host_state, t, {})
+        with detect_cuda_sync(torch, device):
+            batch_state, result = batch.step_batch(batch_state, t, {}, row_ids=(1, 2))
+            one_state, one = batch.step_batch(one_state, t, {}, row_ids=(0,))
+        assert result.data.shape == (2, 3)
+        for i in range(2):
+            assert_same_value(Masked(result.data[i], result.known[i]), expected, device)
+        assert_same_value(Masked(one.data[0], one.known[0]), expected, device)
+
+
+@pytest.mark.parametrize("reducer", _EVENT_REDUCERS, ids=("add", "max", "min", "np-add", "np-max", "np-min"))
+def test_fold_timed_device_resident_event_values(tensor_device, reducer):
+    torch, device = tensor_device
+    events = [(1, np.float32(-3)), (2, np.float32(4)), (3, np.float32(np.nan))]
+    initial = np.float32(2)
+    recorded = TimedBuffer((t, torch.as_tensor(v, device=device)) for t, v in events)
+    host = step_program(event_stream(events).fold_timed(initial, reducer))
+    device_initial = torch.as_tensor(initial, device=device)
+    batch = step_program(recorded.fold_timed(device_initial, reducer),
+                         schedule="tick", backend="torch", device=device)
+    host_state, state, one_state = host.init(), None, None
+    for t in range(4):
+        host_state, expected = host.step(host_state, t, {})
+        with detect_cuda_sync(torch, device):
+            state, out = batch.step_batch(state, t, {}, row_ids=(1, 2))
+            one_state, one = batch.step_batch(one_state, t, {}, row_ids=(0,))
+        for i in range(2):
+            assert_same_value(Masked(out.data[i], out.known[i]), expected, device)
+        assert_same_value(Masked(one.data[0], one.known[0]), expected, device)
+
+
+def test_fold_timed_growing_log_and_prefix_replacement(tensor_device):
+    torch, device = tensor_device
+    log = TimedBuffer()
+    folded = log.fold_timed(2, operator.add)
+    host = step_program(folded)
+    tensor = step_program(folded, backend="torch", device=device)
+    host_state, tensor_state = host.init(), tensor.init()
+    for t, history, expected in [
+        (0, [(1, 2)], 2), (1, [(1, 2), (1, 3), (3, 10)], 7),
+        (2, [(1, 2), (1, 3), (3, 10)], 7), (3, [(3, 10)], 12), (4, [], 2),
+    ]:
+        log[:] = history
+        host_state, cpu = host.step(host_state, t, {})
+        with detect_cuda_sync(torch, device):
+            tensor_state, result = tensor.step(tensor_state, t, {})
+        assert cpu == folded.at(t) == expected
+        assert_same_value(result, expected, device)
+
+
+@pytest.mark.parametrize("reducer", (max, min))
+def test_fold_timed_python_extrema_keep_winner_dtype(tensor_device, reducer):
+    _, device = tensor_device
+    sign = 1 if reducer is max else -1
+    folded = event_stream([(1, np.float64(sign * 2)), (2, np.int16(sign * 3)),
+                           (3, np.float32(sign * 3)), (4, np.float32(sign * 4))]).fold_timed(
+                               np.int8(sign), reducer)
+    host = step_program(folded)
+    tensor = step_program(folded, backend="torch", device=device)
+    host_state, tensor_state = host.init(), tensor.init()
+    for t in range(5):
+        host_state, expected = host.step(host_state, t, {})
+        tensor_state, result = tensor.step(tensor_state, t, {})
+        assert_same_value(result, expected, device)
+
+
+@pytest.mark.parametrize("reducer", _EVENT_REDUCERS, ids=("add", "max", "min", "np-add", "np-max", "np-min"))
+def test_fold_timed_raw_none_is_not_a_numeric_operand(tensor_device, reducer):
+    _, device = tensor_device
+    folded = event_stream([(1, None)]).fold_timed(2, reducer)
+    for program in (step_program(folded), step_program(folded, backend="torch", device=device)):
+        state, _ = program.step(program.init(), 0, {})
+        with pytest.raises(TypeError):
+            program.step(state, 1, {})
+    with pytest.raises(TypeError):
+        folded.at(1)
+
+
+@pytest.mark.parametrize("reducer", _EVENT_REDUCERS, ids=("add", "max", "min", "np-add", "np-max", "np-min"))
+def test_fold_timed_rising_follows_row_ids(tensor_device, reducer):
+    torch, device = tensor_device
+    signal = Behavior.sampled([0], [False])
+    initial = 4 if reducer is operator.add or reducer is np.add else reducer is min or reducer is np.minimum
+    folded = signal.rising().fold_timed(initial, reducer)
+    options = dict(inputs={"signal": signal}, schedule="tick")
+    host = step_program(folded, **options)
+    batch = step_program(folded, **options, backend="torch", device=device)
+    rows_by_tick = [(1, 2, 3), (1, 2, 3), (3, 1), (1, 4, 2, 3), (3, 4, 5, 2), (), (3, 4), (4, 3)]
+    samples_by_tick = [(True, True, False), (False, None, True), (True, True), (None, True, True, False),
+                       (True, True, False, True), (), (True, True), (True, False)]
+    state, references = None, {}
+    for tick, (ids, samples) in enumerate(zip(rows_by_tick, samples_by_tick)):
+        data = torch.tensor([bool(v) for v in samples], dtype=torch.bool, device=device)
+        known = torch.tensor([v is not None for v in samples], dtype=torch.bool, device=device)
+        with detect_cuda_sync(torch, device):
+            state, out = batch.step_batch(state, tick, {"signal": Masked(data, known)}, row_ids=ids)
+        assert out.data.shape == (len(ids),)
+        next_references = {}
+        for i, (row_id, sample) in enumerate(zip(ids, samples)):
+            hs, ts = references.get(row_id, (host.init(), None))
+            hs, expected = host.step(hs, tick, {"signal": sample})
+            ts, one = batch.step_batch(ts, tick, {"signal": Masked(data[i:i + 1], known[i:i + 1])}, row_ids=(row_id,))
+            next_references[row_id] = hs, ts
+            assert_same_value(Masked(out.data[i], out.known[i]), expected, device)
+            assert_same_value(Masked(one.data[0], one.known[0]), expected, device)
+        references = next_references
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64), ids=("float32", "float64"))
+def test_fold_timed_add_drift(tensor_device, dtype):
+    torch, device = tensor_device
+    ticks = 100_000
+    folded = event_stream((t, dtype(0.1)) for t in range(ticks)).fold_timed(dtype(0), operator.add)
+    host = step_program(folded)
+    tensor = step_program(folded, schedule="tick", backend="torch", device=device)
+    hs, state, one_state = host.init(), None, None
+    expected_trace = np.empty(ticks, dtype=dtype)
+    trace = torch.empty((ticks, 3), dtype=torch.float32 if dtype is np.float32 else torch.float64, device=device)
+    for t in range(ticks):
+        hs, expected = host.step(hs, t, {})
+        expected_trace[t] = expected
+        with detect_cuda_sync(torch, device) if t < 3 else nullcontext():
+            state, out = tensor.step_batch(state, t, {}, row_ids=(1, 2))
+            one_state, one = tensor.step_batch(one_state, t, {}, row_ids=(0,))
+            trace[t, :2] = out.data
+            trace[t, 2:] = one.data
+        if t in (0, 999, 9_999, ticks - 1):
+            assert_same_value(out, np.full(2, expected, dtype=dtype), device)
+            assert_same_value(one, np.full(1, expected, dtype=dtype), device)
+    np.testing.assert_array_equal(trace.cpu().numpy(), np.broadcast_to(expected_trace[:, None], trace.shape))
+    np.testing.assert_array_equal(expected, folded.at(ticks - 1))
+    exact = ticks * float(dtype(0.1))
+    assert abs(float(expected) - exact) < (2.0 if dtype is np.float32 else 1e-7)
 
 
 _TEMPORAL_ROWS = [tuple(range(8)), tuple(range(8)), (7, 5, 2), (5, 2, 7, 8),

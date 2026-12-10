@@ -90,7 +90,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, N
 from retriever._internal import sample_values as _samples
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
-from retriever.flow.types import Behavior, EventStream, Stream, _meta
+from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -842,6 +842,13 @@ class StepProgram:
         if e.op == "hold":
             stream = e.params.get("stream")
             deps.append(stream)
+        if e.op == "fold_timed":
+            if e.params.get("reducer") is None:
+                raise StepCompileError(
+                    f"step_program: does not support 'fold_timed' at {path} with this callback. "
+                    f"Supported reducers: {_bv.FOLD_REDUCER_NAMES}")
+            stream = e.params["stream"]
+            return [stream] if _built_events(stream) else []
         for sched in (getattr(s, "schedule", None), e.params.get("schedule") if e.op == "on" else None):
             if isinstance(sched, _bv.EventTimes) and _built_events(sched.stream):
                 deps.append(sched.stream)
@@ -893,6 +900,24 @@ class StepProgram:
                     self._consts[idx] = constant
             return
         if op == "time":
+            return
+        if op == "fold_timed":
+            stream = e.params["stream"]
+            if _built_events(stream):
+                node.args = (self._ids[id(stream)],)
+                if self._torch is not None:
+                    self._torch.check_rising_reducer(e.params["reducer"], e.params["initial"], path)
+            elif self._torch is not None and e.params["reducer"] in ("max", "min"):
+                initial = e.params["initial"]
+                if not isinstance(initial, self._torch.torch.Tensor):
+                    initial = _np().asarray(initial)
+                if (isinstance(initial, self._torch.torch.Tensor) or stream.dtype != initial.dtype
+                        or stream.shape != initial.shape or initial.dtype.kind == "c"):
+                    # Python extrema return the winning operand unchanged. For
+                    # heterogeneous host logs track the winner's representation
+                    # without inspecting the device accumulator.
+                    node.run = e.params["fn"]
+            node.slot = self._new_slot()
             return
         if op == "sampled" or (op == "hold" and not _built_events(e.params.get("stream"))):
             raise StepCompileError(
@@ -1124,7 +1149,8 @@ class StepProgram:
         if indices is not None and state_device is not None:
             slots = list(previous.slots)
             for node in self._nodes:
-                if node.slot is not None and slots[node.slot] is not _START:
+                if (node.slot is not None and slots[node.slot] is not _START
+                        and (node.op != "fold_timed" or node.args)):
                     slots[node.slot] = tensor.reorder_slot(node.op, slots[node.slot], indices)
             previous = StepState(previous.t, tuple(slots))
         next_step, out = self._step(previous, t, columns, None, batch_size=len(ids))
@@ -1224,6 +1250,25 @@ class StepProgram:
                              if tensor is not None
                              else _nan_rule(node.run(t, args)))
                 continue
+            if op == "fold_timed":
+                slot = slots[node.slot]
+                initial = node.params["initial"]
+                if args:
+                    if tensor is None:
+                        acc = initial if slot is _START else slot
+                        if bool(args[0].d):
+                            acc = node.params["fn"](acc, True)
+                        slots[node.slot], v = acc, _fold_output(acc)
+                    else:
+                        slots[node.slot], v = tensor.fold_rising(
+                            node.params["reducer"], args[0].data, initial,
+                            None if slot is _START else slot, batched=batch_size is not None)
+                else:
+                    slots[node.slot], v = self._step_logged_fold(node, slot, t, device)
+                    if tensor is not None and batch_size is not None:
+                        v = tensor.repeat_rows(v, batch_size)
+                values[i] = v
+                continue
             if op == _FROZEN:
                 slot = slots[node.slot]
                 if tensor is None:
@@ -1249,7 +1294,10 @@ class StepProgram:
                 fire = fired[g] = self._groups[g].fires(t, values)
             if tensor is not None:
                 slot = slots[node.slot]
-                if op == "captured_at":
+                if op == "rising":
+                    slots[node.slot], v = tensor.rising(
+                        args[0], None if slot is _START else slot, fire=fire, batched=batch_size is not None)
+                elif op == "captured_at":
                     p = node.params
                     memory, v = tensor.captured_at(
                         args[0], None if slot is _START else slot,
@@ -1297,6 +1345,43 @@ class StepProgram:
         if self._out_kind == "sequence":
             return new_state, out
         return new_state, dict(zip(self._out_names, out))
+
+    def _step_logged_fold(self, node: _Node, slot: Any, t: float, device: TorchDevice | None) -> tuple:
+        initial = node.params["initial"]
+        events, start, stop, reset = _fold_events(node.params["stream"], t, None if slot is _START else slot[2])
+        cursor = (stop, events[0][0], events[stop - 1][0]) if stop else (0, None, None)
+        tensor = self._torch
+        if tensor is None:
+            acc = initial if reset else slot[0]
+            for k in range(start, stop):
+                acc = node.params["fn"](acc, events[k][1])
+            return (acc, None, cursor), _fold_output(acc)
+
+        acc = tensor.fold_value(initial, device) if reset else tensor.move_fold_value(slot[1], device)
+        winner = initial if reset else slot[3]
+        op = node.params["reducer"]
+        for k in range(start, stop):
+            raw = events[k][1]
+            if op == "add" and (isinstance(raw, (list, tuple)) or isinstance(initial, (list, tuple))):
+                raise TypeError("fold_timed: use NumPy arrays for numeric operator.add. Python sequences concatenate.")
+            event = tensor.fold_value(raw, device)
+            if node.run is not None:
+                left, right = acc[0].data, event[0].data
+                heterogeneous = left.dtype != right.dtype or left.shape != right.shape or left.is_complex()
+                if isinstance(winner, tensor.torch.Tensor) or isinstance(raw, tensor.torch.Tensor):
+                    if heterogeneous:
+                        raise TypeError("fold_timed: max and min on tensor events require a common real dtype and shape")
+                    if isinstance(raw, tensor.torch.Tensor):
+                        winner = raw
+                else:
+                    selected = node.run(winner, raw)
+                    if heterogeneous:
+                        acc = event if selected is raw else acc
+                        winner = selected
+                        continue
+                    winner = selected
+            acc = tensor.reduce_event(op, acc, event)
+        return (acc[0].data, acc, cursor, winner), tensor.fold_output(acc)
 
     def _check_skipped(self, prev: float, t: float, fires: Optional[Mapping[int, bool]]) -> None:
         """Refuse a step that passes over a time of a memory node's schedule (``schedule="own"``).
@@ -1354,6 +1439,34 @@ def _public_out(v: _V) -> Any:
 def _op_name(s: Any) -> str:
     e = getattr(s, "expr", None)
     return "opaque" if e is None else e.op
+
+
+def _fold_events(stream: EventStream, t: float, cursor: tuple | None) -> tuple:
+    """Find the next span using the same consumed-prefix checks as TimeFold."""
+    read = stream.events
+    events = read.pairs if isinstance(read, _RecordedEvents) else read()
+    if events is None:
+        raise ValueError("EventStream.fold_timed: the sampling schedule returned None (unknown)")
+    start, first, last = (0, None, None) if cursor is None else cursor
+    reset = cursor is None or bool(start and (
+        start > len(events) or events[0][0] != first or events[start - 1][0] != last))
+    if reset:
+        start, last = 0, None
+    stop = start
+    while stop < len(events):
+        ts = events[stop][0]
+        if ts > t:
+            break
+        if last is not None and ts < last:
+            raise ValueError(f"EventStream.fold_timed: times must be non-decreasing; got {ts!r} after {last!r}")
+        stop += 1
+        last = ts
+    return events, start, stop, reset
+
+
+def _fold_output(acc: Any) -> _V:
+    """Keep the reducer's raw accumulator for the next event, and mask NaN on output."""
+    return _ingest(_bv.nan_as_missing(acc))
 
 
 def _outputs(outputs: Any) -> Tuple[str, List[str], List[Any]]:
@@ -1632,7 +1745,12 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     true division, negation, absolute value, comparisons (using PyTorch dtype promotion),
     boolean logic, ``all`` and ``any``,
     missingness checks, ``on``, ``held_time``, ``held_for``, ``latch``, ``captured_at``,
-    ``frozen_after`` and ``accumulated_when``. Other nodes raise
+    ``frozen_after``, ``accumulated_when``, ``rising``, and ``fold_timed`` with
+    ``operator.add``, ``max``, ``min``, ``numpy.add``, ``numpy.maximum`` or
+    ``numpy.minimum``. Logged folds consume every event with timestamp ``<= t``
+    in logged order. A live fold over ``rising()`` consumes the ``True`` events
+    separately for each row. It requires an initial value whose dtype and shape
+    remain valid after an event. Other nodes raise
     :class:`StepCompileError`. Inputs can also be tensors or DLPack producers. Outputs are
     ``Masked(data, known)`` with tensors, including for scalars, so reading an output does not
     require transferring it to the host. ``device=None`` uses the input tensors' device, then
