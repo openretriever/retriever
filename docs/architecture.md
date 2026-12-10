@@ -148,3 +148,21 @@ Entry point group:
 - User guide: `docs/guide_runtime.md`
 - Installation: `docs/getting_started/install.md`
 - Execution build details: `docs/guide_execution.md`
+
+---
+
+## 6) Deferred features (TODO)
+
+These modules were removed to keep the core small. Their ideas are recorded here so they can come back in a better form. `ccf2b7b` is the last `main` commit that contains the old code.
+
+- [ ] **Resource labels on flows (planned).**
+  - What: Ray-style requirements on a flow, such as `requires(cpu=..., gpu=..., memory=..., custom=...)`.
+  - How: plug the labels into the placement rules in `retriever/ir/rules.py` so that they change placement. Do not add a separate `ResourceManager`.
+  - Old sketch: `git show ccf2b7b:src/retriever/ir/resources.py`.
+- [ ] **Per-step timing budgets (possible).**
+  - What: a time budget per step, with overrun logging, for live robot loops. `Rate(on_lag=...)` does not cover this. Rate limiting is already covered by `Rate`.
+  - How: report overruns from the stepper or executor, without a separate timer API.
+  - Old sketch: `git show ccf2b7b:src/retriever/ir/temporal.py`.
+- `retriever.flow.functional` is not coming back. It re-exported four functions that remain in `retriever.flow.pipeline`.
+
+Archive branch: `sim-dev` is kept for reference and will not be merged. Its work was rebuilt into pull requests #33–#45.

@@ -48,7 +48,8 @@ under "Changed" or "Breaking changes".
 ### Removed
 
 - Remove the unused `retriever.flow.functional`, `retriever.ir.resources`,
-  and `retriever.ir.temporal` modules.
+  and `retriever.ir.temporal` modules. Resource labels for placement are
+  planned again; see "Deferred features (TODO)" in `docs/architecture.md`.
 - Move `retriever.rt.backend.dora.benchmarks` out of the package to
   `scripts/benchmarks/dora_benchmarks.py`.
 
