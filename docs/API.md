@@ -225,6 +225,8 @@ from retriever.flow import StepFlow, StepInput, StepOutput
 
 In Torch, `captured_at` stores one dtype and shape per slot. Later row captures cast to that dtype. With `skip_missing=True`, a column passed as `None` leaves the slot unset. Keep the dtype and shape consistent across wholly masked tensor ticks.
 
+Torch masks division by zero element by element. NumPy `step()` raises `ZeroDivisionError` for scalar pairs. A weak Python integer constant outside an integer array operand's dtype range raises `OverflowError`. Runtime tensor integer arithmetic wraps on overflow. For finite, well-scaled complex arithmetic on CPU and CUDA and integer scalar division on CUDA, compare against NumPy with a relative tolerance of four machine epsilons at the result precision.
+
 ---
 
 ## 9) Columnar storage (`retriever.storage`)

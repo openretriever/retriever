@@ -619,6 +619,8 @@ state, out = prog.step(state, 0.5, {"temp": 21.0})
 - `StepCompileError` (a subclass of `TypeError`) is raised when a node cannot be compiled—for example, an opaque node (`Behavior(fn)`, `.map()`, `.lift2()`, `.select()`) not listed in `inputs=`, a memory node with no schedule, a non-constant `default` fill, `frozen_after` reading `Behavior.time()`, or an expression graph mutated in place into a cycle. The message names the failing node and its path from the output.
 - `StepFlow(prog)` from `retriever.flow` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
 
+Torch division by zero marks each affected element unknown. NumPy `step()` raises `ZeroDivisionError` for zero divisors in scalar pairs. An out-of-range weak Python integer constant raises `OverflowError` when combined with an integer array. Runtime tensor integer arithmetic wraps on overflow. Complex arithmetic on CPU and CUDA and integer scalar division on CUDA can differ from NumPy by a few units in the last place. For finite, well-scaled results, use a relative tolerance of four machine epsilons at the result precision.
+
 ### Columnar storage (`retriever.storage`)
 
 `retriever.storage` provides shared immutable columns indexed by one sorted time axis, with zero-copy row/time/column views (`select()`, `between()`, `rows()`, `Column[...]`) and `Behavior` / `EventTable` projections:

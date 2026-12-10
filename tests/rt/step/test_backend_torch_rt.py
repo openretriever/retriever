@@ -35,7 +35,7 @@ class ForeignArray:
         return self.tensor.__dlpack__(stream=stream)
 
 
-def assert_same_value(result, expected, device):
+def assert_same_value(result, expected, device, *, relative_eps=0):
     assert result.data.device == result.known.device == device
     data, known = result.data.cpu().numpy(), result.known.cpu().numpy()
     assert known.dtype == np.bool_ and data.shape == known.shape
@@ -45,7 +45,11 @@ def assert_same_value(result, expected, device):
         expected = np.ma.asarray(expected)
         assert data.dtype == expected.dtype
         np.testing.assert_array_equal(known, ~np.ma.getmaskarray(expected))
-        np.testing.assert_array_equal(data[known], expected.data[known])
+        if relative_eps:
+            np.testing.assert_allclose(data[known], expected.data[known],
+                                       rtol=relative_eps * np.finfo(data.dtype).eps, atol=0)
+        else:
+            np.testing.assert_array_equal(data[known], expected.data[known])
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["infer", "explicit"])
@@ -154,8 +158,8 @@ else:
 def test_torch_program_rejects_unsupported_nodes():
     pytest.importorskip("torch")
     x = Behavior.sampled([0.0], [1.0])
-    with pytest.raises(StepCompileError, match="does not support 'add' at root"):
-        step_program({"root": x + 1}, backend="torch")
+    with pytest.raises(StepCompileError, match="does not support 'sum' at root"):
+        step_program({"root": x.sum()}, backend="torch")
 
 
 def test_torch_batch_holds_follow_row_identity(tensor_device):
@@ -454,6 +458,69 @@ def test_torch_batch_refill_normalizes_row_ids(tensor_device, id_kind):
         p.step_batch(None, 0.0, {"gate": on}, row_ids=[0, 1, 2.5])
 
 
+@pytest.mark.parametrize("id_kind", ["numpy", "cpu-tensor", "same-device-tensor"])
+def test_integer_batch_ids_match_python_on_random_ticks(tensor_device, id_kind):
+    torch, device = tensor_device
+    x = Behavior.sampled([0.0], [0.0])
+    value = (x + 1.0) * 2.0
+    gate = value > 0
+    program = step_program(
+        {"hold": gate.held_time(), "latch": gate.latch(), "capture": value.captured_at(0.0),
+         "freeze": value.frozen_after(1.5), "total": gate.accumulated_when(), "value": value},
+        inputs={"x": x}, backend="torch", schedule="tick", device=device)
+    rng = np.random.default_rng(42)
+    pool = np.arange(-12, 13)
+    fixed = [(1, 2, 4), (1, 2, 4), (4, 2, 1), (0, 2, 3), (2,), (), (2, 0, 1, 4)]
+    random_rows = [tuple(rng.choice(pool, int(rng.integers(0, 20)), replace=False)) for _ in range(57)]
+    ids_device = device if id_kind == "same-device-tensor" else "cpu"
+    fast = slow = None
+    for i, rows in enumerate(fixed + random_rows):
+        array = np.asarray(rows, dtype=np.int32)
+        ids = array if id_kind == "numpy" else torch.as_tensor(array, device=ids_device)
+        data = torch.as_tensor(rng.integers(-2, 3, size=len(rows)), device=device)
+        fast, actual = program.step_batch(fast, i * 0.25, {"x": data}, row_ids=ids)
+        slow, expected = program.step_batch(slow, i * 0.25, {"x": data}, row_ids=rows)
+        for key, result in actual.items():
+            torch.testing.assert_close(result.data, expected[key].data, atol=0, rtol=0)
+            torch.testing.assert_close(result.known, expected[key].known, atol=0, rtol=0)
+    duplicate = np.array([1, 1], dtype=np.int32)
+    if id_kind != "numpy":
+        duplicate = torch.as_tensor(duplicate, device=ids_device)
+    with pytest.raises(ValueError, match="duplicate row ID"):
+        program.step_batch(fast, 16.0, {"x": data}, row_ids=duplicate)
+
+
+def test_integer_batch_ids_own_snapshot_and_match_by_value(tensor_device):
+    torch, device = tensor_device
+    value = Behavior.sampled([0.0], [1.0])
+    program = step_program((value > 0).held_time(), inputs={"x": value}, backend="torch",
+                           schedule="tick", device=device)
+    values = {"x": torch.ones(3, device=device)}
+    first = torch.tensor([1, -1, 3], device=device)
+    state, _ = program.step_batch(None, 0.0, values, row_ids=first)
+    first[0] = 5
+    unsigned = np.array([2**64 - 1, 1, 3], dtype=">u8")
+    state, out = program.step_batch(state, 0.25, values, row_ids=unsigned)
+    assert out.data.tolist() == [0.0, 0.25, 0.25]
+    if hasattr(torch, "uint64"):
+        ids = torch.from_numpy(unsigned.astype(np.uint64)).to(device)
+        state, out = program.step_batch(state, 0.5, values, row_ids=ids)
+        assert out.data.tolist() == [0.25, 0.5, 0.5]
+    state, out = program.step_batch(state, 0.75, values, row_ids=[3, 2**64 - 1, "row"])
+    assert out.data.tolist() == [0.75, 0.5, 0.0]
+    signed = torch.tensor([-1, 3, 2], device=device)
+    state, out = program.step_batch(state, 1.0, values, row_ids=signed)
+    assert out.data.tolist() == [0.0, 1.0, 0.0]
+    with pytest.raises(TypeError, match="each row ID"):
+        program.step_batch(state, 1.25, values, row_ids=signed.float())
+    with pytest.raises(TypeError, match="each row ID"):
+        program.step_batch(state, 1.25, values, row_ids=signed.bool())
+    with pytest.raises(TypeError, match="each row ID"):
+        program.step_batch(state, 1.25, values, row_ids=np.ma.array([1, 2, 3], mask=[0, 1, 0]))
+    with pytest.raises(ValueError, match="one-dimensional"):
+        program.step_batch(state, 1.25, values, row_ids=signed.unsqueeze(0))
+
+
 @pytest.mark.parametrize("precision", ["float16", "bfloat16", "float32"])
 def test_torch_batch_preserves_vector_scalar_comparison_precision(tensor_device, precision):
     torch, device = tensor_device
@@ -494,6 +561,139 @@ def detect_cuda_sync(torch, device):
         torch.cuda.set_sync_debug_mode(mode)
 
 
+def assert_arithmetic_parity(tensor_device, outputs, inputs, columns, *, relative_eps=0, normalize=None):
+    torch, device = tensor_device
+    options = dict(inputs=inputs, schedule="tick")
+    host = step_program(outputs, **options)
+    program = step_program(outputs, **options, backend="torch", device=device)
+
+    def on_device(value):
+        if isinstance(value, Masked):
+            return Masked(on_device(value.data), on_device(value.known))
+        return torch.as_tensor(value, device=device)
+
+    def row(value, i, *, keepdim=False):
+        index = slice(i, i + 1) if keepdim else i
+        if isinstance(value, Masked):
+            return Masked(value.data[index], value.known[index])
+        return value[index]
+
+    first = next(iter(columns.values()))
+    rows = len(first.data if isinstance(first, Masked) else first)
+    device_columns = {name: on_device(value) for name, value in columns.items()}
+    with detect_cuda_sync(torch, device):
+        _, batch = program.step_batch(None, 0.0, device_columns, row_ids=range(rows))
+    for i in range(rows):
+        _, expected = host.step(host.init(), 0.0, {name: row(value, i) for name, value in columns.items()})
+        if normalize is not None:
+            expected = normalize(expected, i)
+        one = {name: row(value, i, keepdim=True) for name, value in device_columns.items()}
+        with detect_cuda_sync(torch, device):
+            _, single = program.step(program.init(), 0.0,
+                                     {name: row(value, i) for name, value in device_columns.items()})
+            _, one_batch = program.step_batch(None, 0.0, one, row_ids=[i])
+        for key, want in expected.items():
+            assert_same_value(single[key], want, device, relative_eps=relative_eps)
+            assert_same_value(row(one_batch[key], 0), want, device, relative_eps=relative_eps)
+            assert_same_value(row(batch[key], i), want, device, relative_eps=relative_eps)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_torch_arithmetic_weak_float_constants(tensor_device, dtype):
+    x = Behavior.sampled([0.0], np.zeros((1, 2), dtype=dtype))
+    shifted, scaled = x - 0.1, x * 10.0
+    outputs = {"shifted": shifted, "scaled": scaled, "above": shifted > 0, "threshold": scaled >= 1.0,
+               "reflected": 10.0 * x, "added": 0.1 + x, "division": x / 10.0, "negated": -x}
+    assert_arithmetic_parity(tensor_device, outputs, {"x": x},
+                             {"x": np.array([[0.1, 0.2], [0.2, 0.0]], dtype=dtype)})
+
+
+def test_torch_arithmetic_bfloat16_weak_float_constants(tensor_device):
+    torch, device = tensor_device
+    x = Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.float32))
+    shifted, scaled = x - 0.1, x * 10.0
+    options = dict(inputs={"x": x}, schedule="tick")
+    program = step_program({"shifted": shifted, "scaled": scaled, "above": shifted > 0,
+                            "threshold": scaled >= 1.0}, **options, backend="torch", device=device)
+    values = torch.tensor([0.1, 0.2], dtype=torch.bfloat16)
+    rounded = torch.tensor(0.1, dtype=torch.bfloat16).item()
+    host = step_program({"shifted": x - rounded, "scaled": x * 10.0}, **options)
+    _, expected = host.step(host.init(), 0.0, {"x": values.float().numpy()})
+    values = values.to(device)
+    _, single = program.step(program.init(), 0.0, {"x": values})
+    _, batch = program.step_batch(None, 0.0, {"x": values.unsqueeze(0)}, row_ids=[0])
+    for key, want in expected.items():
+        assert single[key].data.dtype == batch[key].data.dtype == torch.bfloat16
+        rounded_output = torch.from_numpy(want).to(torch.bfloat16).float().numpy()
+        for actual in (single[key], Masked(batch[key].data[0], batch[key].known[0])):
+            assert_same_value(Masked(actual.data.float(), actual.known), rounded_output, device)
+    for key, want in {"above": [False, True], "threshold": [True, True]}.items():
+        assert_same_value(single[key], want, device)
+        assert_same_value(Masked(batch[key].data[0], batch[key].known[0]), want, device)
+
+
+@pytest.mark.parametrize("scalar", [False, True], ids=["strong-vector", "weak-row-scalar"])
+def test_torch_arithmetic_mixed_dtypes(tensor_device, scalar):
+    x = Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.float32))
+    y = Behavior.sampled([0.0], np.zeros((1,) if scalar else (1, 2), dtype=np.float64))
+    distance = abs(x - y)
+    columns = {"x": np.array([[0.1, 0.2], [0.25, 0.1]], dtype=np.float32),
+               "y": np.array([0.1, 0.25] if scalar else [[0.1, 0.25], [0.25, 0.1]], dtype=np.float64)}
+    assert_arithmetic_parity(tensor_device, {"distance": distance, "close": distance <= 0.05,
+                                             "reversed": abs(y - x)}, {"x": x, "y": y}, columns)
+
+
+@pytest.mark.parametrize("sample_shape", [(), (2,)], ids=["scalar", "vector"])
+def test_torch_arithmetic_integer_with_float_constant(tensor_device, sample_shape):
+    x = Behavior.sampled([0.0], np.zeros((1, *sample_shape), dtype=np.int32))
+    values = np.arange(np.prod((2, *sample_shape)), dtype=np.int32).reshape((2, *sample_shape)) - 1
+    assert_arithmetic_parity(tensor_device, {"scaled": -x * 0.5, "shifted": x + 0.1,
+                                             "divided": x / 2, "absolute": abs(x)},
+                             {"x": x}, {"x": values})
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_torch_arithmetic_masks_nonfinite_per_sample(tensor_device, dtype):
+    x = Behavior.sampled([0.0], np.zeros((1, 5), dtype=dtype))
+    y = Behavior.sampled([0.0], np.zeros((1, 5)))
+    x_data = np.array([[1.0, 0.0, -1.0, 1.0, np.inf], [1.0, 0.0, -1.0, 1.0, np.nan]], dtype=dtype)
+    y_data = np.array([[0.0, 0.0, 0.0, 1e-308, np.inf]] * 2)
+    known = np.array([[True] * 5, [True, False, True, True, True]])
+    columns = {"x": Masked(x_data, known), "y": y_data}
+    outputs = {"quotient": x / y, "reversed": 1.0 / y, "difference": x - y,
+               "product": x * y, "negated": -x, "absolute": abs(x),
+               "from_masked": 1.0 / x, "known": (x / y).is_set()}
+
+    def mask_zero_divisors(expected, row):
+        for name, divisor in (("quotient", y_data), ("reversed", y_data), ("from_masked", x_data)):
+            expected[name] = np.ma.masked_where(divisor[row] == 0, expected[name])
+        expected["known"] = ~np.ma.getmaskarray(expected["quotient"])
+        return expected
+
+    assert_arithmetic_parity(tensor_device, outputs, {"x": x, "y": y}, columns,
+                             normalize=mask_zero_divisors)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("shape", [(), (2,)], ids=["scalar", "vector"])
+def test_torch_arithmetic_complex_rounding(tensor_device, dtype, shape):
+    rng = np.random.default_rng(12)
+    x_data = (rng.normal(size=(64, *shape)) + 1j * rng.normal(size=(64, *shape))).astype(dtype)
+    y_data = (rng.normal(size=(64, *shape)) + 1j * rng.normal(size=(64, *shape))).astype(dtype)
+    x, y = (Behavior.sampled([0.0], data[:1]) for data in (x_data, y_data))
+    assert_arithmetic_parity(tensor_device, {"product": x * y, "quotient": x / y, "absolute": abs(x)},
+                             {"x": x, "y": y}, {"x": x_data, "y": y_data}, relative_eps=4)
+
+
+def test_torch_arithmetic_large_scalar_integer_division_rounding(tensor_device):
+    _, device = tensor_device
+    x_data = np.array([2**62 + 511, 2**62, 7])
+    y_data = np.array([2**62 - 256, 2**62, 3])
+    x, y = (Behavior.sampled([0.0], data[:1]) for data in (x_data, y_data))
+    assert_arithmetic_parity(tensor_device, {"quotient": x / y}, {"x": x, "y": y},
+                             {"x": x_data, "y": y_data}, relative_eps=4 if device.type == "cuda" else 0)
+
+
 @pytest.mark.parametrize("batched", [False, True], ids=["step", "step_batch"])
 def test_capture_adopts_dtype_and_shape_after_none(tensor_device, batched):
     torch, device = tensor_device
@@ -529,3 +729,127 @@ def test_capture_retains_first_dtype_during_refill(tensor_device, dtype, later_d
     with detect_cuda_sync(torch, device):
         _, out = p.step_batch(state, 1.0, {"v": later_values}, row_ids=np.array([3, 1]))
     assert_same_value(out, np.array([3, first], dtype=dtype), device)
+
+
+@pytest.mark.parametrize("shape", [(), (2,)], ids=["scalar", "vector"])
+@pytest.mark.parametrize("dtype", [np.int64, np.float64])
+def test_division_by_zero_marks_unknown(tensor_device, shape, dtype):
+    torch, device = tensor_device
+    x, y = [Behavior.sampled([0.0], np.ones((1, *shape), dtype=dtype)) for _ in range(2)]
+    options = dict(inputs={"x": x, "y": y}, schedule="tick")
+    outputs = {"quotient": x / y, "positive": x / y > 0}
+    p = step_program(outputs, **options, backend="torch", device=device)
+    host = step_program(outputs, **options)
+    if not shape:
+        with pytest.raises(ZeroDivisionError):
+            host.step(host.init(), 0.0, {"x": dtype(4), "y": dtype(0)})
+    columns = {"x": torch.as_tensor(np.full((2, *shape), 4, dtype=dtype), device=device),
+               "y": torch.as_tensor(np.array([[0, 2], [2, 0]] if shape else [0, 2], dtype=dtype),
+                                    device=device)}
+    state, _ = p.step_batch(None, 0.0, columns, row_ids=(1, 2))
+    with detect_cuda_sync(torch, device):
+        _, batch = p.step_batch(state, 1.0, columns, row_ids=(1, 2))
+        _, single = p.step(p.init(), 0.0, {k: v[0] for k, v in columns.items()})
+    expected = np.ma.array([[0., 2.], [2., 0.]] if shape else [0., 2.],
+                           mask=[[True, False], [False, True]] if shape else [True, False])
+    assert_same_value(batch["quotient"], expected, device)
+    assert_same_value(batch["positive"], expected > 0, device)
+    assert_same_value(single["quotient"], expected[0] if shape else None, device)
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["compile", "first-tick"])
+@pytest.mark.parametrize("dtype,constant", [("int8", 300), ("uint8", -1), ("int64", 2**70)])
+def test_weak_integer_constant_overflow(tensor_device, declared, dtype, constant):
+    torch, device = tensor_device
+    x = (Behavior.sampled([0.0], np.ones((1, 2), dtype=dtype)) if declared
+         else Behavior(lambda _t: None))
+    options = dict(inputs={"x": x}, schedule="tick")
+    message = f"Python integer {constant} out of bounds for {dtype}"
+    if declared:
+        with pytest.raises(OverflowError, match=message):
+            step_program(x + constant, **options, backend="torch", device=device)
+    else:
+        p = step_program(constant + x, **options, backend="torch", device=device)
+        columns = {"x": torch.ones((1, 2), dtype=getattr(torch, dtype), device=device)}
+        with detect_cuda_sync(torch, device), pytest.raises(OverflowError, match=message):
+            p.step_batch(None, 0.0, columns, row_ids=(1,))
+
+
+def test_in_range_weak_integer_constant_allows_tensor_wrap(tensor_device):
+    torch, device = tensor_device
+    x = Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.int8))
+    p = step_program(x + 1, inputs={"x": x}, schedule="tick", backend="torch", device=device)
+    data = torch.tensor([[126, 127]], dtype=torch.int8, device=device)
+    _, out = p.step_batch(None, 0.0, {"x": data}, row_ids=(1,))
+    assert_same_value(out, np.array([[127, -128]], dtype=np.int8), device)
+
+
+@pytest.mark.parametrize("ids", [tuple, np.asarray], ids=["tuple-ids", "numpy-ids"])
+def test_warm_capture_and_division_with_host_ids(tensor_device, ids):
+    torch, device = tensor_device
+    v = Behavior.sampled([0.0], np.zeros(1))
+    d = Behavior.sampled([0.0], np.ones(1))
+    p = step_program({"cap": v.captured_at(0.0, skip_missing=True), "division": v / d},
+                     inputs={"v": v, "d": d}, schedule="tick", backend="torch", device=device)
+    columns = {"v": torch.tensor([2**53 + 1, 8], device=device),
+               "d": torch.tensor([0, 2], device=device)}
+    stable, refilled = ids([1, 2]), ids([3, 1])
+    state, _ = p.step_batch(None, 0.0, {**columns, "v": None}, row_ids=stable)
+    with detect_cuda_sync(torch, device):
+        state, first = p.step_batch(state, 1.0, columns, row_ids=stable)
+        _, second = p.step_batch(state, 2.0, columns, row_ids=refilled)
+    assert_same_value(first["cap"], np.array([2**53 + 1, 8]), device)
+    assert_same_value(second["cap"], np.array([2**53 + 1, 2**53 + 1]), device)
+    assert_same_value(second["division"], np.ma.array([0., 4.], mask=[True, False]), device)
+
+
+def test_complex_arithmetic_keeps_autograd(tensor_device):
+    torch, device = tensor_device
+    x, y = [Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.complex64)) for _ in range(2)]
+    p = step_program({"mul": x * y, "div": x / y, "abs": abs(x)},
+                     inputs={"x": x, "y": y}, schedule="tick", backend="torch", device=device)
+    a = torch.tensor([2 + 1j, 3 - 1j], dtype=torch.complex64, device=device, requires_grad=True)
+    b = torch.tensor([4 - 1j, 3 + 2j], dtype=torch.complex64, device=device, requires_grad=True)
+    with detect_cuda_sync(torch, device):
+        _, out = p.step_batch(None, 0.0, {"x": a[None], "y": b[None]}, row_ids=(1,))
+    for op, expected in {"mul": a * b, "div": a / b, "abs": abs(a)}.items():
+        quotient = out[op].data[0].real.sum()
+        operands = (a,) if op == "abs" else (a, b)
+        actual_grads = torch.autograd.grad(quotient, operands, retain_graph=True)
+        expected_grads = torch.autograd.grad(expected.real.sum(), operands)
+        for actual, expected_grad in zip(actual_grads, expected_grads):
+            torch.testing.assert_close(actual, expected_grad)
+
+
+def test_torch_arithmetic_held_for_across_refill(tensor_device):
+    torch, device = tensor_device
+    x = Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.float32))
+    target = Behavior.sampled([0.0], np.zeros(1, dtype=np.float64))
+    distance = abs(x - target)
+    held = (distance <= 0.125).all().on(x).held_for(0.5)
+    options = dict(inputs={"x": x, "target": target}, schedule="tick")
+    host = step_program(held, **options)
+    program = step_program(held, **options, backend="torch", device=device)
+    states, batch = {}, None
+    ticks = [(0., [2, 5, 7]), (0.25, [2, 7]), (0.5, [7, 5, 2, 9]), (0.75, []), (1., [7, 5])]
+    trace = []
+    for t, ids in ticks:
+        values = np.full((len(ids), 2), [0.125, 0.25], dtype=np.float32)
+        targets = np.full(len(ids), 0.125, dtype=np.float64)
+        columns = {"x": torch.as_tensor(values, device=device), "target": torch.as_tensor(targets, device=device)}
+        row_ids = np.array(ids, dtype=np.int64)
+        with detect_cuda_sync(torch, device):
+            batch, actual = program.step_batch(batch, t, columns, row_ids=row_ids)
+        next_states, expected = {}, []
+        for i, row_id in enumerate(ids):
+            host_state, one = states.get(row_id, (host.init(), None))
+            host_state, want = host.step(host_state, t, {"x": values[i], "target": targets[i]})
+            one, one_result = program.step_batch(one, t, {name: v[i:i + 1] for name, v in columns.items()},
+                                                 row_ids=[row_id])
+            assert_same_value(Masked(one_result.data[0], one_result.known[0]), want, device)
+            next_states[row_id] = host_state, one
+            expected.append(want)
+        assert_same_value(actual, np.asarray(expected, dtype=bool), device)
+        states = next_states
+        trace.append(expected)
+    assert trace == [[False] * 3, [False] * 2, [True, False, True, False], [], [False] * 2]

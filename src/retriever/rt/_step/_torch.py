@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from functools import lru_cache
 from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +16,15 @@ if TYPE_CHECKING:
 
 _COMPARE = {"lt": operator.lt, "le": operator.le, "eq": operator.eq,
             "ne": operator.ne, "ge": operator.ge, "gt": operator.gt}
-POINTWISE = frozenset(_COMPARE) | {"on", "and", "or", "not", "is_set", "is_missing", "all", "any"}
+_BINARY_ARITH = {"add": operator.add, "sub": operator.sub, "mul": operator.mul,
+                 "truediv": operator.truediv}
+_UNARY_ARITH = {"neg": operator.neg, "abs": operator.abs}
+_NUMPY_UFUNCS = {"add": "add", "sub": "subtract", "mul": "multiply", "truediv": "true_divide"}
+_WEAK_SCALARS = {"i": int, "u": int, "f": float, "c": complex}
+BINARY_ARITH = frozenset(_BINARY_ARITH)
+POINTWISE = frozenset(_COMPARE | _BINARY_ARITH | _UNARY_ARITH) | {
+    "on", "and", "or", "not", "is_set", "is_missing", "all", "any",
+}
 FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when"})
 TEMPORAL = FOLDS | {"frozen_after"}
 
@@ -32,6 +41,9 @@ class TorchBackend:
         self.torch = torch
         self.device = torch.device(device) if device is not None else None
         self._constants: dict[torch.device, dict[int, Masked]] = {}
+        self._integer_dtypes = {getattr(torch, name) for name in
+                                ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64")
+                                if hasattr(torch, name)}
 
     def _import(self, value: Any) -> Any:
         # Import a foreign producer once, then use the Tensor's own device.
@@ -128,10 +140,25 @@ class TorchBackend:
         shape = (size, *value.data.shape)
         return Masked(value.data.expand(shape), value.known.expand(shape))
 
-    def normalize_row_ids(self, row_ids: Any) -> tuple[int | str, ...]:
-        if isinstance(row_ids, (self.torch.Tensor, np_module().ndarray)):
+    def normalize_row_ids(self, row_ids: Any) -> tuple[int | str, ...] | torch.Tensor:
+        torch, np = self.torch, np_module()
+        if isinstance(row_ids, (torch.Tensor, np.ndarray)):
             if row_ids.ndim != 1:
                 raise ValueError("step_batch: row IDs must be one-dimensional")
+            if isinstance(row_ids, torch.Tensor):
+                if row_ids.dtype in self._integer_dtypes:
+                    dtype = row_ids.dtype if row_ids.dtype == getattr(torch, "uint64", None) else torch.int64
+                    return row_ids.to(dtype=dtype).contiguous()
+                if row_ids.numel() == 0:
+                    return ()
+                raise TypeError("step_batch: each row ID must be an integer or string")
+            if row_ids.dtype.kind in "iu" and not np.ma.isMaskedArray(row_ids):
+                dtype = np.uint64 if row_ids.dtype.kind == "u" and row_ids.dtype.itemsize == 8 else np.int64
+                if dtype != np.uint64 or hasattr(torch, "uint64"):
+                    array = np.ascontiguousarray(row_ids, dtype=dtype)
+                    if not array.flags.writeable:
+                        array = array.copy()
+                    return torch.from_numpy(array)
             row_ids = row_ids.tolist()
         if isinstance(row_ids, (str, bytes)):
             raise TypeError("step_batch: row IDs must be a sequence of integer or string values")
@@ -145,6 +172,77 @@ class TorchBackend:
                 raise TypeError("step_batch: each row ID must be an integer or string")
         return tuple(ids)
 
+    def batch_rows(self, row_ids: Any, previous: tuple[int | str, ...] | torch.Tensor | None,
+                   state_device: torch.device | None) -> tuple[tuple[int | str, ...] | torch.Tensor,
+                                                               list[int] | torch.Tensor | None]:
+        torch = self.torch
+        ids = self.normalize_row_ids(row_ids)
+        if isinstance(ids, tuple):
+            if len(set(ids)) != len(ids):
+                raise ValueError("step_batch: duplicate row ID")
+            if previous is None:
+                return ids, None
+            if isinstance(previous, tuple):
+                if ids == previous:
+                    return previous, None
+                lookup = {row: i for i, row in enumerate(previous)}
+                return ids, [lookup.get(row, len(previous)) for row in ids]
+            return ids, self._remap_mixed_rows(previous, ids, previous_is_tensor=True)
+
+        keys = ids.view(torch.int64)
+        if (isinstance(previous, torch.Tensor) and ids.device == previous.device
+                and ids.dtype == previous.dtype and ids.shape == previous.shape
+                and torch.equal(keys, previous.view(torch.int64))):
+            return previous, None
+        if torch.unique(keys).numel() != ids.numel():
+            raise ValueError("step_batch: duplicate row ID")
+        ids = ids.clone()  # Snapshot the ordering before the caller can change its array.
+        if previous is None:
+            return ids, None
+        if isinstance(previous, tuple):
+            return ids, self._remap_mixed_rows(ids, previous, previous_is_tensor=False)
+
+        device = ids.device if ids.device.type == "cuda" else previous.device
+        if device.type == "cpu" and state_device is not None:
+            device = state_device
+        old_keys = previous.view(torch.int64).to(device, non_blocking=device.type == "cuda")
+        new_keys = ids.view(torch.int64).to(device, non_blocking=device.type == "cuda")
+        take = self._search_rows(old_keys, new_keys, different_signedness=previous.dtype != ids.dtype)
+        return ids, take
+
+    def _search_rows(self, previous: torch.Tensor, keys: torch.Tensor, *,
+                     different_signedness: bool = False) -> torch.Tensor:
+        torch = self.torch
+        size = previous.numel()
+        if size == 0:
+            return torch.zeros_like(keys)
+        ordered, order = torch.sort(previous)
+        where = torch.searchsorted(ordered, keys).clamp_max_(size - 1)
+        present = ordered.index_select(0, where) == keys
+        if different_signedness:
+            # An upper-half uint64 and a negative int64 can share bits, but never a value.
+            present &= keys >= 0
+        return torch.where(present, order.index_select(0, where), size)
+
+    def _remap_mixed_rows(self, tensor_ids: torch.Tensor, python_ids: tuple[int | str, ...], *,
+                          previous_is_tensor: bool) -> torch.Tensor:
+        torch = self.torch
+        device = tensor_ids.device
+        bounds = torch.iinfo(tensor_ids.dtype)
+        pairs = [(row, i) for i, row in enumerate(python_ids)
+                 if isinstance(row, int) and bounds.min <= row <= bounds.max]
+        rows, positions = zip(*pairs) if pairs else ((), ())
+        keys = torch.tensor(rows, dtype=tensor_ids.dtype, device="cpu").view(torch.int64)
+        keys = keys.to(device, non_blocking=tensor_ids.is_cuda)
+        indices = torch.tensor(positions, dtype=torch.int64, device="cpu").to(
+            device, non_blocking=tensor_ids.is_cuda)
+        storage = tensor_ids.view(torch.int64)
+        if previous_is_tensor:
+            take = storage.new_full((len(python_ids),), storage.numel())
+            return take.index_copy_(0, indices, self._search_rows(storage, keys))
+        indices = torch.cat((indices, indices.new_full((1,), len(python_ids))))
+        return indices.index_select(0, self._search_rows(keys, storage))
+
     @staticmethod
     def _align_rows(a: Masked, b: Masked) -> tuple[Masked, Masked]:
         # Broadcast sample axes independently of the leading row axis.
@@ -155,16 +253,130 @@ class TorchBackend:
             b, a = TorchBackend._align_rows(b, a)
         return a, b
 
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def _numpy_dtype(dtype: torch.dtype) -> Any:
+        import torch
+
+        # NumPy has no bfloat16. Resolve it as float32 and restore bfloat16
+        # when the other operand does not require a wider representation.
+        dtype = torch.float32 if dtype == torch.bfloat16 else dtype
+        return torch.empty(0, dtype=dtype, device="cpu").numpy().dtype
+
+    @classmethod
+    @lru_cache(maxsize=None)
+    def _scalar_dtype(cls, dtype: torch.dtype) -> torch.dtype:
+        import torch
+
+        kind = cls._numpy_dtype(dtype).kind
+        return {"b": torch.int64, "i": torch.int64, "u": torch.int64,
+                "f": torch.float64, "c": torch.complex128}[kind]
+
+    @classmethod
+    @lru_cache(maxsize=256)
+    def _binary_dtype(cls, op: str, left: torch.dtype, right: torch.dtype,
+                      sample_scalars: tuple[bool, bool]) -> torch.dtype:
+        import torch
+
+        np = np_module()
+        if all(sample_scalars):
+            # NumPy step() unboxes scalar samples before applying Python arithmetic.
+            left, right = cls._scalar_dtype(left), cls._scalar_dtype(right)
+            sample_scalars = (False, False)
+        dtypes = (left, right)
+        operands = tuple(_WEAK_SCALARS.get(dt.kind, dt) if scalar else dt
+                         for dt, scalar in zip(map(cls._numpy_dtype, dtypes), sample_scalars))
+        ufunc = getattr(np, _NUMPY_UFUNCS[op])
+        _, _, result = ufunc.resolve_dtypes((*operands, None))
+        if result == np.dtype("float32") and any(
+            dt == torch.bfloat16 and not scalar for dt, scalar in zip(dtypes, sample_scalars)
+        ) and all(
+            scalar or dt in (torch.bfloat16, torch.bool, torch.int8, torch.uint8)
+            for dt, scalar in zip(dtypes, sample_scalars)
+        ):
+            return torch.bfloat16
+        return torch.from_numpy(np.empty(0, dtype=result)).dtype
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def check_weak_int(value: int, array_dtype: Any) -> None:
+        if array_dtype.kind in "iu":
+            bounds = np_module().iinfo(array_dtype)
+            if not bounds.min <= value <= bounds.max:
+                raise OverflowError(f"Python integer {value} out of bounds for {array_dtype}")
+
+    def check_weak_int_tensor(self, value: int, data: torch.Tensor, *, batched: bool) -> None:
+        if data.ndim > int(batched) and data.dtype in self._integer_dtypes:
+            self.check_weak_int(value, self._numpy_dtype(data.dtype))
+
+    def _cpu_integer_scalar_division(self, left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+        # Python divides the original integers without rounding them to float64 first.
+        np = np_module()
+        divide = np.vectorize(lambda x, y: operator.truediv(x, y) if y else np.divide(x, y),
+                              otypes=[np.float64])
+        with np.errstate(all="ignore"):
+            return self.torch.from_numpy(divide(left.resolve_neg().numpy(), right.resolve_neg().numpy()))
+
+    def _unary_arithmetic(self, op: str, data: torch.Tensor, sample_scalar: bool) -> torch.Tensor:
+        if sample_scalar:
+            data = data.to(self._scalar_dtype(data.dtype))
+        if op == "abs" and self._numpy_dtype(data.dtype).kind in "bu":
+            return data
+        storage = self._indexable_storage(data)
+        result = _UNARY_ARITH[op](storage)
+        return result if storage.dtype == data.dtype else result.view(data.dtype)
+
+    def _division_known(self, a: Masked, b: Masked, divisor: torch.Tensor, result: torch.Tensor, *,
+                        batched: bool, sample_scalars: tuple[bool, bool]) -> torch.Tensor:
+        torch = self.torch
+        known = a.known & b.known & (divisor != 0)
+        if all(sample_scalars):
+            return known
+        # Masked division applies NumPy's domain check to the entire sample.
+        # Reduce only sample axes so a masked row cannot affect another row.
+        masked_rows, magnitudes = [], []
+        for operand, scalar in zip((a, b), sample_scalars):
+            data = operand.data
+            if scalar:
+                data = data.to(self._scalar_dtype(data.dtype))
+            else:
+                axes = tuple(range(int(batched), data.ndim))
+                masked_rows.append((~operand.known).any(dim=axes, keepdim=True))
+            magnitudes.append(self._unary_arithmetic("abs", data, False).to(torch.float64))
+        masked = masked_rows[0] if len(masked_rows) == 1 else masked_rows[0] | masked_rows[1]
+        left, right = magnitudes
+        scaled = left * np_module().finfo(float).tiny
+        bad = (scaled >= right) | ~torch.isfinite(result)
+        return known & ~(masked & bad)
+
     def pointwise(self, op: str, args: list[Masked], axis: Any, *, batched: bool = False) -> Masked:
         torch = self.torch
         a = args[0]
         if len(args) == 2:
             b = args[1]
-            sample_scalars = (a.data.ndim == 1, b.data.ndim == 1)
+            sample_scalars = (a.data.ndim == int(batched), b.data.ndim == int(batched))
             if batched:
                 a, b = self._align_rows(a, b)
         if op == "on":
             return a
+        if op in _BINARY_ARITH:
+            dtype = self._binary_dtype(op, a.data.dtype, b.data.dtype, sample_scalars)
+            left, right = a.data.to(dtype), b.data.to(dtype)
+            if left.device.type == "cpu" and op == "truediv" and all(sample_scalars) and all(
+                self._numpy_dtype(value.dtype).kind in "biu" for value in (a.data, b.data)
+            ):
+                result = self._cpu_integer_scalar_division(a.data, b.data)
+            else:
+                result = _BINARY_ARITH[op](self._indexable_storage(left), self._indexable_storage(right))
+            if result.dtype != dtype:
+                result = result.view(dtype)
+            known = (self._division_known(a, b, right, result, batched=batched, sample_scalars=sample_scalars)
+                     if op == "truediv" else a.known & b.known)
+            if result.is_floating_point() or result.is_complex():
+                known = known & ~torch.isnan(result)
+            return Masked(result, known)
+        if op in _UNARY_ARITH:
+            return Masked(self._unary_arithmetic(op, a.data, a.data.ndim == int(batched)), a.known)
         if op in _COMPARE:
             left, right = a.data, b.data
             if batched and left.dtype != right.dtype and sample_scalars[0] != sample_scalars[1]:
@@ -223,10 +435,11 @@ class TorchBackend:
                 return data.view(getattr(torch, f"int{bits}"))
         return data
 
-    def reorder_slot(self, op: str, slot: tuple, indices: list[int]) -> tuple:
+    def reorder_slot(self, op: str, slot: tuple, indices: list[int] | torch.Tensor) -> tuple:
         data, output = slot[:2]
-        take = self.torch.tensor(indices, dtype=self.torch.long, device="cpu").to(
-            data.device, non_blocking=data.is_cuda)
+        if isinstance(indices, list):
+            indices = self.torch.tensor(indices, dtype=self.torch.long, device="cpu")
+        take = indices.to(data.device, non_blocking=data.is_cuda)
         fill = float("nan") if op in ("held_time", "held_for") else 0
         data = self._take_rows(data, take, fill)
         if op == "captured_at":

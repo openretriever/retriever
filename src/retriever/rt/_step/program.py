@@ -113,10 +113,13 @@ class StepState(NamedTuple):
 
 
 class BatchState(NamedTuple):
-    """State and row ordering from the previous call to :meth:`StepProgram.step_batch`."""
+    """State and row ordering from the previous call to :meth:`StepProgram.step_batch`.
+
+    Treat the row IDs as immutable. Integer array and tensor inputs store a tensor snapshot.
+    """
 
     step: StepState
-    row_ids: tuple[int | str, ...]
+    row_ids: tuple[int | str, ...] | TorchTensor
 
 
 class StepCompileError(TypeError):
@@ -749,11 +752,13 @@ class StepProgram:
             raise ValueError(f'step_program: schedule must be "own" or "tick" (got {schedule!r})')
         self._torch: TorchBackend | None = None
         self._tensor_ops: frozenset[str] = frozenset()
+        self._torch_binary_arithmetic: frozenset[str] = frozenset()
         if backend == "torch":
-            from retriever.rt._step._torch import POINTWISE, TEMPORAL, TorchBackend
+            from retriever.rt._step._torch import BINARY_ARITH, POINTWISE, TEMPORAL, TorchBackend
 
             self._torch = TorchBackend(device)
             self._tensor_ops = TEMPORAL | POINTWISE | {"constant", "time"}
+            self._torch_binary_arithmetic = BINARY_ARITH
         elif backend != "numpy":
             raise ValueError(f'step_program: backend must be "numpy" or "torch" (got {backend!r})')
         elif device is not None:
@@ -767,6 +772,8 @@ class StepProgram:
         self._ids: Dict[int, int] = {}
         self._keep: List[Any] = []
         self._consts: Dict[int, _V] = {}
+        self._weak_int_checks: dict[int, tuple[tuple[int, int], ...]] = {}
+        self._large_int_constants: dict[int, int] = {}
         self._input_nodes: Dict[str, int] = {}
         self.schedules: List[Any] = []
         self._groups: List[_Schedule] = []
@@ -876,7 +883,14 @@ class StepProgram:
         self._ids[id(s)] = idx
         if op == "constant":
             value = e.params.get("value")
-            self._consts[idx] = _ingest(value) if self._torch is None else _copy(_ingest(value, keep_raw=False))
+            if self._torch is None:
+                self._consts[idx] = _ingest(value)
+            else:
+                constant = _copy(_ingest(value, keep_raw=False))
+                if type(value) is int and constant.d.dtype.kind == "O":
+                    self._large_int_constants[idx] = value
+                else:
+                    self._consts[idx] = constant
             return
         if op == "time":
             return
@@ -891,6 +905,20 @@ class StepProgram:
                 return
             if self._torch is None:
                 self._compile_pointwise(node)
+            elif op in self._torch_binary_arithmetic:
+                checks = []
+                for position, arg in enumerate(args):
+                    operand = self._nodes[arg]
+                    while operand.op == "on":
+                        operand = self._nodes[operand.args[0]]
+                    value = operand.params.get("value") if operand.op == "constant" else None
+                    if type(value) is int:
+                        other = self._nodes[args[1 - position]].stream
+                        if other.shape and other.dtype is not None:
+                            self._torch.check_weak_int(value, _np().dtype(other.dtype))
+                        checks.append((position, value))
+                if checks:
+                    self._weak_int_checks[idx] = tuple(checks)
             return
         if op == _FROZEN:
             if self._reads_time(node):
@@ -1076,7 +1104,8 @@ class StepProgram:
         ``Masked`` for missing elements. State follows the IDs present on consecutive ticks,
         not their positions. IDs absent for a tick lose their state, including on an empty tick.
         IDs are integers or strings. A one-dimensional NumPy array or Torch tensor can
-        supply them; passing a CUDA tensor copies its IDs to the host.
+        supply them. CUDA ID tensors stay on device, with host synchronization for exact
+        ID comparisons and duplicate validation.
 
         A ``captured_at`` slot keeps the dtype and shape of its first capture and casts
         later captures to that dtype. Use a consistent sample shape across ticks.
@@ -1089,13 +1118,10 @@ class StepProgram:
             raise ValueError('step_batch requires backend="torch" and schedule="tick"')
         if state is not None and not isinstance(state, BatchState):
             raise TypeError("step_batch(): state must be a BatchState or None")
-        ids = tensor.normalize_row_ids(row_ids)
-        if len(set(ids)) != len(ids):
-            raise ValueError("step_batch: duplicate row ID")
         previous = self.init() if state is None else state.step
-        if state is not None and ids != state.row_ids:
-            lookup = {row: i for i, row in enumerate(state.row_ids)}
-            indices = [lookup.get(row, len(lookup)) for row in ids]
+        state_device = next((slot[0].device for slot in previous.slots if slot is not _START), None)
+        ids, indices = tensor.batch_rows(row_ids, None if state is None else state.row_ids, state_device)
+        if indices is not None and state_device is not None:
             slots = list(previous.slots)
             for node in self._nodes:
                 if node.slot is not None and slots[node.slot] is not _START:
@@ -1129,6 +1155,9 @@ class StepProgram:
         if tensor is not None:
             previous = next((slot[0].device for slot in state.slots if slot is not _START), None)
             inputs, device = tensor.prepare(inputs, previous)
+            # Oversized weak ints need the other operand's dtype before conversion.
+            for idx, literal in self._large_int_constants.items():
+                values[idx] = literal
             for idx, v in self._consts.items():
                 constant = tensor.constant(idx, Masked(v.d, v.k), device)
                 values[idx] = constant if batch_size is None else tensor.repeat_rows(constant, batch_size)
@@ -1164,6 +1193,10 @@ class StepProgram:
                 continue
             op = node.op
             args = [values[a] for a in node.args]
+            if self._large_int_constants and op != "on" and i not in self._weak_int_checks:
+                for arg in args:
+                    if type(arg) is int:
+                        raise OverflowError(f"Python integer {arg} exceeds Torch's integer range")
             if op == "time":
                 if tensor is not None:
                     assert tick is not None
@@ -1173,6 +1206,20 @@ class StepProgram:
                     values[i] = _V(np.asarray(t), np.asarray(True), True)
                 continue
             if node.slot is None:
+                if tensor is not None and i in self._weak_int_checks:
+                    for position, literal in self._weak_int_checks[i]:
+                        other = args[1 - position]
+                        if isinstance(other, Masked) and id(other) not in missing_columns:
+                            tensor.check_weak_int_tensor(literal, other.data, batched=batch_size is not None)
+                        if type(args[position]) is not int:
+                            continue
+                        other = args[1 - position]
+                        if not isinstance(other, Masked) or not (
+                            other.data.is_floating_point() or other.data.is_complex()
+                        ):
+                            raise OverflowError(f"Python integer {literal} exceeds Torch's integer range")
+                        constant = tensor.constant(node.args[position], Masked(float(literal), True), device)
+                        args[position] = constant if batch_size is None else tensor.repeat_rows(constant, batch_size)
                 values[i] = (tensor.pointwise(op, args, node.params.get("axis"), batched=batch_size is not None)
                              if tensor is not None
                              else _nan_rule(node.run(t, args)))
@@ -1237,6 +1284,10 @@ class StepProgram:
                 v, slots[node.slot] = _FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
             values[i] = v
         if tensor is not None:
+            if self._large_int_constants:
+                for i in self._out_index:
+                    if type(values[i]) is int:
+                        raise OverflowError(f"Python integer {values[i]} exceeds Torch's integer range")
             out = [Masked(values[i].data.clone(), values[i].known.clone()) for i in self._out_index]
         else:
             out = [_public_out(values[i]) for i in self._out_index]
@@ -1577,7 +1628,8 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
 
-    ``backend="torch"`` supports constants, time, comparisons (using PyTorch dtype promotion),
+    ``backend="torch"`` supports constants, time, addition, subtraction, multiplication,
+    true division, negation, absolute value, comparisons (using PyTorch dtype promotion),
     boolean logic, ``all`` and ``any``,
     missingness checks, ``on``, ``held_time``, ``held_for``, ``latch``, ``captured_at``,
     ``frozen_after`` and ``accumulated_when``. Other nodes raise
@@ -1586,5 +1638,13 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     require transferring it to the host. ``device=None`` uses the input tensors' device, then
     the temporal state device, then CPU. Pass ``device=`` to pin the program to one device.
     Hold and accumulation kernels require float64 support on that device.
+
+    Torch division by zero marks the affected elements unknown. NumPy ``step()``
+    raises ``ZeroDivisionError`` for zero divisors in scalar pairs. A weak Python int
+    constant outside the range of an integer array operand raises ``OverflowError``.
+    Integer overflow in runtime tensor arithmetic wraps. Complex arithmetic on CPU
+    and CUDA, and integer scalar division on CUDA, can differ from NumPy by a few
+    units in the last place. For finite, well-scaled results, use a relative
+    tolerance of four machine epsilons at the result precision.
     """
     return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device)

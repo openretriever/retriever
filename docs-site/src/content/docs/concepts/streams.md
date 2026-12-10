@@ -678,6 +678,8 @@ assert output.data.tolist() == [True, False]
 
 Row `10` keeps its hold timer. Row `12` starts fresh even though it uses the same slot as row `11`. The Torch backend returns `Masked(data, known)` on the input tensors' device, or on the device passed with `device=`. Reduction axes describe each sample, not the leading row axis.
 
+Torch division by zero marks each affected element unknown. NumPy `step()` raises `ZeroDivisionError` for zero divisors in scalar pairs. An out-of-range weak Python integer constant raises `OverflowError` when combined with an integer array. Runtime tensor integer arithmetic wraps on overflow. Complex arithmetic on CPU and CUDA and integer scalar division on CUDA can differ from NumPy by a few units in the last place. For finite, well-scaled results, use a relative tolerance of four machine epsilons at the result precision.
+
 ### Columnar storage (`retriever.storage`)
 
 `retriever.storage` provides shared immutable columns indexed by one sorted time axis, with zero-copy row/time/column views (`select()`, `between()`, `rows()`, `Column[...]`) and `Behavior` / `EventTable` projections:
