@@ -1,5 +1,5 @@
 """
-Execution-step I/O pipeline for flow execution.
+Per-step stream programs and the execution-step I/O pipeline.
 
 This module operates on discrete-time per-port event streams (timestamped buffers)
 provided by `Subscriber.get_all()`.
@@ -28,7 +28,16 @@ from typing import (
 )
 
 from retriever.flow.adapter import Adapter, Latest
+from retriever.flow.evaluation import StepParity, step_parity
 from retriever.flow.types import EventStream
+from retriever.rt._step.program import (
+    BatchState,
+    Masked,
+    StepCompileError,
+    StepProgram,
+    StepState,
+    step_program,
+)
 from retriever.error import ErrCode, FlowError
 from dataclasses import fields, is_dataclass
 
@@ -36,6 +45,17 @@ if TYPE_CHECKING:
     from retriever.rt.backend.interface import Publisher, Subscriber
 
 import logging
+
+__all__ = [
+    "step_program",
+    "StepProgram",
+    "StepState",
+    "BatchState",
+    "Masked",
+    "StepCompileError",
+    "step_parity",
+    "StepParity",
+]
 
 logger = logging.getLogger(__name__)
 

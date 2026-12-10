@@ -1,4 +1,4 @@
-"""Per-step evaluation (``retriever.step_program``) against offline ``Behavior.at(t)``.
+"""Per-step evaluation (``retriever.rt.step``) against offline ``Behavior.at(t)``.
 
 The parity tests build many expressions over random irregular traces with missing values (masked
 elements, NaN, wholly missing rows), repeated times and resets, step them, and compare every
@@ -17,9 +17,10 @@ import pytest
 
 import retriever as rt
 from retriever import Behavior
-from retriever.flow import step_program as sp_mod
+from retriever.rt._step import program as sp_mod
 from retriever.flow._behavior_values import norm
-from retriever.flow.step_program import Masked, StepCompileError, StepFlow, StepInput, step_program
+from retriever.flow import StepFlow, StepInput
+from retriever.rt.step import Masked, StepCompileError, step_program
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +305,7 @@ def test_a_cycle_changed_into_the_graph_raises_instead_of_hanging():
     code = (
         "import sys; sys.setrecursionlimit(10000)\n"
         "from retriever import Behavior\n"
-        "from retriever.flow.step_program import StepCompileError, step_program\n"
+        "from retriever.rt.step import StepCompileError, step_program\n"
         "x = Behavior.sampled([0.0, 1.0], [1.0, 2.0]); a = x + 1.0; b = a * 2.0\n"
         "object.__setattr__(a, 'expr', a.expr._replace(operands=(b, a.expr.operands[1])))\n"
         "try:\n    step_program(b)\nexcept StepCompileError as e:\n    print('raised:', e)\n"

@@ -1,6 +1,6 @@
 """Per-step evaluation of a Stream graph: one pure ``step(state, t, columns)`` function.
 
-    from retriever.flow.step_program import step_program
+    from retriever.rt.step import step_program
 
     prog = step_program({"goal": goal, "held": held}, inputs={"ok": ok}, schedule="tick")
     state = prog.init()
@@ -76,7 +76,7 @@ per step on the public form of their operands with the NaN rule applied (a NaN s
 floats.
 They are listed in ``prog.host_nodes``; a batched or device backend needs a batched form of each.
 
-The compiled program fits the ``Flow`` contract through :class:`StepFlow`: ``reset()`` runs
+The compiled program fits the ``Flow`` contract through :class:`~retriever.flow.step_flow.StepFlow`: ``reset()`` runs
 ``init()``, and ``step(input)`` advances one tick.
 """
 
@@ -85,25 +85,18 @@ from __future__ import annotations
 import bisect
 import math
 import operator
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever._internal import sample_values as _samples
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
-from retriever.flow.base import Flow
-from retriever.flow.io import io
 from retriever.flow.types import Behavior, EventStream, Stream, _meta
 
 if TYPE_CHECKING:
     from numpy import ndarray
     from torch import Tensor as TorchTensor
     from torch import device as TorchDevice
-    from retriever.flow.backend_torch import TorchBackend
-
-__all__ = ["BatchState", "Masked", "StepCompileError", "StepFlow", "StepInput", "StepOutput", "StepProgram", "StepState",
-           "step_program"]
-
+    from retriever.rt._step._torch import TorchBackend
 
 class Masked(NamedTuple):
     """A value as ``data`` plus ``known`` (bool, broadcast to ``data``); ``known == False`` is missing."""
@@ -757,7 +750,7 @@ class StepProgram:
         self._torch: TorchBackend | None = None
         self._tensor_ops: frozenset[str] = frozenset()
         if backend == "torch":
-            from retriever.flow.backend_torch import FOLDS, POINTWISE, TorchBackend
+            from retriever.rt._step._torch import FOLDS, POINTWISE, TorchBackend
 
             self._torch = TorchBackend(device)
             self._tensor_ops = FOLDS | POINTWISE | {"constant", "time"}
@@ -1544,40 +1537,3 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     Hold kernels require float64 support on that device.
     """
     return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device)
-
-
-# ---------------------------------------------------------------------------
-# Flow contract
-# ---------------------------------------------------------------------------
-
-
-@io
-class StepInput:
-    """One tick for :class:`StepFlow`: the time and one column per input name."""
-
-    t: float
-    columns: dict
-
-
-@io
-@dataclass
-class StepOutput:
-    """The outputs of one tick of :class:`StepFlow`."""
-
-    t: float
-    values: Any
-
-
-class StepFlow(Flow[StepInput, StepOutput]):
-    """A step program as a ``Flow``: ``reset()`` runs ``init()``; ``step(input)`` advances one tick."""
-
-    def __init__(self, program: StepProgram):
-        self.program = program
-        self.state = program.init()
-
-    def reset(self) -> None:
-        self.state = self.program.init()
-
-    def step(self, input: StepInput) -> StepOutput:
-        self.state, values = self.program.step(self.state, input.t, input.columns or {})
-        return StepOutput(t=input.t, values=values)

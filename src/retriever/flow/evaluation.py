@@ -8,7 +8,6 @@ from typing import Any, Literal, NamedTuple
 
 from retriever.flow._behavior_values import EventTimes, FixedTimes, SampleTimes
 from retriever.flow._stream_walk import stream_children, walk_streams
-from retriever.flow.step_program import StepCompileError, step_program
 from retriever.flow.types import Behavior, Stream
 
 __all__ = ["StepParity", "StreamEdge", "StreamGraph", "StreamNode", "evaluate", "graph", "step_parity"]
@@ -87,6 +86,8 @@ def step_parity(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /,
     refused. Comparison exceptions propagate from the caller's equality
     function. An empty comparison has status ``incomplete``.
     """
+    from retriever.rt._step.program import StepCompileError, step_program
+
     ticks = compared = 0
     mismatches: dict[str, int] = {}
     first: dict[str, float] = {}

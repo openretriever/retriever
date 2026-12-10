@@ -7,7 +7,7 @@ from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
-from retriever.flow.step_program import Masked
+from retriever.rt._step.program import Masked
 
 if TYPE_CHECKING:
     import torch

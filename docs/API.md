@@ -201,21 +201,19 @@ assert [complete.at(t) for t in times] == [False, False, True, True]
 
 ---
 
-## 8) Per-step stream evaluation (`retriever.flow.step_program`)
+## 8) Per-step stream evaluation (`retriever.rt.step`)
 
 Import path:
 
 ```py
-from retriever.flow.step_program import (
+from retriever.rt.step import (
     Masked,
     StepCompileError,
-    StepFlow,
-    StepInput,
-    StepOutput,
     StepProgram,
     StepState,
     step_program,
 )
+from retriever.flow import StepFlow, StepInput, StepOutput
 ```
 
 - `step_program(outputs, inputs=None, *, schedule="own") -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`).

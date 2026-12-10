@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 
 from retriever import Behavior, event_stream
-from retriever.flow.backend_torch import TorchBackend
-from retriever.flow.step_program import Masked, StepCompileError, StepProgram, step_program
+from retriever.rt._step._torch import TorchBackend
+from retriever.rt.step import Masked, StepCompileError, StepProgram, step_program
 
 
 @pytest.fixture(params=["cpu", "cuda"])
@@ -136,8 +136,8 @@ import sys
 sys.path[:0] = PATHS
 sys.modules['torch'] = None
 from retriever import Behavior
-from retriever.flow.backend_torch import TorchBackend
-from retriever.flow.step_program import step_program
+from retriever.rt._step._torch import TorchBackend
+from retriever.rt.step import step_program
 x = Behavior.constant(True)
 assert step_program(x).replay([0.0])[1] == [True]
 try:
