@@ -94,11 +94,12 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Seque
 import numpy as np
 
 import retriever
-from retriever.flow.types import Behavior, Stream, StreamExpr, TimedBuffer
+from retriever.flow._stream_walk import walk_streams
+from retriever.flow.types import Behavior, StreamExpr, TimedBuffer
 from retriever.sim.clock import (Reference, _hz, _leaf_types, _real_array, _real_scalar, _real_times, _ticks,
                                  frozen_after_reset, previous_sample, rate_ticks, reference)
 from retriever.sim.events import _event_time
-from retriever.storage import Storage
+from retriever.storage import Column, Storage
 
 __all__ = [
     "Binding",
@@ -333,7 +334,7 @@ def _is_constant(entry: Any) -> bool:
     """A constant series entry: :class:`Constant`, scalar, or mapping (never an array-like or sequence)."""
     if isinstance(entry, Constant):
         return True
-    if isinstance(entry, (Sparse, list, tuple, np.ndarray)):
+    if isinstance(entry, (Column, Sparse, list, tuple, np.ndarray)):
         return False
     if isinstance(entry, (str, bytes, abc.Mapping, np.generic)):
         return True
@@ -531,27 +532,9 @@ def _column(times: Any, path: str, values: Any) -> Behavior:
     return Storage.from_numpy(times, {path: values}, time="time").behavior(path)
 
 
-def _walk_expr(value: Any) -> Iterable[Any]:
-    """Yield ``value`` and every reachable stream in ``expr.operands`` and stream ``params``."""
-    seen: set = set()
-    todo = [value]
-    while todo:
-        b = todo.pop()
-        if id(b) in seen:
-            continue
-        seen.add(id(b))
-        yield b
-        e = getattr(b, "expr", None)
-        if e is None:
-            continue
-        params = e.params if hasattr(e.params, "get") else {}
-        nested = [v for v in params.values() if isinstance(v, Stream)]
-        todo.extend(reversed(list(e.operands) + nested))
-
-
 def reads_sparse(value: Any) -> bool:
     """True when ``value`` reads a leaf marked ``sparse`` (walks ``expr.operands`` and stream ``params``)."""
-    for b in _walk_expr(value):
+    for b in walk_streams((value,)):
         e = getattr(b, "expr", None)
         if e is not None and e.params.get("sparse") is True:
             return True
@@ -730,7 +713,6 @@ class Binding:
         self._signals: dict = {}
         self._sparse_leaves: dict = {}             # id -> leaf: the sparse leaves of this binding
         self._sparse_frames: dict = {}             # id -> sorted float64 frame times of that leaf
-        self._store: Optional[Storage] = None
         self._clocks: dict = {}
         self.default_clock = default_clock
         self._event_order: dict = {}
@@ -774,7 +756,8 @@ class Binding:
     @classmethod
     def from_storage(cls, store: Storage, on: Any = "rows", *, frame_rows: Any = None,
                      sparse: Iterable[str] = (), events: Optional[Mapping[str, Any]] = None,
-                     constants: Optional[Mapping[str, Any]] = None, **options: Any) -> "Binding":
+                     constants: Optional[Mapping[str, Any]] = None, paths: Optional[Mapping[str, str]] = None,
+                     extra_series: Optional[Mapping[str, Any]] = None, sep: str = ".", **options: Any) -> "Binding":
         """A binding over the columns of ``store``, whose names are dotted paths.
 
         The first component is the kind, the last is the key, and the intervening
@@ -787,25 +770,36 @@ class Binding:
         missing). ``events`` maps ``events.<device>.<kind>`` paths to
         ``(time, payload)`` lists, and ``constants`` maps paths to constant
         values. Each leaf's ``expr.params["source"]`` is its column name.
+
+        An adapter can supply ``paths`` (selected column names to binding paths)
+        and the corresponding path separator. The bound leaf records the
+        binding path above the original storage source. ``extra_series`` provides additional entries,
+        such as ``Sparse`` samples from a separate frame file.
         """
         sparse = set(sparse)
         if sparse and frame_rows is None:
             raise ValueError("from_storage: sparse columns need frame_rows")
         rows = None if frame_rows is None else _row_indices("frame_rows", frame_rows, len(store.times))
-        series: dict = {}
-        for name in store.names:
-            if name == store.time_name:
-                continue
-            values = store.column(name).numpy()
-            series[name] = Sparse(rows, values[rows]) if name in sparse else values
-        missing = sparse - set(series)
+        columns = {name: name for name in store.names if name != store.time_name} if paths is None else dict(paths)
+        if store.time_name in columns:
+            raise ValueError("from_storage: time column cannot be a series")
+        if len(set(columns.values())) != len(columns):
+            raise ValueError("from_storage: column paths must be unique")
+        missing = sparse - set(columns)
         if missing:
             raise KeyError(f"from_storage: no columns {sorted(missing)}")
+        series: dict = {}
+        for name, path in columns.items():
+            column = store.column(name)
+            series[path] = Sparse(rows, column.numpy()[rows]) if name in sparse else column
+        if extra_series:
+            overlap = series.keys() & extra_series.keys()
+            if overlap:
+                raise ValueError(f"from_storage: extra series shadow columns {sorted(overlap)}")
+            series.update(extra_series)
         series.update({k: Constant(v) for k, v in (constants or {}).items()})
         series.update(events or {})
-        binding = cls(store.times, series, on, frame_rows=rows, sep=".", **options)
-        binding._store = store
-        return binding
+        return cls(store.times, series, on, frame_rows=rows, sep=sep, **options)
 
     # Paths and schedule ---------------------------------------------------------------
 
@@ -1012,7 +1006,7 @@ class Binding:
     def _sparse_leaf_ids(self, value: Any) -> list[int]:
         """IDs of sparse leaves belonging to this binding reachable from ``value``."""
         found: list[int] = []
-        for b in _walk_expr(value):
+        for b in walk_streams((value,)):
             if self._sparse_leaves.get(id(b)) is b:
                 found.append(id(b))
         return found
@@ -1045,16 +1039,15 @@ class Binding:
         if _is_constant(entry):
             value = entry.value if isinstance(entry, Constant) else entry
             return _sourced(retriever.stream(value, kind="behavior"), path)      # a constant: no schedule
-        if self._store is not None and path in self._store:
-            leaf = self._store.behavior(path)
-        else:
-            leaf = _column(self._times, path, _values(entry))
+        leaf = entry.behavior() if isinstance(entry, Column) else _column(self._times, path, _values(entry))
         return _sourced(leaf.on(self._clock), path)
 
     def _items(self, path: str, names: tuple, field: Optional[str], default: Any) -> Behavior:
         if self._split(path)[0] in self._unavailable:  # as a direct read: raises InputNotAvailable when sampled
             return self._sparse_leaf(self._missing_input(path), path, items=len(names), field=field)
         entry = self._series[path]
+        if isinstance(entry, Column):
+            entry = entry.numpy()
         if isinstance(entry, Sparse):                 # values only at some rows: read each recorded value
             rows = [[None] * len(names) if not isinstance(d, dict) else
                     [_item_value(d, name, field, default) for name in names] for d in entry.values]
