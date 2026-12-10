@@ -322,6 +322,9 @@ class PipelineStepper:
                 handle.flow.reset()
             except Exception:
                 pass
+        for adapters in self._adapters.values():
+            for adapter in adapters.values():
+                adapter.reset()
         self._now = None
         self._prev_rate_now = None
         _CURRENT_STEP_TIME.set(None)
@@ -595,7 +598,8 @@ class PipelineStepper:
                         )
                 else:
                     should_execute, fields = self._should_execute(
-                        clock, inputs, now=step_now if honor_rates else None,
+                        clock, inputs, now=step_now,
+                        manual_adapters=None if honor_rates else self._adapters[node_id],
                     )
                     periodic = isinstance(clock, Rate) or (
                         isinstance(clock, Hybrid) and fields == ["..."]
@@ -655,25 +659,31 @@ class PipelineStepper:
     def _should_execute(
         clock: Clock, inputs: Mapping[str, InMemoryChannel | _SampledInput],
         *, now: float | None = None,
+        manual_adapters: Mapping[str, Adapter] | None = None,
     ) -> tuple[bool, List[str]]:
-        def arrived(channel: InMemoryChannel | _SampledInput) -> bool:
-            if now is not None and isinstance(channel, InMemoryChannel):
+        def arrived(field: str) -> bool:
+            channel = inputs.get(field)
+            if channel is None:
+                return False
+            adapter = manual_adapters.get(field) if manual_adapters is not None else None
+            # Ordinary Latest steps already filtered samples and consumed arrivals immediately.
+            immediate = type(adapter) is Latest and adapter.max_age is None
+            if now is not None and isinstance(channel, InMemoryChannel) and not immediate:
                 return channel.take_visible_arrival(now)
             return channel.new_arrival()
+
         if isinstance(clock, Rate):
             return True, ["..."]
 
         if isinstance(clock, Trigger):
             for field in clock.fields:
-                ch = inputs.get(field)
-                if ch is not None and arrived(ch):
+                if arrived(field):
                     return True, [field]
             return False, []
 
         if isinstance(clock, Hybrid):
             for field in clock.trigger_fields:
-                ch = inputs.get(field)
-                if ch is not None and arrived(ch):
+                if arrived(field):
                     return True, [field]
             return True, ["..."]
 

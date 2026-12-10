@@ -903,7 +903,7 @@ def test_pipeline_flow_wrapper_defers_future_arrival_for_hold_and_linear(debounc
         finally:
             pipe.close_stepper()
 
-    assert outputs(nested=False) == [150, None, None, None, None]
+    assert outputs(nested=False) == [None, None, 152, None, None]
     assert outputs(nested=True) == [None, None, 152, None, None]
 
 

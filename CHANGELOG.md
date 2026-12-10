@@ -32,6 +32,14 @@ under "Changed" or "Breaking changes".
 
 - **Missing values and `NaN` handling**: a missing scalar is `None` and missing array elements are masked in `numpy.ma.MaskedArray`. Built-in `Behavior` operators, `Behavior.apply()`, and `Behavior.scan()` treat `NaN` scalars as `None` and `NaN` array elements as masked (`Behavior.map()`, `EventStream.map()`, and `EventStream.fold_timed()` pass raw values unchanged, including `NaN`).
 
+- **Causal sync reads**: runtime samples at an explicit time see only events stamped up to that time. Future-only histories give no signal. In-process trigger arrivals for causal adapters wait until their timestamps are visible. Ordinary `Latest()` steps keep their existing arrival policy. `Prev` keeps its strict cutoff and initial value.
+- `Latest(max_age=...)` optionally expires a sample in seconds. The default has no age limit.
+- `Exact` matches only the newest event within its past tolerance. With an explicit read time, `Linear` now holds the newest visible sample. `Hold` drops cached values from a later time after a rewind, open-ended `Events` excludes future events, and `Chunking` raises `IndexError` when no chunk is visible.
+- A direct `Exact` call with an explicit read time raises `IndexError` when
+  no event is visible. It raises `FlowError` when the newest visible event
+  falls outside the tolerance.
+- `Window` still defaults to `agg="last"` and falls back to the newest visible value when no event is in its window. In-process reset now clears adapter state along with the buffers.
+
 ### Breaking
 
 - **`Behavior` equality, hashing, truthiness, and iteration**: `Behavior` no longer uses dataclass field equality. `==`, `!=`, `<`, `<=`, `>`, and `>=` now return a `Behavior` (or an `EventStream` when combined with an `EventStream`) instead of a `bool`. `Behavior` hashes by object identity, while `bool(b)` and `iter(b)` raise `TypeError`. Existing list searches (`b in items`, `items.index(b)`, `items.remove(b)`) raise `TypeError` when comparing unequal `Behavior` instances; use a `dict`, a `set`, or `any(x is b for x in items)`. `Behavior(fn)`, `.at(t)`, and `.sample(t)` are unchanged.
