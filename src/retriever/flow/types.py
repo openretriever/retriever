@@ -319,6 +319,7 @@ class EventStream(Stream[T]):
     dtype: Any = field(default=None, compare=False)
     shape: Optional[Tuple[int, ...]] = field(default=None, compare=False)
     expr: Optional[StreamExpr] = field(default=None, compare=False, repr=False)
+    _value_clock: Optional[_bv.EventTimes] = field(default=None, compare=False, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _normalize_meta(self, "EventStream")
@@ -1031,6 +1032,7 @@ class Behavior(Stream[T]):
     expr: Optional[StreamExpr] = field(default=None, repr=False)
     dtype: Any = field(default=None, repr=False)
     shape: Optional[Tuple[int, ...]] = field(default=None, repr=False)
+    _value_clock: Optional[_bv.EventTimes] = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _normalize_meta(self, "Behavior")
@@ -2083,6 +2085,7 @@ class Behavior(Stream[T]):
             expr=StreamExpr(op, operands, MappingProxyType(dict(params))),
             dtype=dtype,
             shape=shape,
+            _value_clock=sched if isinstance(sched, _bv.EventTimes) else None,
         )
 
     def scan(self, initial: U, fn: Callable[[U, float, float, Any], U]) -> "Behavior[U]":
@@ -2235,6 +2238,7 @@ class Behavior(Stream[T]):
             expr=StreamExpr("captured_at", (self,), params),
             dtype=self.dtype,
             shape=self.shape,
+            _value_clock=sched if isinstance(sched, _bv.EventTimes) else None,
         )
 
     def last_when(self, gate: "Behavior[Any]", initial: Any = None) -> "Behavior[Any]":
@@ -2467,7 +2471,8 @@ class Behavior(Stream[T]):
             return TimedBuffer([(t, True) for t in list(acc[1])])
 
         return EventStream(
-            edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), _params())
+            edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), _params()),
+            _value_clock=sched if isinstance(sched, _bv.EventTimes) else None,
         )
 
 

@@ -7,10 +7,12 @@ import warnings
 
 import pytest
 
-from retriever import Behavior
-from retriever.flow.types import TimedBuffer
-from retriever.sim import EventLog
-from retriever.sim.events import (
+np = pytest.importorskip("numpy")
+
+from retriever import Behavior  # noqa: E402
+from retriever.flow.types import TimedBuffer  # noqa: E402
+from retriever.sim import EventLog  # noqa: E402
+from retriever.sim.events import (  # noqa: E402
     ABSENT,
     AGREE,
     BLOCKED,
@@ -407,12 +409,9 @@ def test_extended_precision_floats_and_fractions_are_compared_without_rounding()
     assert same(np.array([0.1], dtype=np.float32), np.array([0.1]), tol=1e-8)
 
 
-@pytest.mark.skipif(not hasattr(__import__("numpy"), "longdouble")
-                    or __import__("numpy").finfo(__import__("numpy").longdouble).nmant <= 52,
+@pytest.mark.skipif(not hasattr(np, "longdouble") or np.finfo(np.longdouble).nmant <= 52,
                     reason="np.longdouble is a 64-bit float on this platform")
 def test_long_double_floats_are_compared_without_rounding():
-    import numpy as np
-
     one = np.longdouble(1)
     up = np.nextafter(one, np.longdouble(2))                    # rounds to 1.0 as a Python float
     assert not same(one, up) and same(one, one)

@@ -18,7 +18,8 @@ from typing import Any, Dict, Iterable, Literal, Mapping, NamedTuple, Optional, 
 
 from retriever._internal.optional import arrow_module, np_module, np_or_none
 from retriever._internal.sample_values import merge_initial, out, sampled_meta, uniform_meta
-from retriever.flow.types import Behavior, EventStream, Stream, StreamExpr, TimedBuffer
+from retriever.flow._stream_walk import walk_streams
+from retriever.flow.types import Behavior, EventStream, StreamExpr, TimedBuffer
 
 from retriever.storage import _arrow
 from retriever.storage._format import META_TIME
@@ -94,13 +95,7 @@ def sources(stream: Any) -> Tuple[str, ...]:
     so the walk can see them.
     """
     found: Dict[str, None] = {}
-    seen: set = set()
-    todo = [stream]
-    while todo:
-        s = todo.pop()
-        if id(s) in seen:
-            continue
-        seen.add(id(s))
+    for s in walk_streams((stream,)):
         expr = getattr(s, "expr", None)
         if expr is None:
             continue
@@ -108,8 +103,6 @@ def sources(stream: Any) -> Tuple[str, ...]:
         src = params.get("source")
         if isinstance(src, str):
             found.setdefault(src, None)
-        nested = [v for v in params.values() if isinstance(v, Stream)]
-        todo.extend(reversed(list(expr.operands) + nested))
     return tuple(found)
 
 
