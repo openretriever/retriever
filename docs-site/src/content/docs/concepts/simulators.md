@@ -37,9 +37,11 @@ To run Retriever rules inside any step-based physics loop without importing simu
 2. Compile the outputs with `step_program(..., inputs=..., schedule="tick")`. Use `schedule="tick"` because a live rollout's future timestamps are not known ahead of time; every memory node updates on each step.
 3. On each physics step, extract plain NumPy/Python values from your simulator (`mjData`, Isaac tensor views, Gymnasium `obs`/`info`, or your custom loop) and pass them into `prog.step(state, sim_time, columns)`.
 
+The rotation example below requires SciPy in addition to NumPy.
+
 ```python
 from scipy.spatial.transform import Rotation
-from retriever.flow.step_program import step_program
+from retriever.rt.step import step_program
 from retriever.sim import Binding, pos, quat, sources
 
 # 1. Declare the simulator paths once (no simulator SDK imported here).
@@ -50,11 +52,16 @@ schema = Binding.from_series([0.0], {
 box_pose = schema.body("box").pose
 arm_q = schema.joint("arm").q
 
+def upright_component(pose):
+    q = quat(pose)
+    if not q.any():
+        return float("nan")
+    return Rotation.from_quat(q).as_matrix()[2, 2]
+
+
 # 2. Define semantic state & rules once.
 lifted = pos(box_pose)[2] > 0.15
-upright = box_pose.apply(
-    lambda p: Rotation.from_quat(quat(p)).as_matrix()[2, 2]
-) > 0.96
+upright = box_pose.apply(upright_component, missing="any") > 0.96
 task_done = (lifted & upright & (arm_q > 0.1)).held_for(0.5)
 
 # Inspect exact column dependencies before stepping:
@@ -83,17 +90,17 @@ state = prog.init()
 Notes for live loops:
 - **Strictly increasing time:** `StepProgram.step` expects `t` to be a finite `float` strictly greater than the previous `state.t` (to reset between episodes, call `state = prog.init()`).
 - **Masked / NaN readings:** pass `None` for a missing scalar, a `numpy.ma.MaskedArray` or `Masked(data, known)` for partially missing arrays, or let `NaN` values enter and be handled as missing by operators and `apply()`.
-- **Offline parity:** the exact same `task_done` expression works directly on recorded episodes through `Binding.from_storage(...)` and `StepProgram.replay(...)`.
+- For offline replay, build `task_done` from the leaves of a `Binding.from_storage(...)` binding and compile a new `StepProgram`. Call `replay` on that program. `replay` samples the compiled program's inputs, so replaying the live program would still read its schema values.
 
 ---
 
 ## 3. Binding Recorded Series and Arrow `Storage`
 
-When evaluating recorded episodes or offline telemetry, construct a `Binding` from either an in-memory dict (`Binding.from_series`) or a `Storage` (`Binding.from_storage`):
+When evaluating recorded episodes or offline telemetry, construct a `Binding` from either an in-memory dict (`Binding.from_series`) or a `Storage` (`Binding.from_storage`). Binding row times must be finite. The standalone `elapsed` helper accepts infinite tick values when called without `hz`.
 
 ```python
 import numpy as np
-from retriever.flow.step_program import step_program
+from retriever.rt.step import step_program
 from retriever.sim import Binding, pos
 from retriever.storage import Storage
 
@@ -183,5 +190,5 @@ verdict = overall(summary)  # "AGREE" (or "FAIL" / "BLOCKED")
 ```
 
 - Statuses per pair: `AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`.
-- Kind and overall verdicts: `AGREE`, `FAIL`, `BLOCKED` (a kind with 0 reference events is `BLOCKED`, never silently `AGREE`).
+- Kind and overall verdicts are `AGREE`, `FAIL`, and `BLOCKED`. A reported kind with no events on either side is `BLOCKED`. A kind with events only in the derived log is `FAIL` unless explicitly blocked with `summarize(..., blocked=...)`.
 - `payload_diff(reference, derived, fields, tol=0.0)` compares nested mappings, booleans, exact integers vs tolerance-checked reals, arrays/masked arrays, datetimes/timedeltas, and strings/bytes (`ABSENT` marks missing fields).

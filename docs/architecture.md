@@ -51,6 +51,7 @@ Code lives in `retriever/rt/`:
 
 - `execute_ir(ir, backend=..., duration=..., blocking=...)`
 - in-process debugging: `Pipeline.step(...)` + record/replay helpers (implemented in `retriever/rt/stepper.py`)
+- per-step stream programs: `retriever.rt.step`
 - backend registry: `retriever/rt/backend/factory.py`
 - backends:
   - `retriever/rt/backend/multiprocessing/*`
@@ -66,8 +67,8 @@ Backends are responsible for:
 Note: `execute_ir(...)` accepts either an `IR` (logical graph) or an `ExecutionGraph`
 (physical plan). When given an execution graph, it is lowered to a backend-friendly IR for execution.
 
-Backend boundary note:
-- Dora integration is the supported external-runtime path. Native acceleration is an extension point for future backend packages rather than part of the current public core.
+Dora is the supported external runtime. The `backend=` option on `step_program()`
+selects NumPy or optional Torch kernels independently of the transport backend.
 
 ---
 

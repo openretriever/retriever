@@ -160,33 +160,94 @@ from retriever.flow.types import StreamExpr, TimedBuffer
 
 - `stream(value, *, times=None, initial=None, kind="auto", dtype=None, shape=None)`, `behavior(...)`, and `event_stream(...)`: constructors for `Behavior` and `EventStream` with static `dtype` / `shape` metadata.
 - `Behavior` supports pointwise arithmetic/comparison/three-valued boolean operators, indexing/masking, reductions (`all`, `any`, `sum`, `max`, `min`, `mean`, `norm`), `between`, `clip`, `maximum`, `minimum`, `stack`, `single`, `is_set`, `is_missing`, `default`, sampling schedules (`.on(...)`), `scan`, memory folds (`prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min`, `latch`, `accumulated_when`, `held_time`, `held_for`, `rising`), and `apply` (which records a `StreamExpr` and treats `NaN` as missing; `Behavior.map` passes raw values including `NaN` and returns an opaque node).
+- `EventStream.fold(initial, fn)` calls `fn(acc, value)`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`, where `t` is the event timestamp. Both produce an incremental `Behavior` and process equal timestamps in logged order. Decreasing event timestamps raise `ValueError`.
 - **Breaking behavior:** `Behavior` `==`/`!=`/`<`/`<=`/`>`/`>=` build stream expressions rather than `bool`; `Behavior` hashes by object identity; `bool(b)` and `iter(b)` raise `TypeError` on `Behavior`, and `bool(ev)` raises `TypeError` on a lazy `EventStream` (use `ev.events()`).
 
 Guide: `docs/guide_streams.md`.
 
+### `always(expr: Behavior) -> Behavior`
+
+Conjunction of all scheduled observations so far (missing before the first).
+
+A false observation latches failure. A missing observation leaves the
+verdict unknown until a failure proves it false.
+
+```python
+from retriever import Behavior
+from retriever.flow import always
+
+times = [0, 1, 2, 3]
+positive = Behavior.sampled(times, [1.0, float("nan"), 0.0, 1.0]) > 0
+verdict = always(positive)
+assert [verdict.at(t) for t in [-1, *times]] == [None, True, None, False, False]
+```
+
+### `sequence(*stages: Behavior) -> Behavior`
+
+Latch completion of ordered stages, at most one stage per sample.
+
+Stages are level predicates on the same schedule. Missing observations
+never advance a stage; a completed stage remains complete.
+
+```python
+from retriever import Behavior
+from retriever.flow import sequence
+
+times = [0, 1, 2, 3]
+ready = Behavior.sampled(times, [True, False, False, False])
+done = Behavior.sampled(times, [True, None, True, False])
+complete = sequence(ready, done)
+assert [complete.at(t) for t in times] == [False, False, True, True]
+```
+
 ---
 
-## 8) Per-step stream evaluation (`retriever.flow.step_program`)
+## 8) Per-step stream evaluation (`retriever.rt.step`)
 
 Import path:
 
 ```py
-from retriever.flow.step_program import (
+from retriever.flow import StepFlow, StepInput, StepOutput
+from retriever.rt.step import (
+    BatchState,
+    FirstTicks,
     Masked,
     StepCompileError,
-    StepFlow,
-    StepInput,
-    StepOutput,
+    StepParity,
     StepProgram,
     StepState,
+    step_parity,
     step_program,
 )
 ```
 
-- `step_program(outputs, inputs=None, *, schedule="own") -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`).
+- `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None, record_first=False) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
+- `StepProgram.step_batch(state, t, columns, *, row_ids) -> tuple[BatchState, Any]`: advances a live program compiled with `backend="torch"` and `schedule="tick"`. Pass `state=None` on the first tick and the returned `BatchState` on subsequent ticks. Each input and output has a leading row axis. Pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. State follows the ID across moves or resizes. To refill a slot, pass a new ID and its input values in the same call. The new ID starts fresh. An ID absent for even one tick loses its state.
 - `StepCompileError` (subclass of `TypeError`): raised when a node cannot be compiled (for example an opaque node not in `inputs=`, missing schedule on a memory node, non-constant `default` fill, `frozen_after` depending on `Behavior.time()`, or an expression-graph cycle).
 - `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`).
-- `Masked(data, known)`: explicit masked value passed into `StepProgram.step(...)`.
+- `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The Torch backend also returns each output as `Masked` containing tensors on the selected device. Torch is optional and rejects unsupported expressions without falling back to NumPy.
+- `step_parity(..., equal=..., backend="numpy", device=None) -> StepParity` compares a compiled program with eager samples. With `backend="torch"`, the equality callback receives a `Masked` tensor pair as the compiled sample.
+- `StepParity(status, ticks, compared, mismatches, first_mismatch, reason)` reports completed ticks, the number of output comparisons, and counts and first times for mismatches by output name. `status` is `"match"`, `"mismatch"`, or `"incomplete"`. An incomplete result includes a reason, such as an unsupported expression or an empty comparison.
+
+Torch `getitem` requires a result shape fixed at compile time. Keys can use constant integers, slices, `Ellipsis`, `None`, tuples of these indices, and constant integer index arrays. Boolean masks, Behavior-valued keys and other keys with data-dependent result shapes raise `StepCompileError` with the node key. The NumPy backend supports these forms. Both indexing and `norm(axis)` address the axes within each row's sample.
+
+Torch `default(fill)` requires the NumPy-promoted dtype to represent every value of the sample dtype exactly. A floating-point fill can promote int32 to float64 exactly. For int64 or uint64 samples, use a fill of the sample's dtype or the NumPy backend. A lossy promotion raises `StepCompileError` with the node key at compile time, or at the first tick that supplies a previously unknown sample dtype.
+
+Torch `prev(initial=None)` yields an unknown value until the first sample. A non-None initializer must match the sample shape exactly and have a dtype that safely casts to the sample dtype. Use scalar initializers for scalar samples. Invalid initializers raise `StepCompileError`. In a batch, each new or returning row starts from its initializer.
+
+In Torch, `captured_at` stores one dtype and shape per slot. Later row captures cast to that dtype. With `skip_missing=True`, a column passed as `None` leaves the slot unset. Keep the dtype and shape consistent across wholly masked tensor ticks.
+
+The NumPy backend can run custom binary callbacks through `fold`. Torch lowers `fold` with `operator.add`, `max`, `min`, `numpy.add`, `numpy.maximum`, and `numpy.minimum`. `fold_timed` supports direct sampling with `.at(t)`. Unsupported fold nodes raise `StepCompileError` with the node key.
+
+Torch masks division by zero element by element. NumPy `step()` raises `ZeroDivisionError` for scalar pairs. A weak Python integer constant outside an integer array operand's dtype range raises `OverflowError`. Runtime tensor integer arithmetic wraps on overflow. For finite, well-scaled complex arithmetic on CPU and CUDA and integer scalar division on CUDA, compare against NumPy with a relative tolerance of four machine epsilons at the result precision.
+
+### First-tick records for live Torch batches
+
+- `record_first=True` records each row-scalar node with sample shape `()`. A collection of output names or node keys records the selected nodes and their subtrees. An explicitly selected boolean array raises `StepCompileError`. Use `.all()` or `.any()` to reduce its sample axes. Recording requires `backend="torch"` and `schedule="tick"`. The default adds zero state slots or device kernels.
+- `StepProgram.first_ticks(state: BatchState) -> dict[str, FirstTicks]` reads records as device tensors of shape `[B]`, in the producing call's `state.row_ids` order. `first_false` and `first_unknown` contain the step time `t` as float64, with NaN for “never.” `first_false` is `None` for a non-boolean node. `known_now` is False for a row whose node was unknown at the producing tick. Treat the tensors as immutable. A plain `StepState` raises `TypeError`.
+- `StepProgram.node_keys() -> dict[str, tuple[str, ...]]` maps each recorded node's canonical key to every other route to that node, in declared output order. A sole route gives an empty tuple. For example, `goal/and.1/not.0/held_for.0` follows dependency 1 of `and`, then dependency 0 of `not`, then dependency 0 of `held_for`. Order includes operand, stream, and schedule dependencies. A shared node uses its first route unless it is a named output, which uses the bare output name. Output names cannot contain `/` or `.` with recording enabled.
+
+Keys are stable for a fixed outputs mapping. Edits outside a node's subtree preserve its key when its route is unchanged. Inserting a sibling before a node shifts the positional segment. Make a check its own output to label it with a stable bare key.
 
 ---
 
@@ -197,6 +258,7 @@ Import path:
 ```py
 from retriever.storage import (
     ARROW_INSTALL_HINT,
+    ArrowTrace,
     BACKENDS,
     BACKEND_ENV,
     Column,
@@ -205,6 +267,7 @@ from retriever.storage import (
     Storage,
     column_to_numpy,
     numpy_to_column,
+    open_arrow_trace,
     recorded_run_metadata,
     resolve_backend,
     sources,
@@ -214,6 +277,7 @@ from retriever.storage import (
 - `Storage`: immutable columns sharing one sorted time axis (`Storage.open`, `from_numpy`, `from_pylists`, `from_arrow`, `save`, `share`, zero-copy views `select`, `rows`, `between`, plus `.behavior(name)` and `.events(name)`).
 - `Column` / `ColumnMeta`: per-column view supporting sample-axis indexing (`col[..., :3]`), `.numpy()`, `.arrow()`, `.tolist()`, `.row_mask()`, `__dlpack__`, `.behavior()`, and `.events()`.
 - `EventTable`: lazy columnar `EventStream` backing `Storage.events(name)` with zero-copy `.between(t0, t1)`.
+- `open_arrow_trace(path, /, *, mmap=True, columns=None) -> ArrowTrace` opens a recording directory or `rows.arrow`. The result holds `rows: Storage` and `events: Storage | None`. `columns` selects row columns. When present, the event table keeps its full file order and its row indices refer to the original rows.
 - `sources(stream) -> tuple[str, ...]`: walks `StreamExpr` operands and parameter streams to list read source names.
 - Backends: `"arrow"` (requires `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"`, and `"python"` (no numpy/pyarrow required); selected via `backend=` or `RETRIEVER_STORAGE_BACKEND`.
 
@@ -267,6 +331,7 @@ from retriever.sim.events import (
 ```
 
 - `Binding(times, series, on="rows", *, frame_rows=None, unavailable=(), event_order=None, reset_time=None, sep="/", default_clock="rows", tick_rate=None, keyless=())`: binds simulator series or `Storage` columns (`Binding.from_series`, `Binding.from_storage`) to named `Behavior` and `EventLog` leaves (`device`, `object`, `body`, `group`, `joint`, `contact`, `observer`, `value`), with `clock(*, period, ...)`, `events(*, devices=None, kinds=None, optional=False)`, `has_device`, `add_clock`, `ticks`, `reference(*, after, ...)`, `previous_sample`, `frozen_after_reset`, `at_reset`, `scheduled`, and `reads_frames`.
+- `Binding.from_storage(...)` accepts `paths=` to map selected column names to binding paths, `extra_series=` to add series alongside the selected columns, and `sep=` to set the path separator (default `"."`).
 - `Group`: accessor view returned by `sim.device(...)`, `sim.body(...)`, etc., exposing `.keys`, `[key]` / `.key`, `items(key, names, field=None, default=None)`, and time-sorted `events(kind, optional=False) -> EventLog`.
 - `EventLog`: `TimedBuffer` subclass carrying `.source`. Its merged log item type is `LogEvent` (distinct from the sync adapter `retriever.Events`).
 - `Sparse(rows, values)` / `Constant(value)` / `UnknownName` / `InputNotAvailable` / `reads_sparse` (`retriever.sim.binding`).
@@ -275,3 +340,45 @@ from retriever.sim.events import (
 - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
 
 Guide: `docs/guide_sim.md`.
+
+---
+
+## 11) Stream evaluation (`retriever.flow.evaluation`)
+
+```py
+def evaluate(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /) -> Iterator[tuple[float, dict[str, Any]]]: ...
+
+def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph: ...
+```
+
+- `evaluate()` yields `(time, samples)` pairs in the supplied time order. Each sample dictionary maps output names to values from `Behavior.at(time)`.
+- `graph()` reads recorded dependencies without sampling. `StreamGraph(roots, nodes, edges)` maps output names to node IDs in `roots`. Each `StreamNode(id, op, dtype, shape, source, opaque)` describes a stream. `opaque` flags dependencies the graph cannot fully describe. Each `StreamEdge(operand_id, consumer_id, slot)` identifies a dependency by operand index, parameter name, or the `"schedule"` slot.
+
+Use [step_parity()](#8-per-step-stream-evaluation-retrieverrtstep) from `retriever.rt.step` to compare compiled results with eager samples.
+
+```py
+from operator import eq
+
+from retriever import Behavior
+from retriever.flow.evaluation import evaluate, graph
+from retriever.rt.step import step_parity
+
+times = [0.0, 1.0]
+values = Behavior.sampled(times, [2, 4])
+outputs = {"doubled": values * 2}
+
+for time, samples in evaluate(outputs, times):
+    print(f"{time:.1f} {samples['doubled']}")
+
+dependencies = graph(outputs)
+assert any(edge.consumer_id == dependencies.roots["doubled"] for edge in dependencies.edges)
+
+result = step_parity(outputs, times, equal=eq)
+print(result.status, result.compared)
+```
+
+```text
+0.0 4
+1.0 8
+match 2
+```
