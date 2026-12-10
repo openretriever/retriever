@@ -41,7 +41,7 @@ def test_fold_timed_keeps_logged_order_for_equal_timestamps():
     assert b.expr.op == "fold_timed"
 
 
-def test_fold_timed_on_lazy_stream_and_existing_fold_unchanged():
+def test_folds_on_lazy_stream():
     s = EventStream(lambda: TimedBuffer([(1.0, 2.0), (3.0, 5.0)]))
     total_time_weighted = s.fold_timed(0.0, lambda acc, ts, v: acc + ts * v)
     assert total_time_weighted.at(0.0) == 0.0
@@ -52,11 +52,33 @@ def test_fold_timed_on_lazy_stream_and_existing_fold_unchanged():
     assert list(count.schedule()) == [1.0, 3.0]
 
 
-def test_fold_timed_rejects_decreasing_timestamps():
+def test_fold_timed_passes_timestamp_to_variadic_max():
+    s = TimedBuffer([(2.0, -1), (4.0, 3), (5.0, 6), (8.0, 1)])
+    assert trace(s.fold_timed(0, max), [0.0, 2.0, 4.0, 5.0, 8.0]) == [0, 2.0, 4.0, 6, 8.0]
+
+
+@pytest.mark.parametrize("timed", [False, True], ids=["fold", "fold_timed"])
+def test_event_folds_reject_decreasing_timestamps(timed):
     s = TimedBuffer([(2.0, "a"), (1.0, "b")])
-    b = s.fold_timed(0, lambda acc, ts, v: acc + 1)
+    b = s.fold_timed(0, lambda acc, ts, v: acc + 1) if timed else s.fold(0, lambda acc, v: acc + 1)
     with pytest.raises(ValueError, match="non-decreasing"):
         b.at(5.0)
+
+
+def test_fold_calls_reducer_once_per_event_when_sampling_forward():
+    calls = []
+    log = TimedBuffer([(1.0, "a"), (1.0, "b")])
+
+    def append(acc, value):
+        calls.append(value)
+        return acc + value
+
+    folded = log.fold("", append)
+    assert trace(folded, [0.0, 1.0, 2.0]) == ["", "ab", "ab"]
+    log.append((3.0, "c"))
+    assert trace(folded, [3.0, 4.0]) == ["abc", "abc"]
+    assert calls == ["a", "b", "c"]
+    assert folded.expr.op == "fold"
 
 
 def test_scan_passes_time_dt_and_value():

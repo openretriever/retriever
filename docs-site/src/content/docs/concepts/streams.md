@@ -75,7 +75,7 @@ Operators of a `Behavior` are typed for type checkers: with a Behavior, number, 
 | `Behavior.time()` | `t` | none |
 | `Behavior.hold(initial, stream)` | value of the last event with timestamp `<= t`, else `initial` | the stream's event timestamps |
 | `Behavior.sampled(times, values, initial=None)` | `values[k]` for the last `k` with `times[k] <= t`, else `initial` | `times` |
-| `stream.fold_timed(initial, fn)` | fold over events with timestamp `<= t` (section 7) | the stream's event timestamps |
+| `stream.fold(initial, fn)`, `stream.fold_timed(initial, fn)` | fold over events with timestamp `<= t` (section 7) | the stream's event timestamps |
 | `Behavior(fn)` | `fn(t)` | none |
 | `retriever.behavior(value, times=None, initial=None)`, `retriever.stream(value, kind="behavior", ...)` | one of the rows above, chosen by the argument | as for that row |
 
@@ -193,7 +193,7 @@ ok.at(2.0)    # True
 
 `b.apply(fn, *others, pass_missing=False, missing="none", dtype=None, shape=None)` is `fn(b.at(t), *(o.at(t) for o in others))` at each time, like `lift2`, but the result records its operands in `expr` (operation `"apply"`, with `fn` kept as a parameter), so the expression can still be inspected below it (for example by `sources()` and `step_program`). `others` may be Behaviors or plain values. If any operand value is wholly missing (`None`), the result is missing and `fn` is not called (`missing="none"`, the default; an array with some masked elements is passed as it is; NaN is missing, so `fn` gets a NaN scalar as `None` and NaN array elements as masked elements). With `missing="any"`, an operand with any masked or NaN element also makes the result missing. Note that `numpy.ma` reductions inside `fn` (`a.sum()`, `np.mean(a)`) skip masked elements: `Behavior.constant(np.array([1.0, np.nan])).apply(np.mean)` is `1.0`, while `.mean()` is missing. Use `missing="any"` when one missing element should make the result missing. With `pass_missing=True`, `fn` gets every value, including `None`. The schedule follows the pointwise rule (section 6).
 
-**Exception for `Behavior.map(fn)`:** unlike built-in operators, `Behavior.apply`, and `Behavior.scan`, `Behavior.map(fn)` (along with `EventStream.map(fn)` and `EventStream.fold_timed(initial, fn)`) passes the raw sampled value straight to `fn`, **including `None` and unmasked `NaN`**, and produces an opaque node (`expr=None`) that `step_program` and `sources()` cannot inspect inside. Use operators and `apply(...)` when you want the NaN missing-value rule, source tracking, and per-step compilation.
+The `map` methods on `Behavior` and `EventStream` pass raw values to `fn`, including `None` and unmasked `NaN`. They produce opaque nodes (`expr=None`) that `step_program` and `sources()` cannot inspect. Use operators and `apply(...)` for the NaN missing-value rule, source tracking, and per-step compilation. Both event folds also pass raw event values and record an expression node.
 
 ```python
 fahrenheit = temp.apply(lambda c: c * 9 / 5 + 32)
@@ -239,7 +239,7 @@ unknown = Behavior.constant(None)
 
 Memory needs to know when to sample. A Behavior's **sampling schedule** (`b.schedule`) is a zero-argument callable that returns sorted times, or `None` when the Behavior has no schedule.
 
-- `Behavior.hold(initial, stream)` and `stream.fold_timed(...)` take the schedule from the stream's event timestamps. The schedule grows when the stream's buffer grows.
+- `Behavior.hold(initial, stream)`, `stream.fold(...)`, and `stream.fold_timed(...)` take the schedule from the stream's event timestamps. The schedule grows when the stream's buffer grows.
 - `Behavior.sampled(times, values)` takes the schedule `times`. Two sampled Behaviors share it when they were built from the same `times` object.
 - `Behavior.constant` and `Behavior.time()` have no schedule.
 - Pointwise operations (operators, indexing, reductions, `between`, `stack`, `default`, `apply`, `map`, `lift2`, ...): if every operand that has a schedule has the same schedule, the result has it; operands without a schedule are ignored. If operands have different schedules, the result has no schedule. Schedules are not merged: a merged schedule would move `prev` or a dwell to times that one operand never reported.
@@ -264,10 +264,11 @@ A value set at time `T` is visible at `T`: `hold`, `sampled` and the schedules a
 
 | Method | Step function | Folds over |
 |---|---|---|
-| `stream.fold_timed(initial, fn)` | `fn(acc, t, value)` | every event with timestamp `<= t`; equal timestamps in logged order |
+| `stream.fold(initial, fn)` | `fn(acc, value)` | every event with timestamp `<= t`, including equal timestamps in logged order |
+| `stream.fold_timed(initial, fn)` | `fn(acc, t, value)` | every event with timestamp `<= t`, including equal timestamps in logged order |
 | `b.scan(initial, fn)` | `fn(acc, t, dt, value)` | each scheduled time `<= t` (equal times once), `value = b.at(t)` |
 
-`dt` is the time since the previous scheduled time, `0.0` at the first. Before the first event or scheduled time the value is `initial`. `scan` hands `fn` the value with the NaN rule applied, as `apply` does: a missing or NaN scalar is `None` and NaN array elements are masked. `fold_timed` hands `fn` each event value as it was logged. Between scheduled times the value is the one after the last scheduled time `<= t`.
+`dt` is the time since the previous scheduled time, `0.0` at the first. Before the first event or scheduled time the value is `initial`. Like `apply`, `scan` passes `None` for a missing or NaN scalar and masks NaN array elements. Both event folds pass each event value as logged. Between scheduled times the value is the one after the last scheduled time `<= t`.
 
 ```python
 energy = temp.scan(0.0, lambda acc, t, dt, v: acc + v * dt)
@@ -275,15 +276,15 @@ energy.at(1.0)    # 21.0  (0.0 + 21.0 * 1.0)
 energy.at(4.0)    # 82.0  (21.0 + 23.0 * 1.0 + 19.0 * 2.0)
 ```
 
-The existing `stream.fold(initial, fn)` is unchanged: its `fn(acc, value)` does not see timestamps, and it re-folds all events on every sample.
+`step_program` supports `fold` with custom binary callbacks on NumPy. Torch lowers `operator.add`, `max`, `min`, `numpy.add`, `numpy.maximum`, and `numpy.minimum` through `fold`. Use the NumPy extrema for elementwise operations on arrays. `fold_timed` supports direct sampling with `.at(t)`. Unsupported fold nodes raise `StepCompileError` with the node key.
 
-`fold_timed` and `scan` keep an incremental cache:
+`fold`, `fold_timed`, and `scan` keep an incremental cache.
 
 - Sampling at non-decreasing times folds each event or scheduled time once (amortized O(1) fold steps per time). Each step also samples the Behavior, so its cost adds to this; `Behavior.hold` and `Behavior.sampled` sample with a binary search over the timestamps.
 - Sampling earlier than the last folded time restarts the fold from the first time.
 - The cache stays correct when the buffer grows between samples, and restarts if the already-folded part of the buffer changed.
 - So sampling in order and sampling directly at a late time give the same value.
-- `fold_timed` requires events in non-decreasing timestamp order and raises `ValueError` otherwise.
+- Both event folds require non-decreasing timestamps and raise `ValueError` on a decrease.
 
 ---
 
@@ -298,7 +299,7 @@ Each memory method is a fold over the sampling schedule. Before the first schedu
 | Method | Equal timestamps | Before the first event or scheduled time |
 |---|---|---|
 | `on(schedule)` | values are unchanged; a repeated time in the schedule is folded once by memory methods | values are unchanged |
-| `stream.fold_timed(initial, fn)` | every event is folded, in logged order | `initial` |
+| `stream.fold(initial, fn)`, `stream.fold_timed(initial, fn)` | every event is folded in logged order | `initial` |
 | `prev(initial)` | the value at the previous distinct scheduled time | `initial` |
 | `frozen_after(T)` | sampled at `origin + T` exactly, so an event stamped at that time is seen | whatever the Behavior gives there (for `hold`, its `initial`) |
 | `captured_at(T, origin, eps)` | the first distinct scheduled time at or after `origin + T - eps`; the last value stamped there | `None` until that time |
@@ -332,6 +333,8 @@ early_temp.at(4.0)    # 21.0  (the value at 1.5, not 19.0)
 
 ### `captured_at(T, origin=0.0, eps=0.0, *, skip_missing=False)`
 Missing before the first scheduled time `s >= origin + T - eps`, then the value at `s`, kept. `frozen_after` gives the value at `origin + T` itself; `captured_at` waits for the first scheduled sample at or after it. Pass `skip_missing=True` to skip wholly missing samples and capture the first scheduled time `>= origin + T - eps` whose value is present. Wholly missing follows `is_missing()`: `None`, a NaN scalar, or an array whose every element is masked or NaN.
+
+In a Torch step program, the capture slot keeps one dtype and shape. Later row captures cast to that dtype. With `skip_missing=True`, a column passed as `None` leaves the slot unset. Keep the dtype and shape consistent across wholly masked tensor ticks so the device can evaluate the masks without synchronizing.
 
 ```python
 first_after = temp.captured_at(1.5)
@@ -611,7 +614,7 @@ Values that are not numeric (strings, dicts, `None`, ragged lists) give `None` f
 - `Behavior.stack(items, shape=S)`: `(len(items),) + S`; without `shape`, the items' common shape.
 - `held_time()` and `accumulated_when()` are float64; `held_for()`, `latch()` and `rising()` are bool. Each has the gate's shape broadcast with the reset's shape (`()` for a scalar gate and reset).
 - `prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min` and `on` keep the input's metadata.
-- `apply(...)` and `map(...)` give `None` unless you pass `dtype=` and `shape=`. `scan`, `fold_timed`, `lift2`, `select` and the other function-based methods give `None`.
+- `apply(...)` and `map(...)` give `None` unless you pass `dtype=` and `shape=`. `scan`, `fold`, `fold_timed`, `lift2`, and `select` give `None`.
 
 ```python
 lazy = Behavior(lambda t: np.full(3, t))
@@ -634,10 +637,10 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 ### Per-step evaluation (`step_program`)
 
-`retriever.flow.step_program` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics:
+`step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. Import the compiler, its state types, and `step_parity()` from `retriever.rt.step`.
 
 ```python
-from retriever.flow.step_program import StepCompileError, step_program
+from retriever.rt.step import step_program
 
 prog = step_program({"warm": warm, "steady": warm.held_for(1.0)}, schedule="tick")
 state = prog.init()
@@ -649,7 +652,63 @@ state, out = prog.step(state, 0.5, {"temp": 21.0})
 - `schedule="own"` (default) updates each memory node only on its own sampling schedule and raises `ValueError` if a step skips over a scheduled time; `schedule="tick"` updates every memory node on every step (for live loops whose times are not known up front).
 - `inputs=` declares the leaf `Behavior` slots filled at each step (defaults to every `Behavior.sampled` and `Behavior.hold` leaf under the outputs).
 - `StepCompileError` (a subclass of `TypeError`) is raised when a node cannot be compiled—for example, an opaque node (`Behavior(fn)`, `.map()`, `.lift2()`, `.select()`) not listed in `inputs=`, a memory node with no schedule, a non-constant `default` fill, `frozen_after` reading `Behavior.time()`, or an expression graph mutated in place into a cycle. The message names the failing node and its path from the output.
-- `StepFlow(prog)` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
+- `StepFlow(prog)` from `retriever.flow` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
+
+#### Live Torch batches
+
+With PyTorch installed, use `backend="torch"` for supported predicates and timed holds. Unsupported expressions raise `StepCompileError`. Use `schedule="tick"` to share a tick across all rows. Pass `None` to `StepProgram.step_batch()` on the first tick and pass its returned `BatchState` on each following tick.
+
+Torch supports `between`, `default`, `norm`, fixed-shape indexing and `prev`, so `sequence(...)` also works in a live batch. Indexing and norm axes refer to each row's sample. Use the NumPy backend for boolean masks and Behavior-valued keys. A nonmissing `prev(initial)` must match the sample shape and safely cast to the sample dtype.
+
+Torch `default(fill)` requires the NumPy-promoted dtype to preserve every value of the sample dtype exactly. For example, use an integer fill for int64 samples or choose the NumPy backend for a floating-point fill. A lossy promotion raises `StepCompileError` with the node key at compile time or at the first tick that supplies a previously unknown sample dtype.
+
+For `row_ids`, pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. State follows each ID across reordering. To refill a row, pass a new ID and its input values on the same tick. The new ID starts fresh. An ID absent for one tick loses its state.
+
+```python
+import torch
+from retriever import Behavior
+from retriever.rt.step import step_program
+
+temperature = Behavior.sampled([0.0], [0.0])
+warm = (temperature > 20.0).held_for(0.5)
+program = step_program(warm, inputs={"temperature": temperature}, schedule="tick", backend="torch")
+state, output = program.step_batch(
+    None, 0.0, {"temperature": torch.tensor([22.0, 25.0])}, row_ids=[10, 11]
+)
+state, output = program.step_batch(
+    state, 0.5, {"temperature": torch.tensor([22.0, 25.0])}, row_ids=[10, 12]
+)
+assert output.data.tolist() == [True, False]
+```
+
+Row `10` keeps its hold timer. Row `12` starts fresh even though it uses the same slot as row `11`. The Torch backend returns `Masked(data, known)` on the input tensors' device, or on the device passed with `device=`. Reduction axes describe each sample, not the leading row axis.
+
+Torch division by zero marks each affected element unknown. NumPy `step()` raises `ZeroDivisionError` for zero divisors in scalar pairs. An out-of-range weak Python integer constant raises `OverflowError` when combined with an integer array. Runtime tensor integer arithmetic wraps on overflow. Complex arithmetic on CPU and CUDA and integer scalar division on CUDA can differ from NumPy by a few units in the last place. For finite, well-scaled results, use a relative tolerance of four machine epsilons at the result precision.
+
+#### Finding when a check first failed
+
+Enable first-tick records for a Torch batch and name the check as an output.
+
+```python
+import torch
+from retriever import Behavior
+from retriever.rt.step import step_program
+
+temperature = Behavior.sampled([0.0], [0.0])
+program = step_program(
+    {"warm": temperature > 20}, inputs={"temperature": temperature},
+    schedule="tick", backend="torch", record_first=["warm"],
+)
+state, _ = program.step_batch(
+    None, 0.25, {"temperature": torch.tensor([22.0, 18.0])}, row_ids=[10, 11],
+)
+first_failure = program.first_ticks(state)["warm"].first_false
+# Row 10: NaN. Row 11: 0.25.
+```
+
+`first_false` and `first_unknown` hold the first matching step time `t` for each row, with NaN for “never.” `known_now` is False where the check was unknown at the tick that produced the state. Records follow `state.row_ids`. A refilled row starts a new record, and reading the tensors keeps them on the state's device.
+
+Use `record_first=True` for every row-scalar node. Use `.all()` or `.any()` to turn a boolean array into one check per row. `program.node_keys()` lists recorded nodes and their other routes through the outputs. Positional route segments can shift when a sibling is inserted before a node. Make a check its own output to give it a stable key.
 
 ### Columnar storage (`retriever.storage`)
 

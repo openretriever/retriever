@@ -534,24 +534,18 @@ class EventStream(Stream[T]):
         )
 
     def fold(self, initial: U, fn: Callable[[U, T], U]) -> "Behavior[U]":
-        """
-        Accumulate events into a time-varying Behavior.
+        """Accumulate event values with ``fn(acc, value)`` into a Behavior.
 
-        FRP Concept: `fold` (also called `scan` or `accumulate`) creates a continuous
-        behavior from discrete events by maintaining an accumulator. At any time `t`,
-        the behavior's value is the result of folding all events up to time `t`.
+        The result uses the stream's event schedule and folds events in logged
+        order, starting at ``initial``. Sampling forward calls ``fn`` once per
+        event. Decreasing event timestamps raise ``ValueError``.
 
         Example:
             # Count button clicks over time
             click_count: Behavior[int] = button_clicks.fold(0, lambda count, _: count + 1)
         """
-        def folded(t: float) -> U:
-            acc = initial
-            for ts, v in self.events():
-                if ts <= t:
-                    acc = fn(acc, v)
-            return acc
-        return Behavior(folded, schedule=_bv.EventTimes(self))
+        expr = StreamExpr("fold", (), _params(stream=self, initial=initial, fn=fn))
+        return self._fold(expr, lambda acc, item: fn(acc, item[1]))
 
     def fold_timed(self, initial: U, fn: Callable[[U, float, T], U]) -> "Behavior[U]":
         """
@@ -566,7 +560,7 @@ class EventStream(Stream[T]):
         Events must be in non-decreasing timestamp order (as port buffers
         are); a decreasing timestamp raises ``ValueError``.
 
-        Unlike `fold`, the result keeps an incremental cache: sampling at
+        Like `fold`, the result keeps an incremental cache. Sampling at
         non-decreasing times folds each event once (amortized O(1) per event,
         plus the cost of reading `events()`). Sampling earlier than the last
         folded event restarts the fold from the first event. The cache stays
@@ -576,18 +570,22 @@ class EventStream(Stream[T]):
             # Count clicks and remember the time of the last one
             count_and_last = clicks.fold_timed((0, None), lambda acc, ts, v: (acc[0] + 1, ts))
         """
+        expr = StreamExpr("fold_timed", (), _params(stream=self, initial=initial, fn=fn))
+        return self._fold(expr, lambda acc, item: fn(acc, item[0], item[1]))
+
+    def _fold(self, expr: StreamExpr, step: Callable[[U, Tuple[float, T]], U]) -> "Behavior[U]":
         tf = _bv.TimeFold(
             self.events,
             key=lambda item: item[0],
-            start=lambda: initial,
-            step=lambda acc, item, prev: fn(acc, item[0], item[1]),
+            start=lambda: expr.params["initial"],
+            step=lambda acc, item, prev: step(acc, item),
             dedupe=False,
-            what="EventStream.fold_timed",
+            what=f"EventStream.{expr.op}",
         )
         return Behavior(
             tf.acc_at,
             schedule=_bv.EventTimes(self),
-            expr=StreamExpr("fold_timed", (), _params(stream=self, initial=initial, fn=fn)),
+            expr=expr,
         )
 
     def snapshot(self, behavior: "Behavior[U]") -> "EventStream[Tuple[T, U]]":
@@ -976,6 +974,14 @@ def _is_finite_real(x: Any) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _RecordedEvents:
+    pairs: tuple
+
+    def __call__(self) -> TimedBuffer:
+        return TimedBuffer(self.pairs)
+
+
 def _pairs_to_event_stream(pairs_iterable: Iterable[Any], what: str) -> "EventStream[Any]":
     pairs: List[Tuple[float, Any]] = []
     prev_t: Optional[float] = None
@@ -991,7 +997,7 @@ def _pairs_to_event_stream(pairs_iterable: Iterable[Any], what: str) -> "EventSt
         prev_t = ts
     frozen = tuple(pairs)
     dtype, shape = _samples.uniform_meta(v for _, v in frozen)
-    return EventStream(lambda: TimedBuffer(frozen), dtype=dtype, shape=shape)
+    return EventStream(_RecordedEvents(frozen), dtype=dtype, shape=shape)
 
 
 @dataclass(frozen=True, eq=False)
@@ -2189,6 +2195,12 @@ class Behavior(Stream[T]):
         every element is masked or NaN. An array with some present elements
         is captured as it is.
 
+        In a Torch step program, the capture slot keeps its first dtype and
+        shape. Batched rows share this dtype, so later captures cast to it.
+        With ``skip_missing=True``, a column passed as ``None`` leaves the
+        slot unset. Keep tensor sample shapes and dtypes consistent across
+        wholly masked ticks, where only the device knows that no row captured.
+
         Raises ``ValueError`` if this behavior has no sampling schedule.
 
         Example:
@@ -2712,7 +2724,7 @@ def _stream_from(
                 for t, v in zip(arr, value)
             )
             dtype, shape = _samples.sampled_meta(value)
-            return EventStream(lambda: TimedBuffer(pairs), dtype=dtype, shape=shape)
+            return EventStream(_RecordedEvents(pairs), dtype=dtype, shape=shape)
         return Behavior.sampled(times, value, initial=initial)
 
     if callable(value):

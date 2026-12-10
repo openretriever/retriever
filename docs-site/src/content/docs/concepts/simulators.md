@@ -41,7 +41,7 @@ The rotation example below requires SciPy in addition to NumPy.
 
 ```python
 from scipy.spatial.transform import Rotation
-from retriever.flow.step_program import step_program
+from retriever.rt.step import step_program
 from retriever.sim import Binding, pos, quat, sources
 
 # 1. Declare the simulator paths once (no simulator SDK imported here).
@@ -100,7 +100,7 @@ When evaluating recorded episodes or offline telemetry, construct a `Binding` fr
 
 ```python
 import numpy as np
-from retriever.flow.step_program import step_program
+from retriever.rt.step import step_program
 from retriever.sim import Binding, pos
 from retriever.storage import Storage
 

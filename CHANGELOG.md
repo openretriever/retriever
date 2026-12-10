@@ -13,7 +13,10 @@ under "Changed" or "Breaking changes".
   - Top-level exports on `retriever`: `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, and `event_stream` (`Stream`, `Behavior`, and `EventStream` are also exported on `retriever.rt`, with full classes and `TimedBuffer`/`StreamExpr` in `retriever.flow.types`).
   - Pointwise operators (`+`, `-`, `*`, `/`, unary `-`, `abs`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `.eq()`, `.ne()`, three-valued `&`, `|`, `~`), dynamic masking and indexing (`b[key]`), reductions (`all`, `any`, `sum`, `max`, `min`, `mean`, `norm`), `between`, `clip`, `maximum`, `minimum`, `stack`, `single`, `is_set`, `is_missing`, and `default`.
   - Sampling schedules (`.schedule`, `.on()`), incremental time-aware folds (`EventStream.fold_timed`, `Behavior.scan`), memory methods (`prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min`, `latch`, `accumulated_when`, `held_time`, `held_for`, `rising`), `Behavior.apply`, static `dtype`/`shape` metadata (weak scalars matching NumPy 2 / NEP 50), and inspectable expression nodes (`StreamExpr` on `.expr`).
-- **Per-step stream compilation (`retriever.flow.step_program`)**: added `step_program()`, `StepProgram`, `StepCompileError` (subclasses `TypeError`), `StepState`, `StepFlow`, `StepInput`, `StepOutput`, and `Masked` to evaluate `Stream` expression graphs causally one step at a time (`step()` and `replay()`) with cycle detection on mutated expression graphs and host-callback nodes (`apply`, `scan`).
+- **Per-step stream compilation**: `retriever.rt.step` exports `step_program()`, `StepProgram`, `StepState`, `BatchState`, `FirstTicks`, `Masked`, and `StepCompileError` (a subclass of `TypeError`). The compiler evaluates `Stream` expression graphs causally one step at a time (`step()` and `replay()`), with cycle detection and NumPy host callbacks (`apply`, `scan`). `retriever.flow` provides `StepFlow`, `StepInput`, and `StepOutput`.
+- **Torch step evaluation**: `step_program(..., backend="torch", device=...)` evaluates supported predicates and timed holds on a tensor device. `StepProgram.step_batch()` returns a `BatchState` that follows live rows by ID. Pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. Refilling a row with a new ID starts fresh, and an ID absent for one tick loses its state.
+- **Torch row kernels**: added `prev`, `between`, `norm`, fixed-shape `getitem`, and `default`, including live batches for `sequence`. `retriever.rt.step.step_parity` accepts `backend=` and `device=`.
+- **First-tick records**: optional `record_first` tracks the first false and unknown step times for each row in a live Torch batch. Read them with `StepProgram.first_ticks()` and find their keys and aliases with `StepProgram.node_keys()`.
 - **Columnar storage (`retriever.storage`)**: added `Storage`, `Column`, `ColumnMeta`, `EventTable`, `sources()`, `resolve_backend()`, `recorded_run_metadata()`, `column_to_numpy()`, `numpy_to_column()`, and zero-copy slice/column/time views (`select()`, `rows()`, `between()`, `Column[...]`) across `"arrow"` (`pyarrow>=18` via `pip install "retriever-core[arrow]"`), `"numpy"`, and `"python"` backends.
 - **Arrow trace loading (`retriever.storage`)** adds `open_arrow_trace()` to read a recording's row and optional event tables as an `ArrowTrace`.
 - **Simulator stream bindings and helpers (`retriever.sim`)** for semantic transitions from physics state to stream rules without simulator dependencies in `retriever-core` (imports `numpy`):
@@ -21,13 +24,20 @@ under "Changed" or "Breaking changes".
   - `retriever.sim.clock`: `Reference`, `rate_ticks(*, period=...)`, `elapsed(..., *, hz=...)`, `reference(..., *, after=..., hz=...)`, `previous_sample`, `frozen_after_reset(..., *, hz=...)`, and `Binding.clock(*, period=...)` using explicit keyword-only `period=` (seconds) and `hz=` (ticks/s).
   - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
   - `Binding.from_storage()` accepts `paths=` to select and rename columns, `extra_series=` to add series, and `sep=` to set the path separator.
-- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams, `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode`, `StreamEdge`), and `step_parity()` to compare sampled and compiled results (`StepParity`).
+- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode`, `StreamEdge`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
 
 ### Changed
 
+- `EventStream.fold(initial, fn)` raises `ValueError` when sampling reaches a decreasing event timestamp. Earlier samples fold only the leading events with `ts <= t`. Unknown (missing) event sequences now raise `ValueError` (previously `TypeError`). During forward sampling of a growing log, `fold` calls `fn(acc, value)` exactly once per event. It records a `"fold"` stream expression that the NumPy backend of `step_program()` can compile. The six numeric reducers supported by the Torch backend use `fold`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`.
+
+- Eager `Behavior` indexing follows NumPy for tuple keys containing `None`,
+  integer arrays, or lists of integers, and for the empty tuple. Previously,
+  a tuple containing `None` gave a missing sample, and the other cases
+  raised `IndexError`.
+
 - Breaking: use `EventStream.events()` to read events and `Behavior.at(t)` to sample a value. The alternate accessors have been removed.
 
-- **Missing values and `NaN` handling**: a missing scalar is `None` and missing array elements are masked in `numpy.ma.MaskedArray`. Built-in `Behavior` operators, `Behavior.apply()`, and `Behavior.scan()` treat `NaN` scalars as `None` and `NaN` array elements as masked (`Behavior.map()`, `EventStream.map()`, and `EventStream.fold_timed()` pass raw values unchanged, including `NaN`).
+- **Missing values and `NaN` handling**: a missing scalar is `None` and missing array elements are masked in `numpy.ma.MaskedArray`. Built-in `Behavior` operators, `Behavior.apply()`, and `Behavior.scan()` treat `NaN` scalars as `None` and `NaN` array elements as masked (`Behavior.map()`, `EventStream.map()`, `EventStream.fold()`, and `EventStream.fold_timed()` pass raw values unchanged, including `NaN`).
 
 ### Breaking
 

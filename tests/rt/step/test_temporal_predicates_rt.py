@@ -7,7 +7,7 @@ import pytest
 np = pytest.importorskip("numpy")
 
 from retriever.flow import always, sequence
-from retriever.flow.step_program import step_program
+from retriever.rt.step import step_program
 from retriever.flow.types import Behavior
 
 
