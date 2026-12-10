@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -213,17 +214,214 @@ def test_torch_batch_keeps_lanes_separate_for_array_ops(tensor_device):
         batch.step_batch(state, 0.75, rows, row_ids=[0])
 
 
-@pytest.mark.parametrize("op", ["latch", "captured_at", "frozen_after", "accumulated_when", "fold_timed"])
-def test_torch_batch_rejects_unimplemented_stateful_ops(op):
+def test_torch_batch_rejects_fold_timed_callbacks():
     pytest.importorskip("torch")
-    value = Behavior.sampled([0.0], [False])
-    if op == "fold_timed":
-        expression = event_stream([(0.0, True)]).fold_timed(False, lambda _, t, v: v)
-    else:
-        args = (0.0,) if op in ("captured_at", "frozen_after") else ()
-        expression = getattr(value, op)(*args)
-    with pytest.raises(StepCompileError, match=f"does not support '{op}' at out"):
+    expression = event_stream([(0.0, True)]).fold_timed(False, lambda _, t, v: v)
+    with pytest.raises(StepCompileError, match="does not support 'fold_timed' at out"):
         step_program(expression, schedule="tick", backend="torch")
+
+
+_TEMPORAL_ROWS = [tuple(range(8)), tuple(range(8)), (7, 5, 2), (5, 2, 7, 8),
+                  (9, 2, 7, 8), (7, 5, 2), (), (2, 5, 7), (5, 7, 2)]
+_CUDA_ATOL = 1e-12
+
+
+def assert_temporal_value(result, expected, device):
+    assert result.data.device == result.known.device == device
+    data, known = result.data.cpu().numpy(), result.known.cpu().numpy()
+    if expected is None:
+        assert not known.any()
+        return
+    expected = np.ma.asarray(expected)
+    assert data.shape == known.shape == expected.shape
+    expected_known = ~np.ma.getmaskarray(expected)
+    if expected.dtype.kind in "fc":
+        expected_known &= ~np.isnan(expected.data)
+    np.testing.assert_array_equal(known, expected_known)
+    if expected.ndim == 0:
+        # StepProgram exposes stored NumPy scalars as Python numbers.
+        expected = expected.astype(data.dtype)
+    assert data.dtype == expected.dtype
+    if device.type == "cpu" or data.dtype.kind in "biu":
+        assert data[known].tobytes() == expected.data[known].tobytes()
+    else:
+        np.testing.assert_allclose(data[known], expected.data[known], atol=_CUDA_ATOL, rtol=0)
+
+
+def assert_temporal_batch_parity(tensor_device, outputs, inputs, columns_at, *, origin=0.0):
+    torch, device = tensor_device
+    options = dict(inputs=inputs, schedule="tick")
+    batch = step_program(outputs, **options, backend="torch", device=device)
+    reference = step_program(outputs, **options)
+    state, row_states = None, {}
+    for tick, ids in enumerate(_TEMPORAL_ROWS):
+        t = origin + tick * 0.125
+        columns = columns_at(tick, np.asarray(ids, dtype=int))
+        device_columns = {
+            name: None if value is None else Masked(torch.as_tensor(value.data, device=device),
+                                                    torch.as_tensor(value.known, device=device))
+            for name, value in columns.items()
+        }
+        if device.type == "cpu":
+            state, result = batch.step_batch(state, t, device_columns, row_ids=ids)
+        else:
+            debug_mode = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                state, result = batch.step_batch(state, t, device_columns, row_ids=ids)
+            finally:
+                torch.cuda.set_sync_debug_mode(debug_mode)
+        for value in result.values():
+            assert value.data.shape[0] == len(ids)
+            assert value.data.device == value.known.device == device
+        next_states = {}
+        for i, row_id in enumerate(ids):
+            row = {name: None if value is None else Masked(value.data[i], value.known[i])
+                   for name, value in columns.items()}
+            next_states[row_id], want = reference.step(row_states.get(row_id, reference.init()), t, row)
+            for key, value in result.items():
+                assert_temporal_value(Masked(value.data[i], value.known[i]), want[key], device)
+        row_states = next_states
+
+
+def test_torch_batch_latch_follows_row_identity(tensor_device):
+    gate = Behavior.sampled([0.0], [[False, False]])
+    reset = Behavior.sampled([0.0], [False]).on(gate)
+
+    def columns_at(tick, ids):
+        data = np.stack((ids % 2 == 0, ids % 2 == 1), axis=1).astype(float)
+        if tick != 1:
+            data[:] = np.nan
+        return {"gate": Masked(data, np.broadcast_to((ids != 4)[:, None], data.shape).copy()),
+                "reset": Masked(np.full(ids.shape, tick in (1, 5)), ids != 7)}
+
+    after_start = gate & (Behavior.time() > 0.0)
+    assert_temporal_batch_parity(tensor_device,
+                                 {"latch": gate.latch(), "reset": gate.latch(reset), "clock": after_start.latch()},
+                                 {"gate": gate, "reset": reset}, columns_at)
+
+
+def test_torch_batch_capture_follows_row_identity(tensor_device):
+    value = Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.float32))
+    outputs = {"capture": value.captured_at(0.1875, eps=0.0625),
+               "skip": value.captured_at(0.1875, eps=0.0625, skip_missing=True)}
+
+    def columns_at(tick, ids):
+        if tick == 4:
+            return {"value": None}
+        data = np.stack((ids + 10 * tick, 100 - ids - 10 * tick), axis=1).astype(np.float32)
+        known = np.ones(data.shape, dtype=bool)
+        if tick == 1:
+            data[ids == 2, 0] = -0.0
+            data[ids == 5] = np.nan
+            known[ids == 2, 1] = False
+            known[ids == 4] = False
+            known[ids == 7] = False
+        return {"value": Masked(data, known)}
+
+    assert_temporal_batch_parity(tensor_device, outputs, {"value": value}, columns_at)
+
+
+def test_torch_capture_keeps_own_schedule_and_input_snapshot(tensor_device):
+    torch, device = tensor_device
+    value = Behavior.sampled([0.0, 1.0, 2.0], [[0.0, 0.0]] * 3)
+    outputs = {"capture": value.captured_at(0.0), "skip": value.captured_at(0.0, skip_missing=True)}
+    program = step_program(outputs, inputs={"value": value}, backend="torch", device=device)
+    reference = step_program(outputs, inputs={"value": value})
+    a, b = program.init(), reference.init()
+    buffer = torch.zeros(2, dtype=torch.float64, device=device)
+    for t, row in [(0.0, [np.nan, np.nan]), (0.5, [1.0, 2.0]), (1.0, [3.0, np.nan]),
+                   (1.5, [4.0, 5.0]), (2.0, [6.0, 7.0])]:
+        buffer.copy_(torch.tensor(row, dtype=buffer.dtype, device=device))
+        a, got = program.step(a, t, {"value": buffer})
+        b, want = reference.step(b, t, {"value": np.array(row)})
+        for key in outputs:
+            assert_temporal_value(got[key], want[key], device)
+
+
+def test_torch_batch_snapshots_keep_wide_unsigned_values(tensor_device):
+    torch, _ = tensor_device
+    if not hasattr(torch, "uint64"):
+        pytest.skip("Requires Torch uint64 tensor support")
+    value = Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.uint64))
+    outputs = {"capture": value.captured_at(0.125), "freeze": value.frozen_after(0.25)}
+
+    def columns_at(tick, ids):
+        data = np.stack((ids + tick, ids + tick + 100), axis=1).astype(np.uint64) + np.uint64(2**63)
+        return {"value": Masked(data, np.ones(data.shape, dtype=bool))}
+
+    assert_temporal_batch_parity(tensor_device, outputs, {"value": value}, columns_at)
+
+
+def test_torch_batch_freeze_follows_row_identity(tensor_device):
+    value = Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.float64))
+    frozen = value.frozen_after(0.125, origin=0.25)
+    outputs = {"frozen": frozen, "all_set": frozen.is_set().all(), "between_ticks": value.frozen_after(0.3)}
+
+    def columns_at(tick, ids):
+        data = np.stack((ids + 10 * tick, 100 - ids - 10 * tick), axis=1).astype(float)
+        known = np.ones(data.shape, dtype=bool)
+        if tick == 3:
+            data[ids == 2, 0] = -0.0
+            data[ids == 5] = np.nan
+            known[ids == 7, 1] = False
+        return {"value": Masked(data, known)}
+
+    assert_temporal_batch_parity(tensor_device, outputs, {"value": value}, columns_at)
+
+
+def test_torch_freeze_checks_own_schedule_and_snapshots(tensor_device):
+    torch, device = tensor_device
+    value = Behavior.sampled([0.0, 1.0, 2.0], [[0.0, 0.0]] * 3)
+    output = value.frozen_after(1.2)
+    program = step_program(output, inputs={"value": value}, backend="torch", device=device)
+    reference = step_program(output, inputs={"value": value})
+    a, b = program.init(), reference.init()
+    buffer = torch.zeros(2, dtype=torch.float64, device=device)
+    a, _ = program.step(a, 0.0, {"value": buffer})
+    b, _ = reference.step(b, 0.0, {"value": np.zeros(2)})
+    with pytest.raises(ValueError, match=r"frozen_after .* changes at 1\.0"):
+        program.step(a, 2.0, {"value": buffer})
+    for t, row in [(1.0, [-0.0, np.nan]), (2.0, [5.0, 6.0]), (3.0, [7.0, 8.0])]:
+        buffer.copy_(torch.tensor(row, dtype=buffer.dtype, device=device))
+        a, got = program.step(a, t, {"value": buffer})
+        b, want = reference.step(b, t, {"value": np.array(row)})
+        assert_temporal_value(got, want, device)
+
+
+def test_torch_batch_accumulation_follows_row_identity(tensor_device):
+    gate = Behavior.sampled([0.0], [[False, False]])
+    reset = Behavior.sampled([0.0], [False]).on(gate)
+    outputs = {"total": gate.accumulated_when(), "reset": gate.accumulated_when(reset)}
+
+    def columns_at(tick, ids):
+        data = np.stack((ids >= 0, (ids + tick) % 3 != 0), axis=1).astype(float)
+        known = np.ones(data.shape, dtype=bool)
+        if tick == 2:
+            data[ids == 2, 1] = np.nan
+            known[ids == 7, 1] = False
+        return {"gate": Masked(data, known),
+                "reset": Masked(np.full(ids.shape, tick in (2, 5)), ids != 7)}
+
+    assert_temporal_batch_parity(tensor_device, outputs, {"gate": gate, "reset": reset}, columns_at,
+                                 origin=1_700_000_000.0)
+
+
+def test_torch_accumulation_uses_the_previous_scheduled_tick(tensor_device):
+    torch, device = tensor_device
+    times = [0.0, 0.125, 0.75, 1.0]
+    gate = Behavior.sampled(times, [True, False, True, True])
+    reset = Behavior.sampled(times, [False, False, False, True]).on(gate)
+    output = gate.accumulated_when(reset)
+    program = step_program(output, backend="torch", device=device)
+    reference = step_program(output)
+    ticks = [0.0, 0.125, 0.5, 0.75, 0.875, 1.0, 1.5]
+    _, want = reference.replay(ticks)
+    _, got = program.replay(ticks)
+    assert want == [0.0, 0.0, 0.0, 0.625, 0.625, 0.25, 0.25]
+    for result, expected in zip(got, want):
+        assert result.data.dtype == torch.float64
+        assert_temporal_value(result, expected, device)
 
 
 def test_torch_unbatched_hold_does_not_reuse_state_after_shape_change(tensor_device):
@@ -281,3 +479,53 @@ def test_torch_batch_preserves_vector_scalar_comparison_precision(tensor_device,
     for key, want in expected.items():
         assert_same_value(single[key], want, device)
         assert_same_value(Masked(batch[key].data[0], batch[key].known[0]), want, device)
+
+
+@contextmanager
+def detect_cuda_sync(torch, device):
+    if device.type == "cpu":
+        yield
+        return
+    mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        yield
+    finally:
+        torch.cuda.set_sync_debug_mode(mode)
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["step", "step_batch"])
+def test_capture_adopts_dtype_and_shape_after_none(tensor_device, batched):
+    torch, device = tensor_device
+    value = Behavior.sampled([0.0], np.zeros((1, 3), dtype=np.float64))
+    p = step_program(value.captured_at(0.0, skip_missing=True), inputs={"v": value},
+                     schedule="tick", backend="torch", device=device)
+    data = torch.tensor([2**53 + 1, 7], dtype=torch.int64, device=device)
+    with detect_cuda_sync(torch, device):
+        if batched:
+            state, missing = p.step_batch(None, 0.0, {"v": None}, row_ids=(1,))
+            _, captured = p.step_batch(state, 1.0, {"v": data[None]}, row_ids=(1,))
+        else:
+            state, missing = p.step(p.init(), 0.0, {"v": None})
+            _, captured = p.step(state, 1.0, {"v": data})
+    assert not missing.known.any().item()
+    assert_same_value(captured, np.array([[2**53 + 1, 7]] if batched else [2**53 + 1, 7]), device)
+
+
+@pytest.mark.parametrize(("dtype", "later_dtype", "first"),
+                         [("int32", "float32", 2**24 + 1),
+                          ("float32", "float64", 1.5),
+                          ("uint64", "int64", 2**63 + 1)])
+def test_capture_retains_first_dtype_during_refill(tensor_device, dtype, later_dtype, first):
+    torch, device = tensor_device
+    if not hasattr(torch, dtype):
+        pytest.skip(f"Requires Torch {dtype}")
+    value = Behavior.sampled([0.0], np.zeros(1, dtype=dtype))
+    p = step_program(value.captured_at(0.0, skip_missing=True), inputs={"v": value},
+                     schedule="tick", backend="torch", device=device)
+    first_values = torch.as_tensor(np.array([first, 2], dtype=dtype), device=device)
+    later_values = torch.as_tensor(np.array([3, 9], dtype=later_dtype), device=device)
+    state, _ = p.step_batch(None, 0.0, {"v": first_values}, row_ids=np.array([1, 2]))
+    with detect_cuda_sync(torch, device):
+        _, out = p.step_batch(state, 1.0, {"v": later_values}, row_ids=np.array([3, 1]))
+    assert_same_value(out, np.array([3, first], dtype=dtype), device)

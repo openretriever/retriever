@@ -333,6 +333,8 @@ early_temp.at(4.0)    # 21.0  (the value at 1.5, not 19.0)
 ### `captured_at(T, origin=0.0, eps=0.0, *, skip_missing=False)`
 Missing before the first scheduled time `s >= origin + T - eps`, then the value at `s`, kept. `frozen_after` gives the value at `origin + T` itself; `captured_at` waits for the first scheduled sample at or after it. Pass `skip_missing=True` to skip wholly missing samples and capture the first scheduled time `>= origin + T - eps` whose value is present. Wholly missing follows `is_missing()`: `None`, a NaN scalar, or an array whose every element is masked or NaN.
 
+In a Torch step program, the capture slot keeps one dtype and shape. Later row captures cast to that dtype. With `skip_missing=True`, a column passed as `None` leaves the slot unset. Keep the dtype and shape consistent across wholly masked tensor ticks so the device can evaluate the masks without synchronizing.
+
 ```python
 first_after = temp.captured_at(1.5)
 first_after.at(1.0)    # None: no scheduled time >= 1.5 yet

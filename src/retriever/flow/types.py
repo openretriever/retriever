@@ -2189,6 +2189,12 @@ class Behavior(Stream[T]):
         every element is masked or NaN. An array with some present elements
         is captured as it is.
 
+        In a Torch step program, the capture slot keeps its first dtype and
+        shape. Batched rows share this dtype, so later captures cast to it.
+        With ``skip_missing=True``, a column passed as ``None`` leaves the
+        slot unset. Keep tensor sample shapes and dtypes consistent across
+        wholly masked ticks, where only the device knows that no row captured.
+
         Raises ``ValueError`` if this behavior has no sampling schedule.
 
         Example:

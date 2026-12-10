@@ -223,6 +223,8 @@ from retriever.flow import StepFlow, StepInput, StepOutput
 - `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`).
 - `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The Torch backend also returns each output as `Masked` containing tensors on the selected device. Torch is optional and rejects unsupported expressions without falling back to NumPy.
 
+In Torch, `captured_at` stores one dtype and shape per slot. Later row captures cast to that dtype. With `skip_missing=True`, a column passed as `None` leaves the slot unset. Keep the dtype and shape consistent across wholly masked tensor ticks.
+
 ---
 
 ## 9) Columnar storage (`retriever.storage`)

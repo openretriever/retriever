@@ -750,10 +750,10 @@ class StepProgram:
         self._torch: TorchBackend | None = None
         self._tensor_ops: frozenset[str] = frozenset()
         if backend == "torch":
-            from retriever.rt._step._torch import FOLDS, POINTWISE, TorchBackend
+            from retriever.rt._step._torch import POINTWISE, TEMPORAL, TorchBackend
 
             self._torch = TorchBackend(device)
-            self._tensor_ops = FOLDS | POINTWISE | {"constant", "time"}
+            self._tensor_ops = TEMPORAL | POINTWISE | {"constant", "time"}
         elif backend != "numpy":
             raise ValueError(f'step_program: backend must be "numpy" or "torch" (got {backend!r})')
         elif device is not None:
@@ -792,7 +792,7 @@ class StepProgram:
                 self._input_nodes[name] = -1            # declared but not used by any output
         self._n_slots = sum(1 for n in self._nodes if n.slot is not None)
         self._needs_tensor_time = self._torch is not None and any(
-            n.op == "time" or n.slot is not None for n in self._nodes)
+            n.op in ("time", "held_time", "held_for", "accumulated_when") for n in self._nodes)
 
     # compile --------------------------------------------------------------------------------
 
@@ -1077,6 +1077,12 @@ class StepProgram:
         not their positions. IDs absent for a tick lose their state, including on an empty tick.
         IDs are integers or strings. A one-dimensional NumPy array or Torch tensor can
         supply them; passing a CUDA tensor copies its IDs to the host.
+
+        A ``captured_at`` slot keeps the dtype and shape of its first capture and casts
+        later captures to that dtype. Use a consistent sample shape across ticks.
+        With ``skip_missing=True``, an all-``None`` column does not establish the slot's
+        dtype or shape. For tensor-valued samples, keep the dtype and shape stable
+        across wholly masked ticks because the masks are evaluated on device.
         """
         tensor = self._torch
         if tensor is None or self._schedule_mode != "tick":
@@ -1090,11 +1096,11 @@ class StepProgram:
         if state is not None and ids != state.row_ids:
             lookup = {row: i for i, row in enumerate(state.row_ids)}
             indices = [lookup.get(row, len(lookup)) for row in ids]
-            # All supported tensor folds keep (since, output). Every fold fires in tick mode,
-            # so the previous output is replaced before a consumer can read it.
-            slots = tuple(_START if slot is _START else (tensor.reorder_hold(slot[0], indices), slot[1])
-                          for slot in previous.slots)
-            previous = StepState(previous.t, slots)
+            slots = list(previous.slots)
+            for node in self._nodes:
+                if node.slot is not None and slots[node.slot] is not _START:
+                    slots[node.slot] = tensor.reorder_slot(node.op, slots[node.slot], indices)
+            previous = StepState(previous.t, tuple(slots))
         next_step, out = self._step(previous, t, columns, None, batch_size=len(ids))
         return BatchState(next_step, ids), out
 
@@ -1119,6 +1125,7 @@ class StepProgram:
         tensor = self._torch
         device = None
         tick = None
+        missing_columns: set[int] = set()
         if tensor is not None:
             previous = next((slot[0].device for slot in state.slots if slot is not _START), None)
             inputs, device = tensor.prepare(inputs, previous)
@@ -1135,12 +1142,14 @@ class StepProgram:
             if tensor is None:
                 values[idx] = _ingest(value)
                 continue
-            sample = tensor.ingest(value, device)
-            if batch_size is not None:
-                if value is None:
-                    shape = (batch_size, *(self._nodes[idx].stream.shape or ()))
-                    sample = Masked(sample.data.expand(shape), sample.known.expand(shape))
-                elif not sample.data.ndim or sample.data.shape[0] != batch_size:
+            if value is None:
+                stream = self._nodes[idx].stream
+                shape = () if batch_size is None else (batch_size, *(stream.shape or ()))
+                sample = tensor.missing(shape, device, stream.dtype)
+                missing_columns.add(id(sample))
+            else:
+                sample = tensor.ingest(value, device)
+                if batch_size is not None and (not sample.data.ndim or sample.data.shape[0] != batch_size):
                     raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
             values[idx] = sample
         slots = list(state.slots)
@@ -1169,8 +1178,16 @@ class StepProgram:
                              else _nan_rule(node.run(t, args)))
                 continue
             if op == _FROZEN:
-                v, slots[node.slot] = _frozen_after(node, t, args[0], slots[node.slot],
-                                                    None if tick_mode else self._frozen_sources[i])
+                slot = slots[node.slot]
+                if tensor is None:
+                    v, slots[node.slot] = _frozen_after(node, t, args[0], slot,
+                                                        None if tick_mode else self._frozen_sources[i])
+                else:
+                    cutoff = node.params["origin"] + node.params["T"]
+                    if not tick_mode and prev <= cutoff < t:
+                        _check_frozen_sources(node, prev, cutoff, self._frozen_sources[i])
+                    slots[node.slot], v = tensor.frozen_after(
+                        args[0], None if slot is _START else slot, update=t <= cutoff)
                 values[i] = v
                 continue
             g = node.group
@@ -1185,15 +1202,33 @@ class StepProgram:
                 fire = fired[g] = self._groups[g].fires(t, values)
             if tensor is not None:
                 slot = slots[node.slot]
-                if fire:
-                    assert tick is not None
+                if op == "captured_at":
+                    p = node.params
+                    memory, v = tensor.captured_at(
+                        args[0], None if slot is _START else slot,
+                        eligible=fire and t >= p["origin"] + p["T"] - p["eps"],
+                        skip_missing=p.get("skip_missing", False), batched=batch_size is not None,
+                        missing=id(args[0]) in missing_columns)
+                    slots[node.slot] = _START if memory is None else memory
+                elif fire:
                     shape = node.stream.shape
-                    if batch_size is not None and shape is not None:
+                    batched = batch_size is not None
+                    if batched and shape is not None:
                         shape = (batch_size, *shape)
-                    since, v = tensor.hold_step(
-                        args[0], tick.data, None if slot is _START else slot[0], duration=node.params.get("d"),
-                        eps=node.params.get("eps", 0.0), shape=shape)
-                    slots[node.slot] = (since, v)
+                    memory = None if slot is _START else slot[0]
+                    if op == "accumulated_when":
+                        assert tick is not None
+                        slots[node.slot], v = tensor.accumulated_when(
+                            args, tick.data, None if slot is _START else slot, shape=shape, batched=batched)
+                    elif op == "latch":
+                        slots[node.slot] = tensor.latch_step(args, memory, shape=shape, batched=batched)
+                        v = slots[node.slot][1]
+                    else:
+                        assert tick is not None
+                        since, v = tensor.hold_step(
+                            args[0], tick.data, memory, duration=node.params.get("d"),
+                            eps=node.params.get("eps", 0.0), shape=shape)
+                        slots[node.slot] = (since, v)
                 elif slot is _START:
                     v = tensor.ingest(None, device)
                 else:
@@ -1423,6 +1458,12 @@ def _frozen_after(node: _Node, t: float, v: _V, slot: Any, sources: Optional[Seq
     t_last, held = (-math.inf, _missing()) if slot is _START else slot
     if t_last == math.inf:
         return held, slot
+    _check_frozen_sources(node, t_last, cutoff, sources)
+    return held, (math.inf, held)                      # checked once; t_last = inf marks it
+
+
+def _check_frozen_sources(node: _Node, t_last: float, cutoff: float,
+                          sources: Optional[Sequence[Any]]) -> None:
     for g in sources or ():
         missed = g.first_in(t_last, cutoff, closed=True)
         if missed is not None:
@@ -1430,7 +1471,6 @@ def _frozen_after(node: _Node, t: float, v: _V, slot: Any, sources: Optional[Seq
                 f"step_program: frozen_after at {node.path} keeps the operand's value at the last step at "
                 f"or before the cutoff {cutoff!r}, but its operand changes at {missed!r}, after that step "
                 f"({t_last!r}). Step at every input time up to the cutoff.")
-    return held, (math.inf, held)                      # checked once; t_last = inf marks it
 
 
 def _k_last_when(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tuple[_V, Any]:
@@ -1539,11 +1579,12 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
 
     ``backend="torch"`` supports constants, time, comparisons (using PyTorch dtype promotion),
     boolean logic, ``all`` and ``any``,
-    missingness checks, ``on``, ``held_time`` and ``held_for``. Other nodes raise
+    missingness checks, ``on``, ``held_time``, ``held_for``, ``latch``, ``captured_at``,
+    ``frozen_after`` and ``accumulated_when``. Other nodes raise
     :class:`StepCompileError`. Inputs can also be tensors or DLPack producers. Outputs are
     ``Masked(data, known)`` with tensors, including for scalars, so reading an output does not
     require transferring it to the host. ``device=None`` uses the input tensors' device, then
-    the hold state device, then CPU. Pass ``device=`` to pin the program to one device.
-    Hold kernels require float64 support on that device.
+    the temporal state device, then CPU. Pass ``device=`` to pin the program to one device.
+    Hold and accumulation kernels require float64 support on that device.
     """
     return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device)
