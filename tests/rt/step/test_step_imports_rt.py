@@ -59,7 +59,7 @@ def test_public_module_imports_independently(module):
     )
 
 
-def test_step_exports_use_the_public_module_path():
+def test_step_exports_use_the_original_definitions():
     definitions = {
         "step_program": program.step_program,
         "StepProgram": program.StepProgram,
@@ -71,11 +71,65 @@ def test_step_exports_use_the_public_module_path():
         "step_parity": parity.step_parity,
         "StepParity": parity.StepParity,
     }
-    assert set(step.__all__) == set(definitions)
-    assert len(step.__all__) == len(definitions)
     for name, definition in definitions.items():
         assert getattr(step, name) is definition
-        assert definition.__module__ == "retriever.rt.step"
         assert pickle.loads(pickle.dumps(definition)) is definition
         assert not hasattr(flow, name)
         assert not hasattr(rt, name)
+
+
+def test_step_star_import_in_a_fresh_interpreter():
+    _run_python("""
+import sys
+sys.path.insert(0, sys.argv[1])
+from retriever.rt import step
+
+namespace = {}
+exec("from retriever.rt.step import *", namespace)
+del namespace["__builtins__"]
+assert namespace == {
+    "IOStep": step.IOStep,
+    "IOView": step.IOView,
+    "step_program": step.step_program,
+    "StepProgram": step.StepProgram,
+    "StepState": step.StepState,
+    "BatchState": step.BatchState,
+    "FirstTicks": step.FirstTicks,
+    "Masked": step.Masked,
+    "StepCompileError": step.StepCompileError,
+    "step_parity": step.step_parity,
+    "StepParity": step.StepParity,
+}
+""")
+
+
+def test_step_parity_type_hints_in_a_fresh_interpreter():
+    _run_python("""
+import sys
+from typing import Literal, get_type_hints
+sys.path.insert(0, sys.argv[1])
+from retriever.rt.step import StepParity
+
+assert get_type_hints(StepParity)["status"] == Literal["match", "mismatch", "incomplete"]
+""")
+
+
+@pytest.mark.parametrize("name", ["StepProgram", "StepParity", "Masked", "StepState", "BatchState", "FirstTicks"])
+def test_step_class_source_in_a_fresh_interpreter(name):
+    _run_python("""
+import inspect
+import sys
+sys.path.insert(0, sys.argv[1])
+from retriever.rt import step
+
+name = sys.argv[2]
+assert inspect.getsource(getattr(step, name)).startswith(f"class {name}")
+""", name)
+
+
+def test_step_states_round_trip_through_pickle():
+    state = step.StepState(1.5, (2, None))
+    for value in (state, step.BatchState(state, ("row",))):
+        restored = pickle.loads(pickle.dumps(value))
+        assert type(restored) is type(value)
+        assert restored == value

@@ -51,11 +51,9 @@ __all__ = [
     "StepCompileError",
     "step_parity",
     "StepParity",
+    "IOStep",
+    "IOView",
 ]
-
-for _name in __all__:
-    globals()[_name].__module__ = "retriever.rt.step"
-del _name
 
 logger = logging.getLogger(__name__)
 
