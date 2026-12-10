@@ -624,6 +624,12 @@ Torch division by zero marks each affected element unknown. NumPy `step()` raise
 
 Torch supports `between`, `default`, `norm`, fixed-shape indexing and `prev`, so `sequence(...)` also works in a live batch. Indexing and norm axes refer to each row's sample. Use the NumPy backend for boolean masks and Behavior-valued keys. A nonmissing `prev(initial)` must match the sample shape and safely cast to the sample dtype.
 
+#### Finding when a check first failed
+
+Compile a Torch tick program with `record_first=True` for every row-scalar node, or `record_first=["warm"]` for a named output and its subtree. After `step_batch()`, `prog.first_ticks(state)["warm"].first_false` gives the first known false step time for each row. `first_unknown` gives the first unknown step time. Both use NaN for “never,” and `known_now` is False where the node was unknown at the producing tick.
+
+The tensors stay on the state's device and follow `state.row_ids`. A refilled row starts with a new record. `prog.node_keys()` lists the recorded nodes and their other routes. Name a check as its own output to give it a stable key.
+
 ### Columnar storage (`retriever.storage`)
 
 `retriever.storage` provides shared immutable columns indexed by one sorted time axis, with zero-copy row/time/column views (`select()`, `between()`, `rows()`, `Column[...]`) and `Behavior` / `EventTable` projections:

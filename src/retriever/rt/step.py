@@ -32,6 +32,7 @@ from retriever.flow.evaluation import StepParity, step_parity
 from retriever.flow.types import EventStream
 from retriever.rt._step.program import (
     BatchState,
+    FirstTicks,
     Masked,
     StepCompileError,
     StepProgram,
@@ -51,6 +52,7 @@ __all__ = [
     "StepProgram",
     "StepState",
     "BatchState",
+    "FirstTicks",
     "Masked",
     "StepCompileError",
     "step_parity",

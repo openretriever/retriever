@@ -85,6 +85,7 @@ from __future__ import annotations
 import bisect
 import math
 import operator
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever._internal import sample_values as _samples
@@ -106,7 +107,7 @@ class Masked(NamedTuple):
 
 
 class StepState(NamedTuple):
-    """The state of a step program: the last step time (NaN before the first) and one slot per memory node."""
+    """The last step time (NaN before the first) and slots for memory nodes and optional records."""
 
     t: float
     slots: Tuple[Any, ...]
@@ -120,6 +121,20 @@ class BatchState(NamedTuple):
 
     step: StepState
     row_ids: tuple[int | str, ...] | TorchTensor
+
+
+class FirstTicks(NamedTuple):
+    """First false and unknown step times and the producing tick's known mask.
+
+    Each tensor has shape ``[B]`` and follows the state's row IDs.
+    Times are float64 step times ``t``, with NaN for "never". Non-boolean
+    nodes have ``first_false=None``. ``known_now`` is False for a row
+    whose node was unknown at the tick that produced the state.
+    """
+
+    first_false: TorchTensor | None
+    first_unknown: TorchTensor
+    known_now: TorchTensor
 
 
 class StepCompileError(TypeError):
@@ -680,6 +695,12 @@ class _Node:
         self.run: Any = None
 
 
+class _FirstRecord(NamedTuple):
+    node: int
+    slot: int
+    aliases: tuple[str, ...]
+
+
 class _Schedule:
     """One sampling schedule of the memory nodes and how to tell whether ``t`` is one of its times."""
 
@@ -747,7 +768,10 @@ class StepProgram:
     """A compiled step program. Make one with :func:`step_program`."""
 
     def __init__(self, outputs: Any, inputs: Any = None, *, schedule: str = "own",
-                 backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None):
+                 backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None,
+                 record_first: bool | Collection[str] = False):
+        if record_first is not False and (backend != "torch" or schedule != "tick"):
+            raise StepCompileError('step_program: record_first requires backend="torch" and schedule="tick"')
         if schedule not in ("own", "tick"):
             raise ValueError(f'step_program: schedule must be "own" or "tick" (got {schedule!r})')
         self._torch: TorchBackend | None = None
@@ -765,6 +789,8 @@ class StepProgram:
             raise ValueError('step_program: device= requires backend="torch"')
         self._schedule_mode = schedule
         self._out_kind, self._out_names, out_streams = _outputs(outputs)
+        if record_first is not False and any("/" in name or "." in name for name in self._out_names):
+            raise ValueError("step_program: output names cannot contain '/' or '.' with record_first enabled")
         self._auto_inputs = inputs is None
         self.inputs: Dict[str, Behavior] = {} if inputs is None else _inputs(inputs)
         self._input_ids = {id(b): name for name, b in self.inputs.items()}
@@ -801,10 +827,95 @@ class StepProgram:
             if name not in self._input_nodes:
                 self._input_nodes[name] = -1            # declared but not used by any output
         self._n_slots = sum(1 for n in self._nodes if n.slot is not None)
+        self._first_records = {} if record_first is False else self._compile_first_records(record_first)
+        self._n_slots += len(self._first_records)
         self._needs_tensor_time = self._torch is not None and any(
             n.op in ("time", "held_time", "held_for", "accumulated_when") for n in self._nodes)
 
     # compile --------------------------------------------------------------------------------
+
+    def _compile_first_records(self, select: bool | Collection[str]) -> dict[str, _FirstRecord]:
+        deps = [
+            tuple(self._ids[id(s)] for s in self._deps(node.stream, node.path))
+            for node in self._nodes
+        ]
+        routes: dict[int, list[str]] = {}
+        by_key: dict[str, int] = {}
+        stack = list(reversed(list(zip(self._out_index, self._out_names))))
+        while stack:
+            i, key = stack.pop()
+            by_key[key] = i
+            routes.setdefault(i, []).append(key)
+            op = _op_name(self._nodes[i].stream)
+            stack.extend((dep, f"{key}/{op}.{j}") for j, dep in reversed(list(enumerate(deps[i]))))
+        explicit: set[int] = set()
+        if select is True:
+            selected = set(routes)
+        else:
+            if isinstance(select, str):
+                raise StepCompileError("step_program: record_first expects a collection of node keys")
+            for key in select:
+                if key not in by_key:
+                    raise StepCompileError(f"step_program: unknown record_first node key {key!r}")
+                explicit.add(by_key[key])
+            selected = explicit.copy()
+            todo = list(explicit)
+            while todo:
+                for i in deps[todo.pop()]:
+                    if i not in selected:
+                        selected.add(i)
+                        todo.append(i)
+
+        shapes = self._record_shapes()
+        records = {}
+        for i, keys in routes.items():
+            if i not in selected:
+                continue
+            node = self._nodes[i]
+            if shapes[i] != ():
+                if shapes[i] and i in explicit:
+                    if node.op == "fold":
+                        raise StepCompileError(
+                            f"step_program: record_first at {node.path} requires a scalar sample")
+                    if node.stream.dtype == _np().dtype(bool) or node.op in ("lt", "le", "eq", "ne", "ge", "gt"):
+                        raise StepCompileError(
+                            f"step_program: record_first at {node.path} requires a scalar boolean sample; "
+                            "add .all() or .any() to reduce its sample axes")
+                continue
+            records[node.path] = _FirstRecord(i, self._n_slots + len(records),
+                                               tuple(key for key in keys if key != node.path))
+        return records
+
+    def _record_shapes(self) -> list[tuple[int, ...] | None]:
+        # Torch broadcasts dense samples even where eager metadata is
+        # conservative about wholly absent values or mismatched sample ranks.
+        shapes: list[tuple[int, ...] | None] = []
+        for node in self._nodes:
+            shape = node.stream.shape
+            args = [shapes[i] for i in node.args]
+            if node.index in self._consts:
+                shape = self._consts[node.index].d.shape
+            elif node.op == "getitem":
+                shape = node.run[1].shape
+            elif node.op == "fold":
+                event_shape = node.params["stream"].shape
+                initial = node.params["initial"]
+                init_shape = tuple(initial.shape) if hasattr(initial, "shape") else _np().shape(initial)
+                shape = _bv.broadcast_shape(init_shape, event_shape)
+            elif node.op in ("all", "any", "norm"):
+                axis = node.params["axis"]
+                if axis is None or args[0] == ():
+                    shape = ()
+                elif args[0] is not None:
+                    dims = (axis,) if isinstance(axis, int) else axis
+                    rank = len(args[0])
+                    if all(-rank <= dim < rank for dim in dims):
+                        dropped = {dim % rank for dim in dims}
+                        shape = tuple(size for i, size in enumerate(args[0]) if i not in dropped)
+            elif shape is None and args:
+                shape = _bv.broadcast_shape(*args)
+            shapes.append(shape)
+        return shapes
 
     def _compile(self, root: Any, name: str, output_keys: Mapping[int, str]) -> int:
         """Add ``root`` and everything under it; return its node index.
@@ -1143,6 +1254,29 @@ class StepProgram:
         """The state before the first step."""
         return StepState(math.nan, tuple(_START for _ in range(self._n_slots)))
 
+    def node_keys(self) -> dict[str, tuple[str, ...]]:
+        """Map each recorded node's canonical key to every other route to it.
+
+        Routes follow declared output order and include hidden dependencies
+        such as a schedule's stream. A node with one route has no aliases.
+        """
+        return {key: record.aliases for key, record in self._first_records.items()}
+
+    def first_ticks(self, state: BatchState) -> dict[str, FirstTicks]:
+        """Read the records from a batch state without moving tensors to the host.
+
+        Treat the returned tensors as immutable, like the state's row IDs.
+        """
+        if not isinstance(state, BatchState):
+            raise TypeError("first_ticks(): state must be a BatchState")
+        records = {}
+        for key, record in self._first_records.items():
+            slot = state.step.slots[record.slot]
+            if slot is not _START:
+                first_unknown, known_now, first_false = slot
+                records[key] = FirstTicks(first_false, first_unknown, known_now)
+        return records
+
     def step(self, state: StepState, t: float, columns: Mapping[str, Any],
              fires: Optional[Mapping[int, bool]] = None) -> Tuple[StepState, Any]:
         """Advance one tick: ``(state, out)``; ``state`` is not changed.
@@ -1190,6 +1324,9 @@ class StepProgram:
                 if (node.slot is not None and slots[node.slot] is not _START
                         and (node.op != "fold" or node.args)):
                     slots[node.slot] = tensor.reorder_slot(node.op, slots[node.slot], indices)
+            for record in self._first_records.values():
+                if slots[record.slot] is not _START:
+                    slots[record.slot] = tensor.reorder_slot("first_ticks", slots[record.slot], indices)
             previous = StepState(previous.t, tuple(slots))
         next_step, out = self._step(previous, t, columns, None, batch_size=len(ids))
         return BatchState(next_step, ids), out
@@ -1408,6 +1545,16 @@ class StepProgram:
                 v, slots[node.slot] = _FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
             values[i] = v
         if tensor is not None:
+            if batch_size is not None and self._first_records:
+                for record in self._first_records.values():
+                    value = values[record.node]
+                    if type(value) is int:
+                        value = Masked(None, tensor.torch.ones(batch_size, device=device, dtype=tensor.torch.bool))
+                    if value.known.ndim == 1:
+                        slot = slots[record.slot]
+                        slots[record.slot] = tensor.record_first(value, t, None if slot is _START else slot)
+                    else:
+                        slots[record.slot] = _START
             if self._large_int_constants:
                 for i in self._out_index:
                     if type(values[i]) is int:
@@ -1808,7 +1955,8 @@ _FOLD_KERNELS: Dict[str, Callable[..., Tuple[_V, Any]]] = {
 
 
 def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
-                 backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None) -> StepProgram:
+                 backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None,
+                 record_first: bool | Collection[str] = False) -> StepProgram:
     """Compile a Stream graph into a pure per-step program (see the module text).
 
     ``outputs`` is a Behavior (or a ``rising()`` EventStream), a sequence or a mapping of them;
@@ -1858,5 +2006,19 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     and CUDA, and integer scalar division on CUDA, can differ from NumPy by a few
     units in the last place. For finite, well-scaled results, use a relative
     tolerance of four machine epsilons at the result precision.
+
+    ``record_first=True`` records every row-scalar node in a Torch tick
+    program. A collection of output names or node keys selects their
+    subtrees. Reduce an explicitly selected boolean array with ``.all()``
+    or ``.any()``. Use :meth:`StepProgram.node_keys` to find aliases and
+    :meth:`StepProgram.first_ticks` to read a batch state's records.
+    A node key starts at its output name and adds ``/op.i`` per dependency,
+    where ``i`` is its position, including schedule and stream dependencies.
+    The first route in declared output order is canonical unless the node
+    is an output, in which case it uses the bare output name. Keys are
+    stable for a fixed outputs mapping. Edits outside a node's subtree
+    preserve its key when the route is unchanged. Inserting an earlier
+    sibling shifts positional segments. Name a check as its own output
+    to give it a stable label. Output names cannot contain ``/`` or ``.``.
     """
-    return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device)
+    return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device, record_first=record_first)

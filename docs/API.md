@@ -209,6 +209,7 @@ Import path:
 ```py
 from retriever.rt.step import (
     BatchState,
+    FirstTicks,
     Masked,
     StepCompileError,
     StepProgram,
@@ -218,12 +219,11 @@ from retriever.rt.step import (
 from retriever.flow import StepFlow, StepInput, StepOutput
 ```
 
-- `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
+- `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None, record_first=False) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
 - `StepProgram.step_batch(state, t, columns, *, row_ids) -> tuple[BatchState, Any]`: advances a live program compiled with `backend="torch"` and `schedule="tick"`. Pass `state=None` on the first tick and the returned `BatchState` on subsequent ticks. Each input and output has a leading row axis. Pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. State follows the ID across moves or resizes. To refill a slot, pass a new ID and its input values in the same call. The new ID starts fresh. An ID absent for even one tick loses its state.
 - `StepCompileError` (subclass of `TypeError`): raised when a node cannot be compiled (for example an opaque node not in `inputs=`, missing schedule on a memory node, non-constant `default` fill, `frozen_after` depending on `Behavior.time()`, or an expression-graph cycle).
 - `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`).
 - `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The Torch backend also returns each output as `Masked` containing tensors on the selected device. Torch is optional and rejects unsupported expressions without falling back to NumPy.
-
 - `retriever.rt.step.step_parity(..., equal=..., backend="numpy", device=None)` compares a compiled program with eager samples. With `backend="torch"`, the equality callback receives a `Masked` tensor pair as the compiled sample.
 
 Torch `getitem` requires a result shape fixed at compile time. Keys can use constant integers, slices, `Ellipsis`, `None`, tuples of these indices, and constant integer index arrays. Boolean masks, Behavior-valued keys and other keys with data-dependent result shapes raise `StepCompileError` with the node key. The NumPy backend supports these forms. Both indexing and `norm(axis)` address the axes within each row's sample.
@@ -237,6 +237,14 @@ In Torch, `captured_at` stores one dtype and shape per slot. Later row captures 
 The NumPy backend can run custom binary callbacks through `fold`. Torch lowers `fold` with `operator.add`, `max`, `min`, `numpy.add`, `numpy.maximum`, and `numpy.minimum`. `fold_timed` supports direct sampling with `.at(t)`. Unsupported fold nodes raise `StepCompileError` with the node key.
 
 Torch masks division by zero element by element. NumPy `step()` raises `ZeroDivisionError` for scalar pairs. A weak Python integer constant outside an integer array operand's dtype range raises `OverflowError`. Runtime tensor integer arithmetic wraps on overflow. For finite, well-scaled complex arithmetic on CPU and CUDA and integer scalar division on CUDA, compare against NumPy with a relative tolerance of four machine epsilons at the result precision.
+
+### First-tick records for live Torch batches
+
+- `record_first=True` records each row-scalar node with sample shape `()`. A collection of output names or node keys records the selected nodes and their subtrees. An explicitly selected boolean array raises `StepCompileError`. Use `.all()` or `.any()` to reduce its sample axes. Recording requires `backend="torch"` and `schedule="tick"`. The default adds zero state slots or device kernels.
+- `StepProgram.first_ticks(state: BatchState) -> dict[str, FirstTicks]` reads records as device tensors of shape `[B]`, in the producing call's `state.row_ids` order. `first_false` and `first_unknown` contain the step time `t` as float64, with NaN for “never.” `first_false` is `None` for a non-boolean node. `known_now` is False for a row whose node was unknown at the producing tick. Treat the tensors as immutable. A plain `StepState` raises `TypeError`.
+- `StepProgram.node_keys() -> dict[str, tuple[str, ...]]` maps each recorded node's canonical key to every other route to that node, in declared output order. A sole route gives an empty tuple. For example, `goal/and.1/not.0/held_for.0` follows dependency 1 of `and`, then dependency 0 of `not`, then dependency 0 of `held_for`. Order includes operand, stream, and schedule dependencies. A shared node uses its first route unless it is a named output, which uses the bare output name. Output names cannot contain `/` or `.` with recording enabled.
+
+Keys are stable for a fixed outputs mapping. Edits outside a node's subtree preserve its key when its route is unchanged. Inserting a sibling before a node shifts the positional segment. Make a check its own output to label it with a stable bare key.
 
 ---
 

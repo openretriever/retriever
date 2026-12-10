@@ -624,6 +624,11 @@ class TorchBackend:
         if isinstance(indices, list):
             indices = self.torch.tensor(indices, dtype=self.torch.long, device="cpu")
         take = indices.to(data.device, non_blocking=data.is_cuda)
+        if op == "first_ticks":
+            first_false = slot[2]
+            return (self._take_rows(data, take, float("nan")),
+                    self._take_rows(output, take),
+                    None if first_false is None else self._take_rows(first_false, take, float("nan")))
         if op == "prev":
             start, missing = slot[3:]
             value = Masked(self._take_fold_rows(data, start.data, take),
@@ -646,6 +651,26 @@ class TorchBackend:
             return data, output, self._take_rows(slot[2], take, float("nan"))
         # Tick-mode folds replace their cached output before consumers read it.
         return data, output
+
+    def record_first(self, value: Masked, t: float, slot: tuple | None) -> tuple:
+        torch = self.torch
+        data, known = value
+        if slot is None:
+            unseen = torch.full(known.shape, float("nan"), device=known.device, dtype=torch.float64)
+            first_unknown, first_false = unseen, None
+        else:
+            first_unknown = slot[0].to(known.device, non_blocking=True)
+            first_false = slot[2]
+        first_unknown = torch.where(~known & torch.isnan(first_unknown), t, first_unknown)
+        if data is not None and data.dtype == torch.bool:
+            if first_false is None:
+                first_false = torch.full_like(first_unknown, float("nan"))
+            else:
+                first_false = first_false.to(known.device, non_blocking=True)
+            first_false = torch.where(known & ~data & torch.isnan(first_false), t, first_false)
+        else:
+            first_false = None
+        return first_unknown, known.clone(), first_false
 
     def _take_fold_rows(self, data: torch.Tensor, initial: torch.Tensor, take: torch.Tensor) -> torch.Tensor:
         storage = self._indexable_storage(data)

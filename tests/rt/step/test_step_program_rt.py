@@ -28,7 +28,7 @@ sp_mod = import_module("retriever.rt._step.program")
 
 
 def test_step_program_public_exports_match_the_defining_module():
-    for name in ("step_program", "StepProgram", "StepState", "BatchState", "Masked", "StepCompileError"):
+    for name in ("step_program", "StepProgram", "StepState", "BatchState", "FirstTicks", "Masked", "StepCompileError"):
         assert name in step_api.__all__
         assert getattr(step_api, name) is getattr(sp_mod, name)
 
