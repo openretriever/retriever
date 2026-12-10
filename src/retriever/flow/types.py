@@ -534,26 +534,20 @@ class EventStream(Stream[T]):
         )
 
     def fold(self, initial: U, fn: Callable[[U, T], U]) -> "Behavior[U]":
-        """
-        Accumulate events into a time-varying Behavior.
+        """Accumulate event values with ``fn(acc, value)`` into a Behavior.
 
-        FRP Concept: `fold` (also called `scan` or `accumulate`) creates a continuous
-        behavior from discrete events by maintaining an accumulator. At any time `t`,
-        the behavior's value is the result of folding all events up to time `t`.
+        The result uses the stream's event schedule and folds events in logged
+        order, starting at ``initial``. Sampling forward calls ``fn`` once per
+        event. Decreasing event timestamps raise ``ValueError``.
 
         Example:
             # Count button clicks over time
             click_count: Behavior[int] = button_clicks.fold(0, lambda count, _: count + 1)
         """
-        def folded(t: float) -> U:
-            acc = initial
-            for ts, v in self.events():
-                if ts <= t:
-                    acc = fn(acc, v)
-            return acc
-        return Behavior(folded, schedule=_bv.EventTimes(self))
+        expr = StreamExpr("fold", (), _params(stream=self, initial=initial, fn=fn))
+        return self._fold(expr, lambda acc, item: fn(acc, item[1]))
 
-    def fold_timed(self, initial: U, fn: Callable[[U, float, T], U] | Callable[[U, T], U]) -> "Behavior[U]":
+    def fold_timed(self, initial: U, fn: Callable[[U, float, T], U]) -> "Behavior[U]":
         """
         Accumulate events with their timestamps into a Behavior.
 
@@ -566,13 +560,7 @@ class EventStream(Stream[T]):
         Events must be in non-decreasing timestamp order (as port buffers
         are); a decreasing timestamp raises ``ValueError``.
 
-        The binary reducers ``operator.add``, ``max``, ``min``, ``numpy.add``,
-        ``numpy.maximum`` and ``numpy.minimum`` are called as ``fn(acc, value)``.
-        They receive the logged value, including any NaN or mask, just as a
-        timestamp-aware callback does. Use the NumPy reducers for elementwise
-        extrema of arrays.
-
-        Unlike `fold`, the result keeps an incremental cache: sampling at
+        Like `fold`, the result keeps an incremental cache. Sampling at
         non-decreasing times folds each event once (amortized O(1) per event,
         plus the cost of reading `events()`). Sampling earlier than the last
         folded event restarts the fold from the first event. The cache stays
@@ -581,26 +569,23 @@ class EventStream(Stream[T]):
         Example:
             # Count clicks and remember the time of the last one
             count_and_last = clicks.fold_timed((0, None), lambda acc, ts, v: (acc[0] + 1, ts))
-
-            # Rising events carry True, so adding them to an integer counts them.
-            click_count = button_pressed.rising().fold_timed(0, operator.add)
         """
-        reducer = _bv.fold_reducer(fn)
-        timed = cast(Callable[[U, float, T], U], fn)
-        binary = cast(Callable[[U, T], U], fn)
+        expr = StreamExpr("fold_timed", (), _params(stream=self, initial=initial, fn=fn))
+        return self._fold(expr, lambda acc, item: fn(acc, item[0], item[1]))
+
+    def _fold(self, expr: StreamExpr, step: Callable[[U, Tuple[float, T]], U]) -> "Behavior[U]":
         tf = _bv.TimeFold(
             self.events,
             key=lambda item: item[0],
-            start=lambda: initial,
-            step=(lambda acc, item, prev: timed(acc, item[0], item[1])) if reducer is None
-                 else lambda acc, item, prev: binary(acc, item[1]),
+            start=lambda: expr.params["initial"],
+            step=lambda acc, item, prev: step(acc, item),
             dedupe=False,
-            what="EventStream.fold_timed",
+            what=f"EventStream.{expr.op}",
         )
         return Behavior(
             tf.acc_at,
             schedule=_bv.EventTimes(self),
-            expr=StreamExpr("fold_timed", (), _params(stream=self, initial=initial, fn=fn, reducer=reducer)),
+            expr=expr,
         )
 
     def snapshot(self, behavior: "Behavior[U]") -> "EventStream[Tuple[T, U]]":

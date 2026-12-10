@@ -160,6 +160,7 @@ from retriever.flow.types import StreamExpr, TimedBuffer
 
 - `stream(value, *, times=None, initial=None, kind="auto", dtype=None, shape=None)`, `behavior(...)`, and `event_stream(...)`: constructors for `Behavior` and `EventStream` with static `dtype` / `shape` metadata.
 - `Behavior` supports pointwise arithmetic/comparison/three-valued boolean operators, indexing/masking, reductions (`all`, `any`, `sum`, `max`, `min`, `mean`, `norm`), `between`, `clip`, `maximum`, `minimum`, `stack`, `single`, `is_set`, `is_missing`, `default`, sampling schedules (`.on(...)`), `scan`, memory folds (`prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min`, `latch`, `accumulated_when`, `held_time`, `held_for`, `rising`), and `apply` (which records a `StreamExpr` and treats `NaN` as missing; `Behavior.map` passes raw values including `NaN` and returns an opaque node).
+- `EventStream.fold(initial, fn)` calls `fn(acc, value)`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`, where `t` is the event timestamp. Both produce an incremental `Behavior` and process equal timestamps in logged order. Decreasing event timestamps raise `ValueError`.
 - **Breaking behavior:** `Behavior` `==`/`!=`/`<`/`<=`/`>`/`>=` build stream expressions rather than `bool`; `Behavior` hashes by object identity; `bool(b)` and `iter(b)` raise `TypeError` on `Behavior`, and `bool(ev)` raises `TypeError` on a lazy `EventStream` (use `ev.events()`).
 
 Guide: `docs/guide_streams.md`.
@@ -224,6 +225,8 @@ from retriever.flow import StepFlow, StepInput, StepOutput
 - `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The Torch backend also returns each output as `Masked` containing tensors on the selected device. Torch is optional and rejects unsupported expressions without falling back to NumPy.
 
 In Torch, `captured_at` stores one dtype and shape per slot. Later row captures cast to that dtype. With `skip_missing=True`, a column passed as `None` leaves the slot unset. Keep the dtype and shape consistent across wholly masked tensor ticks.
+
+The NumPy backend can run custom binary callbacks through `fold`. Torch lowers `fold` with `operator.add`, `max`, `min`, `numpy.add`, `numpy.maximum`, and `numpy.minimum`. `fold_timed` supports direct sampling with `.at(t)`. Unsupported fold nodes raise `StepCompileError` with the node key.
 
 Torch masks division by zero element by element. NumPy `step()` raises `ZeroDivisionError` for scalar pairs. A weak Python integer constant outside an integer array operand's dtype range raises `OverflowError`. Runtime tensor integer arithmetic wraps on overflow. For finite, well-scaled complex arithmetic on CPU and CUDA and integer scalar division on CUDA, compare against NumPy with a relative tolerance of four machine epsilons at the result precision.
 

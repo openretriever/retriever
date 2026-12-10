@@ -9,7 +9,7 @@ This module holds the parts of ``Behavior`` and ``EventStream`` that act on plai
 - three-valued ``and`` / ``or`` / ``not`` and the reductions,
 - sampling-schedule helpers (timestamp views, fixed schedules),
 - ``TimeFold``, the incremental left fold over a time-sorted sequence that
-  backs ``EventStream.fold_timed`` and ``Behavior.scan``,
+  backs ``EventStream.fold``, ``EventStream.fold_timed`` and ``Behavior.scan``,
 - static ``dtype`` / ``shape`` metadata rules (computed without sampling).
 
 numpy is imported lazily, on first use, so importing ``retriever`` does not
@@ -1002,7 +1002,7 @@ FOLD_REDUCER_NAMES = "operator.add, max, min, numpy.add, numpy.maximum, numpy.mi
 
 
 def fold_reducer(fn: Any) -> Optional[str]:
-    """Recognize binary reducers by identity. Other callbacks take a timestamp."""
+    """Find a Torch lowering for a binary fold callback by identity."""
     for reducer, name in ((operator.add, "add"), (max, "max"), (min, "min")):
         if fn is reducer:
             return name

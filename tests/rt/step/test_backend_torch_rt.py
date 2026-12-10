@@ -220,25 +220,28 @@ def test_torch_batch_keeps_lanes_separate_for_array_ops(tensor_device):
         batch.step_batch(state, 0.75, rows, row_ids=[0])
 
 
-def test_torch_batch_rejects_fold_timed_callbacks(tensor_device):
+def test_torch_rejects_unsupported_fold_callbacks_at_named_nodes(tensor_device):
     _, device = tensor_device
-    expression = event_stream([(0.0, True)]).fold_timed(0, lambda acc, t, v: acc + 1)
-    with pytest.raises(StepCompileError, match=r"'fold_timed' at out.*operator.add, max, min, numpy.add,"
+    source = event_stream([(0.0, True)])
+    options = dict(schedule="tick", backend="torch", device=device)
+    with pytest.raises(StepCompileError, match=r"'fold_timed' at count"):
+        step_program({"count": source.fold_timed(0, max)}, **options)
+    with pytest.raises(StepCompileError, match=r"'fold' at count.*operator.add, max, min, numpy.add,"
                                                r" numpy.maximum, numpy.minimum"):
-        step_program(expression, schedule="tick", backend="torch", device=device)
+        step_program({"count": source.fold(0, lambda acc, v: acc + 1)}, **options)
 
 
 _EVENT_REDUCERS = (operator.add, max, min, np.add, np.maximum, np.minimum)
 
 
 @pytest.mark.parametrize("reducer", _EVENT_REDUCERS, ids=("add", "max", "min", "np-add", "np-max", "np-min"))
-def test_fold_timed_logged_events(tensor_device, reducer):
+def test_fold_logged_events(tensor_device, reducer):
     torch, device = tensor_device
     initial = np.float32(2)
     events = [(1.0, np.float32(7)), (1.0, np.float32(-3)), (3.0, np.float32(np.nan)),
               (4.0, np.float32(10)), (4.0, np.float32(-5))]
     source = event_stream(events)
-    folded = source.fold_timed(initial, reducer)
+    folded = source.fold(initial, reducer)
     host = step_program(folded)
     tensor = step_program(folded, backend="torch", device=device, schedule="tick")
     single = step_program(folded, backend="torch", device=device, schedule="tick")
@@ -260,12 +263,12 @@ def test_fold_timed_logged_events(tensor_device, reducer):
 
 
 @pytest.mark.parametrize("reducer", (operator.add, np.add, np.maximum, np.minimum))
-def test_fold_timed_vector_masks(tensor_device, reducer):
+def test_fold_vector_masks(tensor_device, reducer):
     torch, device = tensor_device
     initial = np.array([1, 2, 3], dtype=np.float32)
     first = np.ma.array([5, -9, np.nan], dtype=np.float32, mask=[True, False, False])
     second = np.array([6, -10, 9], dtype=np.float32)
-    folded = event_stream([(1, first), (2, second)]).fold_timed(initial, reducer)
+    folded = event_stream([(1, first), (2, second)]).fold(initial, reducer)
     host = step_program(folded)
     batch = step_program(folded, schedule="tick", backend="torch", device=device)
     one_state, batch_state, host_state = None, None, host.init()
@@ -281,14 +284,14 @@ def test_fold_timed_vector_masks(tensor_device, reducer):
 
 
 @pytest.mark.parametrize("reducer", _EVENT_REDUCERS, ids=("add", "max", "min", "np-add", "np-max", "np-min"))
-def test_fold_timed_device_resident_event_values(tensor_device, reducer):
+def test_fold_device_resident_event_values(tensor_device, reducer):
     torch, device = tensor_device
     events = [(1, np.float32(-3)), (2, np.float32(4)), (3, np.float32(np.nan))]
     initial = np.float32(2)
     recorded = TimedBuffer((t, torch.as_tensor(v, device=device)) for t, v in events)
-    host = step_program(event_stream(events).fold_timed(initial, reducer))
+    host = step_program(event_stream(events).fold(initial, reducer))
     device_initial = torch.as_tensor(initial, device=device)
-    batch = step_program(recorded.fold_timed(device_initial, reducer),
+    batch = step_program(recorded.fold(device_initial, reducer),
                          schedule="tick", backend="torch", device=device)
     host_state, state, one_state = host.init(), None, None
     for t in range(4):
@@ -301,10 +304,10 @@ def test_fold_timed_device_resident_event_values(tensor_device, reducer):
         assert_same_value(Masked(one.data[0], one.known[0]), expected, device)
 
 
-def test_fold_timed_growing_log_and_prefix_replacement(tensor_device):
+def test_fold_growing_log_and_prefix_replacement(tensor_device):
     torch, device = tensor_device
     log = TimedBuffer()
-    folded = log.fold_timed(2, operator.add)
+    folded = log.fold(2, operator.add)
     host = step_program(folded)
     tensor = step_program(folded, backend="torch", device=device)
     host_state, tensor_state = host.init(), tensor.init()
@@ -320,12 +323,21 @@ def test_fold_timed_growing_log_and_prefix_replacement(tensor_device):
         assert_same_value(result, expected, device)
 
 
+def test_compiled_fold_rejects_decreasing_event_timestamps(tensor_device):
+    _, device = tensor_device
+    folded = TimedBuffer([(2, 7), (1, 9)]).fold(0, operator.add)
+    for program in (step_program(folded), step_program(folded, backend="torch", device=device)):
+        state, _ = program.step(program.init(), 0, {})
+        with pytest.raises(ValueError, match=r"EventStream\.fold: times must be non-decreasing"):
+            program.step(state, 2, {})
+
+
 @pytest.mark.parametrize("reducer", (max, min))
-def test_fold_timed_python_extrema_keep_winner_dtype(tensor_device, reducer):
+def test_fold_python_extrema_keep_winner_dtype(tensor_device, reducer):
     _, device = tensor_device
     sign = 1 if reducer is max else -1
     folded = event_stream([(1, np.float64(sign * 2)), (2, np.int16(sign * 3)),
-                           (3, np.float32(sign * 3)), (4, np.float32(sign * 4))]).fold_timed(
+                           (3, np.float32(sign * 3)), (4, np.float32(sign * 4))]).fold(
                                np.int8(sign), reducer)
     host = step_program(folded)
     tensor = step_program(folded, backend="torch", device=device)
@@ -337,9 +349,9 @@ def test_fold_timed_python_extrema_keep_winner_dtype(tensor_device, reducer):
 
 
 @pytest.mark.parametrize("reducer", _EVENT_REDUCERS, ids=("add", "max", "min", "np-add", "np-max", "np-min"))
-def test_fold_timed_raw_none_is_not_a_numeric_operand(tensor_device, reducer):
+def test_fold_raw_none_is_not_a_numeric_operand(tensor_device, reducer):
     _, device = tensor_device
-    folded = event_stream([(1, None)]).fold_timed(2, reducer)
+    folded = event_stream([(1, None)]).fold(2, reducer)
     for program in (step_program(folded), step_program(folded, backend="torch", device=device)):
         state, _ = program.step(program.init(), 0, {})
         with pytest.raises(TypeError):
@@ -349,11 +361,11 @@ def test_fold_timed_raw_none_is_not_a_numeric_operand(tensor_device, reducer):
 
 
 @pytest.mark.parametrize("reducer", _EVENT_REDUCERS, ids=("add", "max", "min", "np-add", "np-max", "np-min"))
-def test_fold_timed_rising_follows_row_ids(tensor_device, reducer):
+def test_fold_rising_follows_row_ids(tensor_device, reducer):
     torch, device = tensor_device
     signal = Behavior.sampled([0], [False])
     initial = 4 if reducer is operator.add or reducer is np.add else reducer is min or reducer is np.minimum
-    folded = signal.rising().fold_timed(initial, reducer)
+    folded = signal.rising().fold(initial, reducer)
     options = dict(inputs={"signal": signal}, schedule="tick")
     host = step_program(folded, **options)
     batch = step_program(folded, **options, backend="torch", device=device)
@@ -379,10 +391,10 @@ def test_fold_timed_rising_follows_row_ids(tensor_device, reducer):
 
 
 @pytest.mark.parametrize("dtype", (np.float32, np.float64), ids=("float32", "float64"))
-def test_fold_timed_add_drift(tensor_device, dtype):
+def test_fold_add_drift(tensor_device, dtype):
     torch, device = tensor_device
     ticks = 100_000
-    folded = event_stream((t, dtype(0.1)) for t in range(ticks)).fold_timed(dtype(0), operator.add)
+    folded = event_stream((t, dtype(0.1)) for t in range(ticks)).fold(dtype(0), operator.add)
     host = step_program(folded)
     tensor = step_program(folded, schedule="tick", backend="torch", device=device)
     hs, state, one_state = host.init(), None, None

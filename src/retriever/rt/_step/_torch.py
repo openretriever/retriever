@@ -26,7 +26,7 @@ BINARY_ARITH = frozenset(_BINARY_ARITH)
 POINTWISE = frozenset(_COMPARE | _BINARY_ARITH | _UNARY_ARITH) | {
     "on", "and", "or", "not", "is_set", "is_missing", "all", "any",
 }
-FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when", "rising", "fold_timed"})
+FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when", "rising", "fold"})
 TEMPORAL = FOLDS | {"frozen_after"}
 
 
@@ -442,7 +442,7 @@ class TorchBackend:
         if isinstance(indices, list):
             indices = self.torch.tensor(indices, dtype=self.torch.long, device="cpu")
         take = indices.to(data.device, non_blocking=data.is_cuda)
-        if op == "fold_timed":
+        if op == "fold":
             initial = slot[2]
             value = Masked(self._take_fold_rows(output.data, initial.data, take),
                            self._take_fold_rows(output.known, initial.known, take))
@@ -478,7 +478,7 @@ class TorchBackend:
         # A live batch needs one dtype and shape even when only some rows fire.
         if initial is None or (op == "add" and type(initial) is bool):
             raise StepCompileError(
-                f"step_program: fold_timed at {path} requires a dtype-stable numeric initial value for rising()")
+                f"step_program: fold at {path} requires a dtype-stable numeric initial value for rising()")
         if op in ("max", "min"):
             choose = max if op == "max" else min
             try:
@@ -488,7 +488,7 @@ class TorchBackend:
                 stable = False
             if not stable:
                 raise StepCompileError(
-                    f"step_program: fold_timed at {path} with {op} can change the dtype or shape on a rising edge. "
+                    f"step_program: fold at {path} with {op} can change the dtype or shape on a rising edge. "
                     "Use numpy.maximum or numpy.minimum for elementwise extrema.")
 
     def fold_value(self, raw: Any, device: torch.device) -> tuple[Masked, type | None]:
@@ -547,13 +547,13 @@ class TorchBackend:
         a, aw = acc
         b, bw = event
         if aw is type(None) or bw is type(None):
-            raise TypeError("fold_timed: numeric reducers cannot combine None with an event value")
+            raise TypeError("fold: numeric reducers cannot combine None with an event value")
         python_extreme = op in ("max", "min")
         if python_extreme:
             if not live and (a.data.numel() != 1 or b.data.numel() != 1):
-                raise ValueError("fold_timed: max and min need scalar values. Use numpy.maximum or numpy.minimum for arrays.")
+                raise ValueError("fold: max and min need scalar values. Use numpy.maximum or numpy.minimum for arrays.")
             if a.data.is_complex() or b.data.is_complex():
-                raise TypeError("fold_timed: max and min cannot order complex values")
+                raise TypeError("fold: max and min cannot order complex values")
             dtype = a.data.dtype
             left, right = a.data, b.data.to(dtype)
             weak = aw

@@ -290,6 +290,20 @@ def test_a_hold_on_its_own_schedule_needs_every_tick_of_it():
     assert out[1] == 0.1 and outs[1] == 0.0
 
 
+def test_numpy_fold_runs_custom_binary_callback_once_per_event():
+    calls = []
+    events = rt.event_stream([(1, "a"), (1, "b"), (3, "c")])
+
+    def append(acc, value):
+        calls.append(value)
+        return acc + value
+
+    program = step_program(events.fold("", append))
+    _, result = program.replay([0, 1, 2, 3, 4])
+    assert result == ["", "ab", "ab", "abc", "abc"]
+    assert calls == ["a", "b", "c"]
+
+
 def test_unsupported_nodes_raise_and_name_the_node():
     times = [0.0, 1.0]
     x = Behavior.sampled(times, [1.0, 2.0])
