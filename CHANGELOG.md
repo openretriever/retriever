@@ -45,6 +45,13 @@ under "Changed" or "Breaking changes".
 - **`Behavior` equality, hashing, truthiness, and iteration**: `Behavior` no longer uses dataclass field equality. `==`, `!=`, `<`, `<=`, `>`, and `>=` now return a `Behavior` (or an `EventStream` when combined with an `EventStream`) instead of a `bool`. `Behavior` hashes by object identity, while `bool(b)` and `iter(b)` raise `TypeError`. Existing list searches (`b in items`, `items.index(b)`, `items.remove(b)`) raise `TypeError` when comparing unequal `Behavior` instances; use a `dict`, a `set`, or `any(x is b for x in items)`. `Behavior(fn)`, `.at(t)`, and `.sample(t)` are unchanged.
 - **Lazy `EventStream` truthiness and `TimedBuffer` operators**: `bool(stream)` raises `TypeError` on a lazy `EventStream` (so `if b == stream:` fails loudly instead of silently taking the branch); check `stream.events()` (`TimedBuffer`) instead. `TimedBuffer` keeps plain Python `list` operators and truthiness (`bool(buf)`) except when paired with a `Behavior` or lazy `EventStream`.
 
+### Removed
+
+- Remove the unused `retriever.flow.functional`, `retriever.ir.resources`,
+  and `retriever.ir.temporal` modules.
+- Move `retriever.rt.backend.dora.benchmarks` out of the package to
+  `scripts/benchmarks/dora_benchmarks.py`.
+
 ## [0.1.0] — 2026-12-06
 
 ### Changed

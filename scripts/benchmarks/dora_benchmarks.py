@@ -13,9 +13,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 from contextlib import contextmanager
 
+from retriever.ir import IR, ExecutionGraph
 from retriever.rt.runtime import execute_ir
-from retriever.ir import IR
-from retriever.ir.execution import ExecutionGraph
 
 
 @dataclass
