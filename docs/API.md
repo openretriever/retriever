@@ -224,6 +224,14 @@ from retriever.flow import StepFlow, StepInput, StepOutput
 - `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`).
 - `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The Torch backend also returns each output as `Masked` containing tensors on the selected device. Torch is optional and rejects unsupported expressions without falling back to NumPy.
 
+- `retriever.rt.step.step_parity(..., equal=..., backend="numpy", device=None)` compares a compiled program with eager samples. With `backend="torch"`, the equality callback receives a `Masked` tensor pair as the compiled sample.
+
+Torch `getitem` requires a result shape fixed at compile time. Keys can use constant integers, slices, `Ellipsis`, `None`, tuples of these indices, and constant integer index arrays. Boolean masks, Behavior-valued keys and other keys with data-dependent result shapes raise `StepCompileError` with the node key. The NumPy backend supports these forms. Both indexing and `norm(axis)` address the axes within each row's sample.
+
+Torch `default(fill)` requires the NumPy-promoted dtype to represent every value of the sample dtype exactly. A floating-point fill can promote int32 to float64 exactly. For int64 or uint64 samples, use a fill of the sample's dtype or the NumPy backend. A lossy promotion raises `StepCompileError` with the node key at compile time, or at the first tick that supplies a previously unknown sample dtype.
+
+Torch `prev(initial=None)` yields an unknown value until the first sample. A non-None initializer must match the sample shape exactly and have a dtype that safely casts to the sample dtype. Use scalar initializers for scalar samples. Invalid initializers raise `StepCompileError`. In a batch, each new or returning row starts from its initializer.
+
 In Torch, `captured_at` stores one dtype and shape per slot. Later row captures cast to that dtype. With `skip_missing=True`, a column passed as `None` leaves the slot unset. Keep the dtype and shape consistent across wholly masked tensor ticks.
 
 The NumPy backend can run custom binary callbacks through `fold`. Torch lowers `fold` with `operator.add`, `max`, `min`, `numpy.add`, `numpy.maximum`, and `numpy.minimum`. `fold_timed` supports direct sampling with `.at(t)`. Unsupported fold nodes raise `StepCompileError` with the node key.

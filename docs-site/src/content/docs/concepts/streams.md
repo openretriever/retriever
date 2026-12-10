@@ -658,6 +658,10 @@ state, out = prog.step(state, 0.5, {"temp": 21.0})
 
 With PyTorch installed, use `backend="torch"` for supported predicates and timed holds. Unsupported expressions raise `StepCompileError`. Use `schedule="tick"` to share a tick across all rows. Pass `None` to `StepProgram.step_batch()` on the first tick and pass its returned `BatchState` on each following tick.
 
+Torch supports `between`, `default`, `norm`, fixed-shape indexing and `prev`, so `sequence(...)` also works in a live batch. Indexing and norm axes refer to each row's sample. Use the NumPy backend for boolean masks and Behavior-valued keys. A nonmissing `prev(initial)` must match the sample shape and safely cast to the sample dtype.
+
+Torch `default(fill)` requires the NumPy-promoted dtype to preserve every value of the sample dtype exactly. For example, use an integer fill for int64 samples or choose the NumPy backend for a floating-point fill. A lossy promotion raises `StepCompileError` with the node key at compile time or at the first tick that supplies a previously unknown sample dtype.
+
 For `row_ids`, pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. State follows each ID across reordering. To refill a row, pass a new ID and its input values on the same tick. The new ID starts fresh. An ID absent for one tick loses its state.
 
 ```python

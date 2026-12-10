@@ -307,7 +307,7 @@ def test_numpy_fold_runs_custom_binary_callback_once_per_event():
 def test_unsupported_nodes_raise_and_name_the_node():
     times = [0.0, 1.0]
     x = Behavior.sampled(times, [1.0, 2.0])
-    with pytest.raises(StepCompileError, match=r"opaque Behavior \(no expr.*map.*\) at out <- opaque"):
+    with pytest.raises(StepCompileError, match=r"opaque Behavior \(no expr.*map.*\) at out/gt\.0"):
         step_program((x.map(lambda v: v * 2) > 1.0))
     ev = rt.event_stream([(0.0, 1.0), (0.5, 2.0)])
     with pytest.raises(StepCompileError, match="'fold_timed'"):
@@ -337,7 +337,7 @@ def test_a_cycle_changed_into_the_graph_raises_instead_of_hanging():
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert "raised:" in done.stdout and "cycle" in done.stdout, done.stdout + done.stderr
-    with pytest.raises(StepCompileError, match=r"cycle: out <- .* reads itself"):
+    with pytest.raises(StepCompileError, match=r"cycle: out reads itself"):
         step_program({"out": b})
     assert step_program(x + 1.0).replay(times)[1] == [2.0, 3.0]          # an ordinary graph still compiles
 

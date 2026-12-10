@@ -756,15 +756,22 @@ def _stack(
 
 
 def is_basic_index(key: Any) -> bool:
-    """True for a tuple key made only of ints, slices and ``Ellipsis``."""
+    """True for a tuple of independent NumPy indices."""
     np = np_module()
-    if not isinstance(key, tuple) or not key:
+    if not isinstance(key, tuple):
         return False
     for k in key:
-        if k is Ellipsis or isinstance(k, slice):
+        if k is None or k is Ellipsis or isinstance(k, slice):
             continue
         if isinstance(k, (int, np.integer)) and not isinstance(k, (bool, np.bool_)):
             continue
+        if isinstance(k, (list, tuple, np.ndarray)) and not np.ma.is_masked(k):
+            try:
+                array = np.asarray(k)
+            except (TypeError, ValueError):
+                return False
+            if array.dtype.kind in "iu" or (not array.size and isinstance(k, (list, tuple))):
+                continue
         return False
     return True
 
@@ -772,9 +779,10 @@ def is_basic_index(key: Any) -> bool:
 def index(value: Any, key: Any, key_is_dynamic: bool) -> Any:
     """``value[key]``; a boolean array key selects elements (a mask).
 
-    A tuple key of ints, slices and ``Ellipsis`` (``b[:, 0:3]``,
-    ``b[..., 2]``) is passed to numpy indexing as it is. A missing value, a
-    missing key, or a mask with any missing element gives a missing result.
+    NumPy handles the empty tuple and tuple keys containing integers, slices,
+    ``Ellipsis``, ``None`` (a new axis), or integer arrays or sequences.
+    A missing value, a missing key, or a mask with any missing element
+    gives a missing result.
     """
     np = np_module()
     if isinstance(value, (list, tuple)) and isinstance(key, (int, slice)) and not isinstance(key, bool):

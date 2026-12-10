@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from retriever.flow._behavior_values import EventTimes, FixedTimes, SampleTimes
 from retriever.flow._stream_walk import stream_children, walk_streams
 from retriever.flow.types import Behavior, Stream
+
+if TYPE_CHECKING:
+    from torch import device as TorchDevice
 
 __all__ = ["StepParity", "StreamEdge", "StreamGraph", "StreamNode", "evaluate", "graph", "step_parity"]
 
@@ -79,12 +82,15 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
 
 def step_parity(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /, *,
                 equal: Callable[[Any, Any], bool], inputs: Mapping[str, Behavior[Any]] | None = None,
-                schedule: Literal["own", "tick"] = "own") -> StepParity:
+                schedule: Literal["own", "tick"] = "own",
+                backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None) -> StepParity:
     """Compare a compiled program with eager samples on finite, strictly increasing ticks.
 
     Counts describe completed comparisons, even when a subsequent tick is
     refused. Comparison exceptions propagate from the caller's equality
-    function. An empty comparison has status ``incomplete``.
+    function. An empty comparison has status ``incomplete``. With
+    ``backend="torch"``, ``equal`` receives the compiled sample as a
+    :class:`~retriever.rt.step.Masked` tensor pair.
     """
     from retriever.rt._step.program import StepCompileError, step_program
 
@@ -95,7 +101,7 @@ def step_parity(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /,
     if not outputs:
         return StepParity("incomplete", ticks, compared, mismatches, first, "no outputs to compare")
     try:
-        program = step_program(outputs, inputs=inputs, schedule=schedule)
+        program = step_program(outputs, inputs=inputs, schedule=schedule, backend=backend, device=device)
     except (StepCompileError, ValueError) as exc:
         return StepParity("incomplete", ticks, compared, mismatches, first, f"{type(exc).__name__}: {exc}")
     state = program.init()

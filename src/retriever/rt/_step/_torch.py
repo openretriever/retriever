@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import operator
 from functools import lru_cache
+from math import prod
 from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
+from retriever.flow import _behavior_values as _bv
 from retriever.rt._step.program import Masked, StepCompileError
 
 if TYPE_CHECKING:
@@ -21,12 +23,13 @@ _BINARY_ARITH = {"add": operator.add, "sub": operator.sub, "mul": operator.mul,
 _UNARY_ARITH = {"neg": operator.neg, "abs": operator.abs}
 _NUMPY_UFUNCS = {"add": "add", "sub": "subtract", "mul": "multiply", "truediv": "true_divide"}
 _WEAK_SCALARS = {"i": int, "u": int, "f": float, "c": complex}
+_SCALAR_PROBES = {"b": False, "i": 0, "u": 0, "f": 0.0, "c": 0j}
 _FOLD_SCALARS = (bool, int, float, complex)
 BINARY_ARITH = frozenset(_BINARY_ARITH)
 POINTWISE = frozenset(_COMPARE | _BINARY_ARITH | _UNARY_ARITH) | {
-    "on", "and", "or", "not", "is_set", "is_missing", "all", "any",
+    "on", "and", "or", "not", "is_set", "is_missing", "all", "any", "between", "norm", "getitem", "default",
 }
-FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when", "rising", "fold"})
+FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when", "rising", "fold", "prev"})
 TEMPORAL = FOLDS | {"frozen_after"}
 
 
@@ -421,6 +424,185 @@ class TorchBackend:
         true = torch.any(true, dim=dim)
         return Masked(true, true | ~missing)
 
+    def between(self, args: list[Masked], tolerance: Masked, *, has_lo: bool, batched: bool) -> Masked:
+        x = args[0]
+        result = Masked(x.known, x.known)
+        for i, bound in enumerate(args[1:]):
+            lower = has_lo and i == 0
+            adjusted = self.pointwise("sub" if lower else "add", [bound, tolerance], None, batched=batched)
+            op = "ge" if lower else "le"
+            # NumPy uses weak scalars beside arrays and Python comparisons
+            # for two scalar samples.
+            x_scalar = x.data.ndim == int(batched)
+            bound_scalar = adjusted.data.ndim == int(batched)
+            left, right = x, adjusted
+            if x_scalar != bound_scalar:
+                scalar, array = (x, adjusted) if x_scalar else (adjusted, x)
+                np = np_module()
+                scalar_dtype = self._numpy_dtype(scalar.data.dtype)
+                array_dtype = self._numpy_dtype(array.data.dtype)
+                dtype = np.result_type(array_dtype, _SCALAR_PROBES[scalar_dtype.kind])
+                target = self.torch.from_numpy(np.empty(0, dtype=dtype)).dtype
+                left, right = Masked(x.data.to(target), x.known), Masked(adjusted.data.to(target), adjusted.known)
+            comparison = (self._scalar_between_compare(left, right, lower=lower)
+                          if x_scalar and bound_scalar
+                          else self.pointwise(op, [left, right], None, batched=batched))
+            result = self.pointwise("and", [result, comparison], None, batched=batched)
+        return result
+
+    def _scalar_between_compare(self, left: Masked, right: Masked, *, lower: bool) -> Masked:
+        left_data, right_data = left.data, right.data
+        if left_data.is_floating_point() and self._numpy_dtype(right_data.dtype).kind in "biu":
+            data = self._compare_integer_to_float(right_data, left_data, lower=not lower)
+        elif right_data.is_floating_point() and self._numpy_dtype(left_data.dtype).kind in "biu":
+            data = self._compare_integer_to_float(left_data, right_data, lower=lower)
+        else:
+            cmp = operator.ge if lower else operator.le
+            data = cmp(left_data, right_data)
+        return Masked(data, left.known & right.known)
+
+    def _compare_integer_to_float(self, integer: torch.Tensor, floating: torch.Tensor, *,
+                                  lower: bool) -> torch.Tensor:
+        # Comparing as float64 rounds large integers. Round the boundary
+        # instead, then compare in integer space, as a Python scalar does.
+        torch = self.torch
+        floating = floating.to(torch.float64)
+        boundary = floating.ceil() if lower else floating.floor()
+        if integer.dtype == torch.uint64:
+            limit_lo, limit_hi = 0.0, float(2**64)
+            midpoint = float(2**63)
+            # Signed order of the rotated representations is unsigned order.
+            signed = torch.where(boundary >= midpoint, boundary - limit_hi, boundary)
+            lhs = integer.view(torch.int64) ^ -(2**63)
+            rhs = signed.to(torch.int64) ^ -(2**63)
+        else:
+            limit_lo, limit_hi = -float(2**63), float(2**63)
+            lhs, rhs = integer.to(torch.int64), boundary.to(torch.int64)
+        if lower:
+            return (boundary < limit_hi) & ((boundary < limit_lo) | (lhs >= rhs))
+        return (boundary >= limit_lo) & ((boundary >= limit_hi) | (lhs <= rhs))
+
+    def norm(self, value: Masked, axis: int | None, *, batched: bool) -> Masked:
+        torch = self.torch
+        data, known = value
+        ndim = data.ndim - int(batched)
+        if not (data.is_floating_point() or data.is_complex()):
+            data = data.to(torch.float64)
+        if ndim == 0:
+            result = (data.real.square() + data.imag.square()).sqrt() if data.is_complex() else data.square().sqrt()
+        else:
+            if axis is None:
+                shape = (data.shape[0], prod(data.shape[1:])) if batched else (-1,)
+                data, known = data.reshape(shape), known.reshape(shape)
+                dim = int(batched)
+            else:
+                if not -ndim <= axis < ndim:
+                    raise IndexError(f"step_program: norm axis {axis!r} is out of range for a {ndim}-D sample")
+                dim = axis % ndim + int(batched)
+            if data.is_complex():
+                squares = data.real.square() + data.imag.square()
+            elif axis is None and data.dtype == torch.float16:
+                # NumPy's flattened norm takes a dot product before sqrt.
+                squares = data.float().square()
+            else:
+                squares = data.square()
+            result = squares.sum(dim).to(data.real.dtype).sqrt()
+            known = known.all(dim)
+        return Masked(result, known & ~torch.isnan(result))
+
+    @staticmethod
+    def compile_getitem(key: Any, shape: tuple[int, ...] | None, path: str) -> tuple[tuple[int, ...], Any]:
+        np = np_module()
+        parts = key if isinstance(key, tuple) else (key,)
+        normalized = []
+        error = (f'step_program: getitem at {path} requires fixed-shape integer indexing on backend="torch"; '
+                 'the NumPy backend supports data-dependent indexing')
+        for part in parts:
+            if part is None or part is Ellipsis or isinstance(part, slice) or (
+                isinstance(part, Integral) and not isinstance(part, (bool, np.bool_))
+            ):
+                normalized.append(part)
+                continue
+            if not isinstance(part, (list, tuple, np.ndarray)) or np.ma.is_masked(part):
+                raise StepCompileError(error)
+            sequence = isinstance(part, (list, tuple))
+            try:
+                part = np.asarray(part)
+            except (TypeError, ValueError) as exc:
+                raise StepCompileError(error) from exc
+            if part.dtype.kind not in "iu":
+                if part.size or not sequence:
+                    raise StepCompileError(error)
+                part = part.astype(np.intp)
+            normalized.append(part)
+        if shape is None:
+            raise StepCompileError(error)
+        key = tuple(normalized)
+        try:
+            # Use strided coordinate views so compiling a small slice does not
+            # allocate an array the size of the input sample.
+            view = np.broadcast_to(np.zeros((), dtype=np.intp), shape)
+            indices = np.array(view[key], copy=True)
+            for axis, size in enumerate(shape):
+                stride = prod(shape[axis + 1:])
+                coords = np.arange(size, dtype=np.intp).reshape(
+                    (1,) * axis + (size,) + (1,) * (len(shape) - axis - 1))
+                indices += np.broadcast_to(coords, shape)[key] * stride
+        except (IndexError, TypeError, ValueError) as exc:
+            raise StepCompileError(f"{error}: {exc}") from exc
+        return shape, indices
+
+    def getitem(self, value: Masked, indices: torch.Tensor, shape: tuple[int, ...], *,
+                missing: bool, batched: bool, path: str) -> Masked:
+        prefix = value.data.shape[:int(batched)]
+        if missing:
+            return Masked(value.data.new_zeros((*prefix, *indices.shape)),
+                          value.known.new_zeros((*prefix, *indices.shape)))
+        if value.data.shape[int(batched):] != shape:
+            raise ValueError(f"step_program: getitem at {path} expected sample shape {shape}")
+        flat_shape = (*prefix, prod(shape))
+        out_shape = (*prefix, *indices.shape)
+        take = indices.reshape(-1)
+        data = self._indexable_storage(value.data).reshape(flat_shape).index_select(-1, take)
+        known = value.known.reshape(flat_shape).index_select(-1, take)
+        return Masked(data.reshape(out_shape).view(value.data.dtype), known.reshape(out_shape))
+
+    @staticmethod
+    def default_dtype(sample: _bv.Meta, fill: _bv.Meta, path: str) -> Any:
+        if sample.dtype is None or fill.dtype is None or fill.shape is None:
+            return None
+        np = np_module()
+        source = sample.dtype
+        dtype, _ = _bv.default_meta(sample._replace(shape=sample.shape or ()), fill)
+        if dtype is None:
+            fill_type = _SCALAR_PROBES[fill.dtype.kind] if sample.shape and fill.shape == () else fill.dtype
+            dtype = np.result_type(source, fill_type)
+        exact = np.can_cast(source, dtype, casting="safe")
+        if source.kind in "iu" and dtype.kind in "fc":
+            # NumPy's safe-cast table can accept integers wider than the mantissa.
+            integer_bits = np.iinfo(source).bits - (source.kind == "i")
+            exact = np.finfo(dtype).nmant + 1 >= integer_bits
+        if not exact:
+            raise StepCompileError(
+                f"step_program: default at {path} promotes {source} to {dtype}, which cannot represent "
+                "every sample value exactly. Use a fill of the sample's dtype or the NumPy backend.")
+        return dtype
+
+    def default(self, value: Masked, fill: Masked, dtype: Any, fill_meta: _bv.Meta, *,
+                missing: bool, batched: bool, fill_is_none: bool, path: str) -> Masked:
+        if fill_is_none:
+            return value
+        if dtype is None and not missing:
+            sample_axes = slice(int(batched), None)
+            sample_meta = _bv.Meta(self._numpy_dtype(value.data.dtype), value.data.shape[sample_axes])
+            fill_meta = fill_meta._replace(dtype=self._numpy_dtype(fill.data.dtype), shape=fill.data.shape[sample_axes])
+            dtype = self.default_dtype(sample_meta, fill_meta, path)
+        target = fill.data.dtype if dtype is None else self.torch.from_numpy(np_module().empty(0, dtype=dtype)).dtype
+        if batched:
+            value, fill = self._align_rows(value, fill)
+        data = self._fold_where(value.known, value.data.to(target), fill.data.to(target))
+        return Masked(data, value.known | fill.known)
+
     def _take_rows(self, data: torch.Tensor, take: torch.Tensor, fill: float = 0) -> torch.Tensor:
         # Append an initial row for new IDs, including after an empty batch.
         storage = self._indexable_storage(data)
@@ -442,6 +624,11 @@ class TorchBackend:
         if isinstance(indices, list):
             indices = self.torch.tensor(indices, dtype=self.torch.long, device="cpu")
         take = indices.to(data.device, non_blocking=data.is_cuda)
+        if op == "prev":
+            start, missing = slot[3:]
+            value = Masked(self._take_fold_rows(data, start.data, take),
+                           self._take_fold_rows(slot[1].known, start.known, take))
+            return value.data, value, output, start, missing
         if op == "fold":
             initial = slot[2]
             value = Masked(self._take_fold_rows(output.data, initial.data, take),
@@ -464,6 +651,45 @@ class TorchBackend:
         storage = self._indexable_storage(data)
         fill = self._indexable_storage(initial).unsqueeze(0)
         return self.torch.cat((storage, fill)).index_select(0, take).view(data.dtype)
+
+    def check_prev_initial(self, initial: Masked, sample: Masked, path: str, *, batched: bool) -> None:
+        if (sample.data.shape[int(batched):] != initial.data.shape or not np_module().can_cast(
+            self._numpy_dtype(initial.data.dtype), self._numpy_dtype(sample.data.dtype), casting="safe"
+        )):
+            raise StepCompileError(
+                f'step_program: prev at {path} requires an initial value with the sample shape '
+                'and a dtype that casts safely to the sample dtype on backend="torch"')
+
+    def prev(self, sample: Masked, slot: tuple | None, initial: Masked | None, *,
+             fire: bool, batched: bool, missing: bool) -> tuple[tuple | None, Masked]:
+        split = int(batched)
+        if missing and slot is not None:
+            # A wholly absent column has no runtime dtype or shape of its own.
+            old = slot[1]
+            shape = (*sample.data.shape[:split], *old.data.shape[split:])
+            sample = Masked(old.data.new_zeros(shape, device=sample.data.device),
+                            old.known.new_zeros(shape, device=sample.data.device))
+        if initial is None:
+            shape = sample.data.shape[split:]
+            initial = Masked(sample.data.new_zeros(shape), sample.known.new_zeros(shape))
+        else:
+            initial = Masked(initial.data.to(sample.data.dtype), initial.known)
+        start = self.repeat_rows(initial, len(sample.data)) if batched else initial
+        if slot is None:
+            output = start
+        elif fire:
+            old = slot[1]
+            if slot[4] and not missing and (old.data.shape != sample.data.shape or old.data.dtype != sample.data.dtype):
+                output = Masked(self.torch.zeros_like(sample.data), self.torch.zeros_like(sample.known))
+            else:
+                output = Masked(old.data.to(sample.data.device, non_blocking=True),
+                                old.known.to(sample.data.device, non_blocking=True))
+        else:
+            output = slot[2]
+        if not fire:
+            return slot, output
+        saved = Masked(sample.data.clone(), sample.known.clone())
+        return (saved.data, saved, output, initial, missing), output
 
     def rising(self, sample: Masked, slot: tuple | None, *, fire: bool, batched: bool) -> tuple[tuple, Masked]:
         if sample.data.ndim != int(batched):

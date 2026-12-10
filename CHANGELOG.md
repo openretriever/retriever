@@ -15,6 +15,7 @@ under "Changed" or "Breaking changes".
   - Sampling schedules (`.schedule`, `.on()`), incremental time-aware folds (`EventStream.fold_timed`, `Behavior.scan`), memory methods (`prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min`, `latch`, `accumulated_when`, `held_time`, `held_for`, `rising`), `Behavior.apply`, static `dtype`/`shape` metadata (weak scalars matching NumPy 2 / NEP 50), and inspectable expression nodes (`StreamExpr` on `.expr`).
 - **Per-step stream compilation**: `retriever.rt.step` exports `step_program()`, `StepProgram`, `StepState`, `BatchState`, `Masked`, and `StepCompileError` (a subclass of `TypeError`). The compiler evaluates `Stream` expression graphs causally one step at a time (`step()` and `replay()`), with cycle detection and NumPy host callbacks (`apply`, `scan`). `retriever.flow` provides `StepFlow`, `StepInput`, and `StepOutput`.
 - **Torch step evaluation**: `step_program(..., backend="torch", device=...)` evaluates supported predicates and timed holds on a tensor device. `StepProgram.step_batch()` returns a `BatchState` that follows live rows by ID. Pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. Refilling a row with a new ID starts fresh, and an ID absent for one tick loses its state.
+- **Torch row kernels**: added `prev`, `between`, `norm`, fixed-shape `getitem`, and `default`, including live batches for `sequence`. `retriever.rt.step.step_parity` accepts `backend=` and `device=`.
 - **Columnar storage (`retriever.storage`)**: added `Storage`, `Column`, `ColumnMeta`, `EventTable`, `sources()`, `resolve_backend()`, `recorded_run_metadata()`, `column_to_numpy()`, `numpy_to_column()`, and zero-copy slice/column/time views (`select()`, `rows()`, `between()`, `Column[...]`) across `"arrow"` (`pyarrow>=18` via `pip install "retriever-core[arrow]"`), `"numpy"`, and `"python"` backends.
 - **Arrow trace loading (`retriever.storage`)** adds `open_arrow_trace()` to read a recording's row and optional event tables as an `ArrowTrace`.
 - **Simulator stream bindings and helpers (`retriever.sim`)** for semantic transitions from physics state to stream rules without simulator dependencies in `retriever-core` (imports `numpy`):
@@ -27,6 +28,11 @@ under "Changed" or "Breaking changes".
 ### Changed
 
 - `EventStream.fold(initial, fn)` raises `ValueError` when sampling reaches a decreasing event timestamp. Earlier samples fold only the leading events with `ts <= t`. Unknown (missing) event sequences now raise `ValueError` (previously `TypeError`). During forward sampling of a growing log, `fold` calls `fn(acc, value)` exactly once per event. It records a `"fold"` stream expression that the NumPy backend of `step_program()` can compile. The six numeric reducers supported by the Torch backend use `fold`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`.
+
+- Eager `Behavior` indexing follows NumPy for tuple keys containing `None`,
+  integer arrays, or lists of integers, and for the empty tuple. Previously,
+  a tuple containing `None` gave a missing sample, and the other cases
+  raised `IndexError`.
 
 - Breaking: use `EventStream.events()` to read events and `Behavior.at(t)` to sample a value. The alternate accessors have been removed.
 

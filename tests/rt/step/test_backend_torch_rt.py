@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from retriever import Behavior, event_stream
+from retriever.flow import sequence
 from retriever.rt._step._torch import TorchBackend
+from retriever.rt.step import step_parity
 from retriever.rt.step import Masked, StepCompileError, StepProgram, step_program
 from retriever.flow.types import TimedBuffer
 
@@ -751,6 +753,263 @@ def detect_cuda_sync(torch, device):
         yield
     finally:
         torch.cuda.set_sync_debug_mode(mode)
+
+
+def assert_dense_row(got, expected):
+    data, known = (v.cpu().numpy() for v in got)
+    if expected is None:
+        assert not known.any()
+        return
+    expected = np.ma.masked_invalid(np.ma.asarray(expected))
+    mask = ~np.ma.getmaskarray(expected)
+    np.testing.assert_array_equal(known, mask)
+    if expected.ndim:
+        assert data.dtype == expected.dtype
+    eps = np.finfo(data.dtype).eps if data.dtype.kind == "f" else 0
+    np.testing.assert_allclose(data[mask], expected.data[mask], rtol=4 * eps, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_torch_rejects_lossy_default_at_compile_time(dtype):
+    pytest.importorskip("torch")
+    samples = np.ma.array([9007199254740993, 0], mask=[False, True], dtype=dtype)
+    x = Behavior.sampled([0, 1], samples)
+    with pytest.raises(StepCompileError, match=r"default at filled.*sample's dtype.*NumPy backend"):
+        step_program({"filled": x.default(0.5)}, {"x": x}, backend="torch", schedule="tick")
+
+
+def test_torch_rejects_lossy_default_with_array_fill():
+    pytest.importorskip("torch")
+    x = Behavior.sampled([0], np.array([[1, 2]], dtype=np.int64))
+    with pytest.raises(StepCompileError, match=r"default at filled.*int64 to float64"):
+        step_program({"filled": x.default(np.array([0.5, 0.5]))}, backend="torch")
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_torch_rejects_lossy_default_at_first_typed_tick(tensor_device, dtype):
+    torch, device = tensor_device
+    x = Behavior(lambda _: None, shape=())
+    program = step_program({"check": x.default(0.5).is_set()}, {"x": x},
+                           backend="torch", device=device, schedule="tick")
+    data = torch.as_tensor(np.array([9007199254740993, 0], dtype=dtype), device=device)
+    known = torch.tensor([True, False], device=device)
+    message = r"default at check/is_set\.0.*sample's dtype.*NumPy backend"
+    with pytest.raises(StepCompileError, match=message):
+        program.step_batch(None, 0, {"x": Masked(data, known)}, row_ids=[0, 1])
+    with pytest.raises(StepCompileError, match=message):
+        program.step(program.init(), 0, {"x": data[0]})
+
+
+@pytest.mark.parametrize("static_dtype", [True, False], ids=["declared", "live"])
+@pytest.mark.parametrize("dtype,value,fill,out_dtype", [
+    (np.int32, np.iinfo(np.int32).max, 0.5, np.float64),
+    (np.float64, 1.25, 0.5, np.float64),
+    (np.int64, 9007199254740993, -3, np.int64),
+    (np.uint64, 2**63 + 1, 3, np.uint64),
+])
+def test_torch_default_preserves_numpy_values(tensor_device, static_dtype, dtype, value, fill, out_dtype):
+    torch, device = tensor_device
+    samples = np.ma.array([value, 0], mask=[False, True], dtype=dtype)
+    x = Behavior.sampled([0, 1], samples) if static_dtype else Behavior(lambda _: None, shape=())
+    out = x.default(fill)
+    reference = step_program(out, {"x": x}, schedule="tick")
+    program = step_program(out, {"x": x}, backend="torch", device=device, schedule="tick")
+    data = torch.as_tensor(samples.data, device=device)
+    known = torch.as_tensor(~samples.mask, device=device)
+    with detect_cuda_sync(torch, device):
+        _, actual = program.step_batch(None, 0, {"x": Masked(data, known)}, row_ids=[0, 1])
+    # Compare scalar values before promotion so a rounded integer cannot pass.
+    expected = [reference.step(reference.init(), 0, {"x": sample})[1] for sample in (samples.data[0].item(), None)]
+    assert actual.data.cpu().numpy().dtype == out_dtype
+    assert actual.data.tolist() == expected
+    assert actual.known.tolist() == [True, True]
+
+
+@pytest.mark.parametrize("dtype,bound", [(np.int64, 2**53), (np.int64, 2**63), (np.uint64, 2**63)])
+def test_torch_between_compares_large_scalar_integers_exactly(tensor_device, dtype, bound):
+    torch, device = tensor_device
+    values = np.asarray([v for v in range(bound - 1, bound + 2) if v <= np.iinfo(dtype).max], dtype=dtype)
+    times = list(range(len(values)))
+    x = Behavior.sampled(times, values)
+    outputs = {"above": x.between(lo=float(bound)), "below": x.between(hi=float(bound))}
+    program = step_program(outputs, {"x": x}, schedule="tick", backend="torch", device=device)
+    reference = step_program(outputs, {"x": x})
+    _, expected = reference.replay(times)
+    columns = {"x": torch.as_tensor(values, device=device)}
+    with detect_cuda_sync(torch, device):
+        _, actual = program.step_batch(None, 0, columns, row_ids=times)
+    for i, t in enumerate(times):
+        for name in outputs:
+            got = Masked(*(v[i] for v in actual[name]))
+            assert_dense_row(got, expected[i][name])
+            assert_dense_row(got, outputs[name].at(t))
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, np.int32])
+def test_torch_sample_kernels_match_numpy_and_eager(tensor_device, dtype):
+    torch, device = tensor_device
+    times = [0.25, 0.75, 1.5]
+    data = np.arange(54, dtype=dtype).reshape(3, 3, 2, 3)
+    if data.dtype.kind == "f":
+        data /= 2
+    samples = np.ma.array(data, mask=np.zeros(data.shape, dtype=bool))
+    samples.mask[1, 2, 0, 1] = True
+    if samples.dtype.kind == "f":
+        samples.data[0, 1, 1, 2] = np.nan
+    bounds = np.array([[4, 8, 12], [3, 12, 8], [9, 4, 6]], dtype=dtype)
+
+    def graph_for(row):
+        x = Behavior.sampled(times, samples[:, row])
+        bound = Behavior.sampled(times, bounds[:, row])
+        outputs = {
+            "range": x.between(3, bound, tol=0.125),
+            "open": x.between(),
+            "axis0": x.norm(0),
+            "axis_last": x.norm(-1),
+            "flat": x.norm(None),
+            "basic": x[-1],
+            "reverse": x[::-1, ..., None],
+            "advanced": x[np.array([1, 0]), None, [2, -2]],
+            "integer_array": x[np.array([[0], [1]])],
+            "empty_indices": x[np.array([], dtype=int)],
+            "default": x.default(-3),
+            "array_fill": x.default(np.array([1, 2, 3], dtype=dtype)),
+        }
+        return outputs, {"x": x, "bound": bound}
+
+    outputs, inputs = graph_for(0)
+    program = step_program(outputs, inputs, schedule="tick", backend="torch", device=device)
+    references = [(o, step_program(o, i, schedule="tick")) for o, i in map(graph_for, range(3))]
+    states = [reference.init() for _, reference in references]
+    batch, singles = None, [None] * 3
+    for tick, (t, order) in enumerate(zip(times, ([0, 1, 2], [2, 1, 0], [1, 0, 2]))):
+        sample = samples[tick, order]
+        columns = {
+            "x": Masked(torch.as_tensor(sample.data, device=device),
+                        torch.as_tensor(~sample.mask, device=device)),
+            "bound": torch.as_tensor(bounds[tick, order], device=device),
+        }
+        with detect_cuda_sync(torch, device):
+            batch, actual = program.step_batch(batch, t, columns, row_ids=order)
+        for pos, row in enumerate(order):
+            eager, reference = references[row]
+            states[row], expected = reference.step(states[row], t, reference.read_inputs(t))
+            one = {"x": Masked(*(v[pos:pos + 1] for v in columns["x"])), "bound": columns["bound"][pos:pos + 1]}
+            with detect_cuda_sync(torch, device):
+                singles[row], actual_one = program.step_batch(singles[row], t, one, row_ids=[row])
+            for name in outputs:
+                got = Masked(*(v[pos] for v in actual[name]))
+                assert_dense_row(got, expected[name])
+                assert_dense_row(got, eager[name].at(t))
+                assert_dense_row(Masked(*(v[0] for v in actual_one[name])), expected[name])
+
+
+def test_torch_prev_and_sequence_follow_row_lifetimes(tensor_device):
+    torch, device = tensor_device
+    times = [0.1, 0.4, 1.0, 1.05, 2.3, 3.2]
+    tick_ids = [[41, 42], [42, 41, 43], [43, 42], [], [42, 41], [41, 42]]
+    data = {row: (np.arange(12, dtype=np.float32).reshape(6, 2) + row) for row in (41, 42, 43)}
+    data[42][1, 1] = np.nan
+    stage_values = np.array([[True, True], [True, True], [False, True], [False, False], [True, True], [True, True]])
+
+    def graph_for(ticks, rows, stages):
+        x = Behavior.sampled(ticks, rows)
+        a, b = (Behavior.sampled(ticks, stages[:, i]) for i in range(2))
+        outputs = {"prev": x.prev(), "initialized": x.prev(np.array([-1, -2], dtype=np.int16)),
+                   "sequence": sequence(a, b)}
+        return outputs, {"x": x, "a": a, "b": b}
+
+    outputs, inputs = graph_for(times, data[41], stage_values)
+    program = step_program(outputs, inputs, schedule="tick", backend="torch", device=device)
+    batch = None
+    histories = {}
+    for i, (t, ids) in enumerate(zip(times, tick_ids)):
+        histories = {row: [*histories.get(row, []), i] for row in ids}
+        columns = {
+            "x": torch.as_tensor(np.array([data[row][i] for row in ids], dtype=np.float32).reshape(-1, 2),
+                                 device=device),
+            "a": torch.full((len(ids),), bool(stage_values[i, 0]), device=device),
+            "b": torch.full((len(ids),), bool(stage_values[i, 1]), device=device),
+        }
+        with detect_cuda_sync(torch, device):
+            batch, actual = program.step_batch(batch, t, columns, row_ids=ids)
+        for pos, row in enumerate(ids):
+            history = histories[row]
+            ticks = [times[j] for j in history]
+            eager, sources = graph_for(ticks, data[row][history], stage_values[history])
+            reference = step_program(eager, sources, schedule="tick")
+            _, expected = reference.replay(ticks)
+            for name in outputs:
+                got = Masked(*(v[pos] for v in actual[name]))
+                want = expected[-1][name]
+                raw = eager[name].at(t)
+                if name == "initialized":
+                    want, raw = want.astype(np.float32), raw.astype(np.float32)
+                assert_dense_row(got, want)
+                assert_dense_row(got, raw)
+        for value in actual.values():
+            assert len(value.data) == len(value.known) == len(ids)
+
+
+def test_torch_sample_kernels_accept_wholly_missing_columns(tensor_device):
+    torch, device = tensor_device
+    times = [1.0, 2.0, 3.0]
+    sample = np.array([3.0, 4.0], dtype=np.float32)
+    x = Behavior.sampled(times, np.array([sample] * 3))
+    outputs = {"range": x.between(0, 5), "norm": x.norm(), "item": x[1:], "default": x.default(2),
+               "prev": x.prev()}
+    program = step_program(outputs, {"x": x}, schedule="tick", backend="torch", device=device)
+    reference = step_program(outputs, {"x": x}, schedule="tick")
+    batch, single, host = None, program.init(), reference.init()
+    for t, value in zip(times, (None, sample, None)):
+        live = None if value is None else torch.as_tensor(value, device=device)
+        with detect_cuda_sync(torch, device):
+            batch, got = program.step_batch(batch, t, {"x": None if live is None else live[None]}, row_ids=[4])
+            single, one = program.step(single, t, {"x": live})
+        host, expected = reference.step(host, t, {"x": value})
+        for name in outputs:
+            assert_dense_row(Masked(*(v[0] for v in got[name])), expected[name])
+            assert_dense_row(one[name], expected[name])
+
+
+@pytest.mark.parametrize("key", [True, [True, False], (slice(None), np.array([False, True]))])
+def test_torch_rejects_boolean_getitem_keys(key):
+    pytest.importorskip("torch")
+    x = Behavior.sampled([0], np.ones((1, 2, 2)))
+    with pytest.raises(StepCompileError, match=r"getitem at check/is_set\.0.*NumPy backend supports"):
+        step_program({"check": x[key].is_set()}, backend="torch")
+
+
+def test_torch_rejects_behavior_getitem_keys():
+    pytest.importorskip("torch")
+    x = Behavior.sampled([0], [[1, 2]])
+    dynamic = x[(x > 1).map(lambda v: v)]
+    with pytest.raises(StepCompileError, match=r"getitem at select.*NumPy backend supports"):
+        step_program({"select": dynamic}, backend="torch")
+
+
+@pytest.mark.parametrize("initial", [0, np.array([1]), np.array([1.5, 2.5]), np.array([1, 2], dtype=np.int64)])
+def test_torch_rejects_prev_initial_with_incompatible_shape_or_dtype(initial):
+    pytest.importorskip("torch")
+    x = Behavior.sampled([0], np.array([[1, 2]], dtype=np.int16))
+    with pytest.raises(StepCompileError, match=r"prev at check/is_set\.0.*sample shape.*casts safely"):
+        step_program({"check": x.prev(initial).is_set()}, backend="torch")
+
+
+def test_step_parity_accepts_torch_backend_and_device(tensor_device):
+    _, device = tensor_device
+    times = [0, 1, 2]
+    x = Behavior.sampled(times, [0.0, 1.0, 2.0])
+    outputs = {"previous_inside": x.prev().between(0, 1)}
+
+    def equal(got, want):
+        assert got.data.device == device
+        assert_dense_row(got, want)
+        return True
+
+    host = step_parity(outputs, times, equal=operator.eq)
+    actual = step_parity(outputs, times, equal=equal, backend="torch", device=device)
+    assert actual == host and actual.status == "match" and actual.compared == 3
 
 
 def assert_arithmetic_parity(tensor_device, outputs, inputs, columns, *, relative_eps=0, normalize=None):

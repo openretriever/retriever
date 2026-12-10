@@ -389,11 +389,11 @@ def _k_between(x: _V, *bounds: _V, tol: float, has_lo: bool, has_hi: bool) -> _V
     result = _known_true(x)
     i = 0
     if has_lo:
-        low = _k_binop(operator.sub, bounds[i], tolv)
+        low = _nan_rule(_k_binop(operator.sub, bounds[i], tolv))
         result = _and3(result, _k_binop(operator.ge, x, low))
         i += 1
     if has_hi:
-        high = _k_binop(operator.add, bounds[i], tolv)
+        high = _nan_rule(_k_binop(operator.add, bounds[i], tolv))
         result = _and3(result, _k_binop(operator.le, x, high))
     return result
 
@@ -779,7 +779,10 @@ class StepProgram:
         self._groups: List[_Schedule] = []
         self.host_nodes: List[str] = []
         self._frozen_sources: Dict[int, List[_Schedule]] = {}
-        self._out_index = [self._compile(s, name) for name, s in zip(self._out_names, out_streams)]
+        output_keys: dict[int, str] = {}
+        for name, stream in zip(self._out_names, out_streams):
+            output_keys.setdefault(id(stream), name)
+        self._out_index = [self._compile(s, name, output_keys) for name, s in zip(self._out_names, out_streams)]
         if self._auto_inputs:
             nodes = [node for node in self._nodes if node.op == "input"]
             reserved = {node.run for node in nodes if node.run is not None}
@@ -803,7 +806,7 @@ class StepProgram:
 
     # compile --------------------------------------------------------------------------------
 
-    def _compile(self, root: Any, name: str) -> int:
+    def _compile(self, root: Any, name: str, output_keys: Mapping[int, str]) -> int:
         """Add ``root`` and everything under it; return its node index.
 
         Raises :class:`StepCompileError` if a stream reads itself through its operands.
@@ -812,19 +815,21 @@ class StepProgram:
         stack: List[Tuple[Any, str, bool]] = [(root, name, False)]
         open_ids: set = set()                               # expanded, operands not yet all added
         while stack:
-            s, path, ready = stack.pop()
+            s, route, ready = stack.pop()
             if id(s) in self._ids:
                 continue
+            path = output_keys.get(id(s), route)
             if not ready:
                 if id(s) in open_ids:
                     raise StepCompileError(
                         f"step_program: the expression graph has a cycle: {path} reads itself")
                 open_ids.add(id(s))
                 deps = self._deps(s, path)
-                stack.append((s, path, True))
-                for d in reversed(deps):
+                stack.append((s, route, True))
+                for i in range(len(deps) - 1, -1, -1):
+                    d = deps[i]
                     if id(d) not in self._ids:
-                        stack.append((d, f"{path} <- {_op_name(d)}", False))
+                        stack.append((d, f"{route}/{_op_name(s)}.{i}", False))
                 continue
             open_ids.discard(id(s))
             self._add(s, path)
@@ -838,6 +843,9 @@ class StepProgram:
         if e is None:
             raise StepCompileError(f"step_program: cannot compile {_describe(s)} at {path}. "
                                    "List it in inputs= if it is a data source.")
+        if self._torch is not None and e.op == "getitem" and len(e.operands) != 1:
+            raise StepCompileError(f'step_program: getitem at {path} requires a constant key on backend="torch"; '
+                                   'the NumPy backend supports Behavior-valued keys')
         deps = list(e.operands)
         if e.op == "hold":
             stream = e.params.get("stream")
@@ -937,6 +945,19 @@ class StepProgram:
                 return
             if self._torch is None:
                 self._compile_pointwise(node)
+            elif op == "getitem":
+                node.run = self._torch.compile_getitem(e.params["key"], e.operands[0].shape, path)
+            elif op == "between":
+                tolerance = _ingest(e.params["tol"], keep_raw=False)
+                node.run = Masked(tolerance.d, tolerance.k)
+            elif op == "norm":
+                axis = e.params["axis"]
+                if axis is not None and not isinstance(axis, int):
+                    raise StepCompileError(f"step_program: norm at {path} requires an integer axis or None")
+            elif op == "default":
+                sample, fill = map(_meta, e.operands)
+                dtype = self._torch.default_dtype(sample, fill, path)
+                node.run = (dtype if sample.shape is not None else None, fill)
             elif op in self._torch_binary_arithmetic:
                 checks = []
                 for position, arg in enumerate(args):
@@ -970,6 +991,16 @@ class StepProgram:
                 node.args = (self._ids[id(stream)],)
             if op in ("scan",):
                 self.host_nodes.append(f"scan at {path}")
+            if self._torch is not None and op == "prev" and e.params["initial"] is not None:
+                sample = e.operands[0]
+                initial = self._torch.ingest(e.params["initial"], self._torch.torch.device("cpu"))
+                dtype = self._torch._numpy_dtype(initial.data.dtype)
+                if (sample.shape != initial.data.shape or sample.dtype is None
+                        or not _np().can_cast(dtype, sample.dtype, casting="safe")):
+                    raise StepCompileError(
+                        f'step_program: prev at {path} requires an initial value with the sample shape '
+                        'and a dtype that casts safely to the sample dtype on backend="torch"')
+                node.run = Masked(initial.data.clone(), initial.known.clone())
             node.slot = self._new_slot()
             node.group = self._group(s, path, node)
             return
@@ -1253,9 +1284,34 @@ class StepProgram:
                             raise OverflowError(f"Python integer {literal} exceeds Torch's integer range")
                         constant = tensor.constant(node.args[position], Masked(float(literal), True), device)
                         args[position] = constant if batch_size is None else tensor.repeat_rows(constant, batch_size)
-                values[i] = (tensor.pointwise(op, args, node.params.get("axis"), batched=batch_size is not None)
-                             if tensor is not None
-                             else _nan_rule(node.run(t, args)))
+                if tensor is None:
+                    values[i] = _nan_rule(node.run(t, args))
+                    continue
+                batched = batch_size is not None
+                missing = id(args[0]) in missing_columns
+                if op == "getitem":
+                    shape, offsets = node.run
+                    indices = tensor.constant(i, Masked(offsets, True), device).data
+                    values[i] = tensor.getitem(args[0], indices, shape, missing=missing,
+                                               batched=batched, path=node.path)
+                elif op == "between":
+                    tolerance = tensor.constant(i, node.run, device)
+                    if batched:
+                        tolerance = tensor.repeat_rows(tolerance, batch_size)
+                    values[i] = tensor.between(args, tolerance, has_lo=node.params["has_lo"], batched=batched)
+                elif op == "norm":
+                    values[i] = tensor.norm(args[0], node.params["axis"], batched=batched)
+                elif op == "default":
+                    fill = self._nodes[node.args[1]]
+                    dtype, fill_meta = node.run
+                    if missing and not batched:
+                        source = self._nodes[node.args[0]].stream
+                        args[0] = tensor.missing(source.shape or (), device, source.dtype)
+                    values[i] = tensor.default(
+                        *args, dtype, fill_meta, missing=missing, batched=batched, path=node.path,
+                        fill_is_none=fill.op == "constant" and fill.params["value"] is None)
+                else:
+                    values[i] = tensor.pointwise(op, args, node.params.get("axis"), batched=batched)
                 continue
             if op == "fold":
                 slot = slots[node.slot]
@@ -1304,6 +1360,19 @@ class StepProgram:
                 if op == "rising":
                     slots[node.slot], v = tensor.rising(
                         args[0], None if slot is _START else slot, fire=fire, batched=batch_size is not None)
+                elif op == "prev":
+                    sample = args[0]
+                    missing = id(sample) in missing_columns
+                    batched = batch_size is not None
+                    if missing and not batched:
+                        source = self._nodes[node.args[0]].stream
+                        sample = tensor.missing(source.shape or (), device, source.dtype)
+                    initial = None if node.run is None else tensor.constant(i, node.run, device)
+                    if initial is not None and not missing:
+                        tensor.check_prev_initial(initial, sample, node.path, batched=batched)
+                    memory, v = tensor.prev(sample, None if slot is _START else slot, initial,
+                                            fire=fire, batched=batched, missing=missing)
+                    slots[node.slot] = _START if memory is None else memory
                 elif op == "captured_at":
                     p = node.params
                     memory, v = tensor.captured_at(
@@ -1750,7 +1819,7 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
 
     ``backend="torch"`` supports constants, time, addition, subtraction, multiplication,
     true division, negation, absolute value, comparisons (using PyTorch dtype promotion),
-    boolean logic, ``all`` and ``any``,
+    boolean logic, ``all``, ``any``, ``between``, ``norm``, ``getitem``, ``default``, ``prev``,
     missingness checks, ``on``, ``held_time``, ``held_for``, ``latch``, ``captured_at``,
     ``frozen_after``, ``accumulated_when``, ``rising``, and ``fold`` with
     ``operator.add``, ``max``, ``min``, ``numpy.add``, ``numpy.maximum`` or
@@ -1764,6 +1833,23 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     require transferring it to the host. ``device=None`` uses the input tensors' device, then
     the temporal state device, then CPU. Pass ``device=`` to pin the program to one device.
     Hold and accumulation kernels require float64 support on that device.
+
+    Torch ``getitem`` requires a per-row result shape fixed at compile time.
+    Use constant integers, slices, Ellipsis, None, tuples of these indices,
+    or constant integer index arrays. The NumPy backend supports boolean
+    masks, Behavior-valued keys, and data-dependent shapes. Those forms
+    raise :class:`StepCompileError` with the node key on Torch.
+    Indexing and norm axes are relative to a single sample.
+    Torch ``default(fill)`` requires the NumPy-promoted dtype to represent every
+    value of the sample dtype exactly. For example, a floating-point fill can
+    promote int32 to float64 exactly, while int64 and uint64 require a fill of
+    their own dtype or the NumPy backend. A lossy promotion raises
+    :class:`StepCompileError` with the node key during compilation or at the
+    first tick that supplies a previously unknown sample dtype.
+    Torch ``prev(initial=None)`` starts unknown. A non-None initializer
+    must match the sample shape exactly (scalar for a scalar sample) and
+    cast safely to the sample dtype, or compilation raises
+    :class:`StepCompileError`.
 
     Torch division by zero marks the affected elements unknown. NumPy ``step()``
     raises ``ZeroDivisionError`` for zero divisors in scalar pairs. A weak Python int
