@@ -1,6 +1,6 @@
 # Retriever Design Principles: Conciseness & Simplicity
 
-> *“Make Retriever concise, easy to use, elegant, and simple.”* — Linfeng Zhao
+> *“Make Retriever concise, easy to use, elegant, and simple.”*
 
 ## Core Goals
 
