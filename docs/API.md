@@ -112,7 +112,7 @@ Architecture: `docs/architecture.md`.
 
 Preferred entry points:
 
-- `Pipeline.step(*, now=None, dt=None, honor_rates=False, record=None) -> StepResult` runs one in-process step. Set `honor_rates=True` to run periodic flows on their own clocks. `record` starts recording until `close_stepper()`.
+- `Pipeline.step(*, now=None, dt=None, honor_rates=False, record=None) -> StepResult` runs one in-process step. With `honor_rates=True`, a manual step that crosses one or more ticks of a periodic flow runs that flow once at the supplied time. Use `run_logical()` to execute every tick. `record` starts recording until `close_stepper()`.
 - `Pipeline.run_logical(until, *, start=0.0, stop=None, record=None) -> list[StepResult]` runs on the combined Rate clock in `[start, until)`. It returns all results through the first tick for which `stop(result)` is true, inclusive.
 - `Pipeline.record(arg1, arg2=None, *, steps, dt=None, sleep_s=0.0, name="stream", visualize=False)` records manual steps. Pass a session path or a `RecordConfig` as `arg1`. For a legacy pickle stream, pass a handle followed by the output path.
 - `RecordConfig(path, mirrors=(), visualize=False, format=None, auto_open=False, mcap_lossless=False)` infers the primary format from its suffix when `format=None`. A `.recorded-run` destination must be a new path or an empty directory. Recorded runs store tick-aligned simulator and controller rows.
@@ -294,7 +294,7 @@ from retriever.storage import (
 - `RecordReceipt(path, rows, events)` reports the recording directory and persisted row and event counts.
 - `Column` / `ColumnMeta`: per-column view supporting sample-axis indexing (`col[..., :3]`), `.numpy()`, `.arrow()`, `.tolist()`, `.row_mask()`, `__dlpack__`, `.behavior()`, and `.events()`.
 - `EventTable`: lazy columnar `EventStream` backing `Storage.events(name)` with zero-copy `.between(t0, t1)`.
-- `numpy_to_column(values, *, rows_null=None, encoding=None)` uses native Arrow `list<string>` for one-dimensional object arrays of string-list rows. Empty lists, null rows, and null items retain their meaning through re-encoding.
+- `numpy_to_column(values, *, rows_null=None, encoding=None)` infers native Arrow `list<string>` for one-dimensional object arrays of string-list rows when at least one item is a string. Pass `encoding="string_list"` when all lists are empty or contain only null items, or when all rows are null. Empty lists, null rows, and null items retain their meaning through re-encoding.
 - `open_arrow_trace(path, /, *, mmap=True, columns=None) -> ArrowTrace` opens a recording directory or `rows.arrow`. The result holds `rows: Storage` and `events: Storage | None`. `columns` selects row columns. When present, the event table keeps its full file order and its row indices refer to the original rows.
 - `sources(stream) -> tuple[str, ...]`: walks `StreamExpr` operands and parameter streams to list read source names.
 - Backends: `"arrow"` (requires `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"`, and `"python"` (no numpy/pyarrow required); selected via `backend=` or `RETRIEVER_STORAGE_BACKEND`.
@@ -352,7 +352,7 @@ from retriever.sim.events import (
 
 - `Binding(times, series, on="rows", *, frame_rows=None, unavailable=(), event_order=None, reset_time=None, sep="/", default_clock="rows", tick_rate=None, keyless=())`: binds simulator series or `Storage` columns (`Binding.from_series`, `Binding.from_storage`) to named `Behavior` and `EventLog` leaves (`device`, `object`, `body`, `group`, `joint`, `contact`, `observer`, `value`), with `clock(*, period, ...)`, `events(*, devices=None, kinds=None, optional=False)`, `has_device`, `add_clock`, `ticks`, `reference(*, after, ...)`, `previous_sample`, `frozen_after_reset`, `at_reset`, `scheduled`, and `reads_frames`.
 - `Binding.from_storage(...)` accepts `paths=` to map selected column names to binding paths, `extra_series=` to add series alongside the selected columns, and `sep=` to set the path separator (default `"."`).
-- `Group`: accessor view returned by `sim.device(...)`, `sim.body(...)`, etc., exposing `.keys`, `[key]` / `.key`, `items(key, names, field=None, default=None)`, and time-sorted `events(kind, optional=False) -> EventLog`.
+- `Group`: accessor view returned by `binding.device(...)` and `binding.body(...)`, among other `Binding` methods, exposing `.keys`, `[key]` / `.key`, `items(key, names, field=None, default=None)`, and time-sorted `events(kind, optional=False) -> EventLog`.
 - `EventLog`: `TimedBuffer` subclass carrying `.source`. Its merged log item type is `LogEvent` (distinct from the sync adapter `retriever.Events`).
 - `Sparse(rows, values)` / `Constant(value)` / `UnknownName` / `InputNotAvailable` / `reads_sparse` (`retriever.sim.binding`).
 - `pos`, `quat`, `lin`, `ang`: slice pose 7-vectors `(px, py, pz, qx, qy, qz, qw)` and velocity 6-vectors `(vx, vy, vz, wx, wy, wz)`.
@@ -379,7 +379,7 @@ Guide: `docs/guide_sim.md`.
 - `graph(outputs, /) -> StreamGraph` reads recorded dependencies without sampling.
 - `StreamGraph(roots, nodes, edges)` holds the output-to-node-ID map, node tuple, and dependency tuple.
 - `StreamNode(id, op, dtype, shape, source, opaque, kind, params={})` describes the operation and category. `opaque` flags partially known dependencies. `params` is a read-only mapping of non-edge parameters whose values are shared with the expression.
-- `StreamEdge(operand_id, consumer_id, slot, role)` identifies a dependency by operand index or parameter name in `slot`. Operand roles are `value`, `operand`, `lo`, `hi`, `reset`, `fill`, `gate`, `control`, `true`, `false`, `mask`, `index`, and `key`. Stream-valued parameters use their names as roles.
+- `StreamEdge(operand_id, consumer_id, slot, role)` identifies a dependency by operand index or parameter name in `slot`. Operand roles are `value`, `operand`, `lo`, `hi`, `reset`, `fill`, `gate`, `control`, `true`, `false`, `mask`, `index`, and `key`. Stream-valued parameters use their names as roles. An explicit stream schedule uses `"schedule"` as both its slot and role.
 
 Use [step_parity()](#8-per-step-stream-evaluation-retrieverrtstep) from `retriever.rt.step` to compare compiled results with eager samples.
 

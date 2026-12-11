@@ -56,6 +56,14 @@ def test_manual_step_can_honor_rates(honor_rates):
     )
 
 
+def test_manual_step_coalesces_crossed_rate_ticks():
+    with Pipeline() as pipe:
+        (Source() @ Rate(10)).named("src")
+    results = [pipe.step(now=t, honor_rates=True) for t in (0., .25, .26, .35)]
+    assert _times(results, "src") == [0., .25, .35]
+    assert [r.outputs["src"].value for r in results if "src" in r.executed] == [1, 2, 3]
+
+
 def test_run_logical_is_repeatable():
     def trace():
         with Pipeline() as pipe:

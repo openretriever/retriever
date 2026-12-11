@@ -64,8 +64,9 @@ under "Changed" or "Breaking changes".
   combined Rate clocks in `[start, until)`. It raises `ValueError` if
   either bound is non-finite or the pipeline has no Rate clock.
 - `Pipeline.step()` and `PipelineStepper.step()` accept the keyword
-  `honor_rates=False`. Set it to `True` to run periodic flows only when
-  their own clocks tick (closes #4).
+  `honor_rates=False`. With `honor_rates=True`, a manual step that crosses
+  one or more ticks of a periodic flow runs that flow once at the supplied
+  time. Use `run_logical()` to execute every tick (closes #4).
 - `Prev(initial=...)` adds a previous-tick feedback edge. Same-tick cycles
   warn by default and can be rejected with `Pipeline(cycles="strict")`.
   The IR also exposes clock algebra for combining periodic tick grids.
@@ -110,6 +111,9 @@ under "Changed" or "Breaking changes".
 
 - **Causal sync reads**: runtime samples at an explicit time see only events stamped up to that time. Future-only histories give no signal. In-process trigger arrivals for causal adapters wait until their timestamps are visible. Ordinary `Latest()` steps keep their existing arrival policy. `Prev` keeps its strict cutoff and initial value.
 - `Exact` matches only the newest event within its past tolerance. With an explicit read time, `Linear` now holds the newest visible sample. `Hold` drops cached values from a later time after a rewind, open-ended `Events` excludes future events, and `Chunking` raises `IndexError` when no chunk is visible.
+- `Hold(debounce=...)` caches `None` and starts the debounce interval when
+  it accepts that sample. An optional input can therefore remain missing
+  until the interval expires (`8143d52`).
 - A direct `Exact` call with an explicit read time raises `IndexError` when
   no event is visible. It raises `FlowError` when the newest visible event
   falls outside the tolerance.
