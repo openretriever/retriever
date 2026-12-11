@@ -341,7 +341,7 @@ For 3D rotations, frame transforms, or kinematics inside `Behavior.apply(...)`, 
 When a check re-derives discrete semantic transitions (for example, grasp/release or threshold crossings) from simulator state, `retriever.sim.events` compares the derived `EventLog` / `EventStream` / event list against a recorded reference event log:
 
 ```python
-from retriever.sim.events import Rule, align, overall, summarize
+from retriever.sim.events import Rule, align, summarize
 
 pairs = align(
     reference={"grasp": [(1.00, {"closed": True})]},
@@ -349,9 +349,23 @@ pairs = align(
     rules={"grasp": Rule(latency=0.0, tol=0.02, fields=("closed",))},
 )
 summary = summarize(pairs, kinds=["grasp"])
-verdict = overall(summary)  # "AGREE" (or "FAIL" / "BLOCKED")
+assert summary["grasp"].agree == 1
 ```
 
 - Statuses per pair: `AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`.
-- Kind and overall verdicts are `AGREE`, `FAIL`, and `BLOCKED`. A reported kind with no events on either side is `BLOCKED`. A kind with events only in the derived log is `FAIL` unless explicitly blocked with `summarize(..., blocked=...)`.
+- `summarize(pairs, kinds=None)` counts reference events, derived events, and pairs by status for each kind. A listed kind with no pairs has all counts set to zero.
 - `payload_diff(reference, derived, fields, tol=0.0)` compares nested mappings, booleans, exact integers vs tolerance-checked reals, arrays/masked arrays, datetimes/timedeltas, and strings/bytes (`ABSENT` marks missing fields).
+
+The pass/fail rule belongs to the evaluator. This example fails on any
+difference or missing partner and requires reference events for every kind.
+
+```python
+def verdict(counts):
+    if any(row.differ or row.missing_derived or row.missing_reference for row in counts.values()):
+        return "FAIL"
+    if not counts or any(row.n_reference == 0 for row in counts.values()):
+        return "BLOCKED"
+    return "AGREE"
+
+assert verdict(summary) == "AGREE"
+```

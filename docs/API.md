@@ -337,16 +337,13 @@ from retriever.sim import (
 from retriever.sim.events import (
     ABSENT,
     AGREE,
-    BLOCKED,
     DIFFER,
-    FAIL,
     MISSING_DERIVED,
     MISSING_REFERENCE,
     KindSummary,
     Pair,
     Rule,
     align,
-    overall,
     pair_events,
     payload_diff,
     summarize,
@@ -370,7 +367,7 @@ from retriever.sim.events import (
 - `SimFlow.check_inputs(*programs)` checks the first sample for the programs' required input paths. Absent optional paths are filled with `None`.
 - `SimFlow.reset()` clears the flow's clock state. Reset the simulator separately.
 - `SimFlow.step(cmd) -> StepInput` returns the current sample time and columns.
-- `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
+- `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `payload_diff`, the missing-field marker `ABSENT`, and pair statuses `AGREE`, `DIFFER`, `MISSING_DERIVED`, and `MISSING_REFERENCE`.
 
 Guide: `docs/guide_sim.md`.
 
