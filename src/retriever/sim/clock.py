@@ -40,6 +40,7 @@ needs the form of the rule it restates. :func:`frozen_after_reset` takes
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Sequence
 from fractions import Fraction
 from itertools import islice
@@ -52,7 +53,7 @@ import numpy as np
 
 from retriever.flow.types import Behavior
 
-__all__ = ["Reference", "elapsed", "frozen_after_reset", "previous_sample", "rate_ticks", "reference"]
+__all__ = ["Reference", "elapsed", "frozen_after_reset", "previous_sample", "rate_ticks", "reference", "window_start"]
 
 
 class Reference(NamedTuple):
@@ -516,6 +517,60 @@ def rate_ticks(times: Any, *, period: float, tol: Optional[float] = None, after:
     if on is None:
         return out
     return out[np.isin(out, _real_times("on", on))]    # float times, as the given times become
+
+
+def window_start(like: Behavior, *, period: float | None = None, ticks: Any = None,
+                 origin: float = 0.0) -> Behavior[bool]:
+    """Mark the first sample of each slow window on ``like``'s schedule.
+
+    Pass exactly one of ``period`` or ``ticks``. Each slow tick closes a
+    window ``(previous_tick, tick]``. With ``period``, the slow ticks form the
+    fixed grid ``origin + k * period``. The ``rate_ticks(period=...)`` and
+    ``Binding.clock(period=...)`` helpers keep a row once a period has passed since
+    the last kept row. With explicit ``ticks``, leave ``origin`` at 0.0. The
+    first window has no lower bound and there are no windows after the last
+    tick. Missing values in ``like`` still count as samples on its schedule.
+    """
+    if (period is None) == (ticks is None):
+        raise ValueError("window_start: pass exactly one of period or ticks")
+    if ticks is not None:
+        if origin != 0.0:
+            raise ValueError("window_start: origin must be 0.0 with explicit ticks")
+        ticks = _ticks(ticks, "ticks").copy()
+
+        def end_at(t: float) -> float | Fraction | None:
+            k = bisect_left(ticks, t)
+            return float(ticks[k]) if k < len(ticks) else None
+    else:
+        spacing = _real_scalar("period", period, positive=True)
+        phase = _real_scalar("origin", origin)
+
+        def end_at(t: float) -> float | Fraction | None:
+            offset = (t - phase) / spacing
+            if abs(offset) >= _INT_EXACT / 2:
+                # The float quotient may overflow or lose a whole period.
+                base, width = Fraction(phase), Fraction(spacing)
+                return base + math.ceil((Fraction(t) - base) / width) * width
+            k = math.ceil(offset)
+            # Test the generated endpoints directly. Division can round an
+            # exact tick above its integer index, or a later sample down to it.
+            left = phase + (k - 1) * spacing
+            if t <= left:
+                return left
+            right = phase + k * spacing
+            return right if t <= right else phase + (k + 1) * spacing
+
+    def advance(state: tuple[float | Fraction | None, bool], t: float, _dt: float,
+                _value: Any) -> tuple[float | Fraction | None, bool]:
+        end, _ = state
+        t = float(t)
+        if end is not None and t <= end:
+            return end, False
+        end = end_at(t)
+        return (math.inf, False) if end is None else (end, True)
+
+    sampled_time = Behavior.time().on(like)
+    return sampled_time.scan((None, False), advance).apply(operator.itemgetter(1), dtype=bool, shape=())
 
 
 def reference(value: Behavior, ticks: Any, *, after: float, origin: float = 0.0, eps: float = 0.0,
