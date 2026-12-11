@@ -87,7 +87,8 @@ import bisect
 import math
 import operator
 from collections.abc import Collection
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
+from copy import deepcopy
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever.flow import _behavior_values as _bv
 from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
@@ -121,7 +122,7 @@ from retriever.rt._step._numpy import (
     _public,
     _public_out,
 )
-from retriever.rt._step._types import BatchState, FirstTicks, Masked, StepCompileError, StepState
+from retriever.rt._step._types import BatchState, FirstTicks, Masked, StepCompileError, StepInputError, StepState
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -175,6 +176,20 @@ class _FirstRecord(NamedTuple):
     node: int
     slot: int
     aliases: tuple[str, ...]
+
+
+class _RefusedSlot(NamedTuple):
+    t: float
+    value: Any
+    previous: Any
+
+
+def _slot_at(slot: Any, t: float) -> Any:
+    while isinstance(slot, _RefusedSlot):
+        if slot.t <= t:
+            return slot.value
+        slot = slot.previous
+    return slot
 
 
 class _Schedule:
@@ -245,7 +260,8 @@ class StepProgram:
 
     def __init__(self, outputs: Any, inputs: Any = None, *, schedule: str = "own",
                  backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None,
-                 record_first: bool | Collection[str] = False):
+                 record_first: bool | Collection[str] = False,
+                 refusal_observers: Iterable[Behavior] = ()):
         if record_first is not False and (backend != "torch" or schedule != "tick"):
             raise StepCompileError('step_program: record_first requires backend="torch" and schedule="tick"')
         if schedule not in ("own", "tick"):
@@ -286,6 +302,13 @@ class StepProgram:
         for name, stream in zip(self._out_names, out_streams):
             output_keys.setdefault(id(stream), name)
         self._out_index = [self._compile(s, name, output_keys) for name, s in zip(self._out_names, out_streams)]
+        observers = tuple(refusal_observers)
+        self._has_refusal_observers = bool(observers)
+        observer_roots = []
+        for i, observer in enumerate(observers):
+            if not isinstance(observer, Behavior):
+                raise TypeError("step_program: refusal_observers must contain Behaviors")
+            observer_roots.append(self._compile(observer, f"refusal_observers[{i}]", output_keys))
         if self._auto_inputs:
             nodes = [node for node in self._nodes if node.op == "input"]
             reserved = {node.run for node in nodes if node.run is not None}
@@ -303,6 +326,10 @@ class StepProgram:
         for name in self.inputs:
             if name not in self._input_nodes:
                 self._input_nodes[name] = -1            # declared but not used by any output
+        self._required_inputs = tuple(name for name, index in self._input_nodes.items() if index >= 0)
+        self._refusal_nodes = self._compile_refusal_nodes(observer_roots)
+        self._refusal_inputs = tuple(name for name in self._required_inputs if any(
+            self._input_nodes[name] in leaves for _, leaves in self._refusal_nodes.values()))
         self._n_slots = sum(1 for n in self._nodes if n.slot is not None)
         self._first_records = {} if record_first is False else self._compile_first_records(record_first)
         self._n_slots += len(self._first_records)
@@ -310,6 +337,28 @@ class StepProgram:
             n.op in ("time", "held_time", "held_for", "accumulated_when") for n in self._nodes)
 
     # compile --------------------------------------------------------------------------------
+
+    def _compile_refusal_nodes(self, roots: list[int]) -> dict[int, tuple[set[int], set[int]]]:
+        """Map each observer slot's node to its dependencies and required input leaves."""
+        def subgraph(todo: list[int]) -> set[int]:
+            seen: set[int] = set()
+            while todo:
+                index = todo.pop()
+                if index not in seen:
+                    seen.add(index)
+                    node = self._nodes[index]
+                    todo.extend(self._ids[id(s)] for s in self._deps(node.stream, node.path))
+            return seen
+
+        nodes = {}
+        for index in subgraph(roots):
+            node = self._nodes[index]
+            if node.slot is not None:
+                dependencies = subgraph([index])
+                leaves = {i for i in dependencies if self._nodes[i].op == "input"}
+                if leaves:
+                    nodes[index] = dependencies, leaves
+        return nodes
 
     def _compile_first_records(self, select: bool | Collection[str]) -> dict[str, _FirstRecord]:
         deps = [
@@ -798,6 +847,23 @@ class StepProgram:
             raise TypeError("step(): BatchState requires step_batch()")
         return self._step(state, t, columns, fires)
 
+    def refuse(self, state: StepState, t: float, columns: Mapping[str, Any]) -> StepState:
+        """Observe a refused row without publishing outputs or moving the admitted clock.
+
+        Only declared memory nodes with at least one input leaf and with all of their input
+        values known can update. A corrected step at the same time uses the observer state
+        from the refused row as prior state. An earlier step uses observations through its
+        own time and discards later ones.
+        """
+        if isinstance(state, BatchState):
+            raise TypeError("refuse(): BatchState is not supported yet")
+        try:
+            t = float(t)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("refuse(): t must be a finite number") from exc
+        updated, _ = self._step(state, t, columns, None, refusing=True)
+        return updated
+
     def step_batch(self, state: BatchState | None, t: float, columns: Mapping[str, Any], *,
                    row_ids: Sequence[int | str] | ndarray | TorchTensor) -> tuple[BatchState, Any]:
         """Step a live Torch batch on one shared tick; pass ``state=None`` on the first tick.
@@ -816,6 +882,8 @@ class StepProgram:
         dtype or shape. For tensor-valued samples, keep the dtype and shape stable
         across wholly masked ticks because the masks are evaluated on device.
         """
+        if self._has_refusal_observers:
+            raise ValueError("step_batch: refusal_observers are not supported yet")
         tensor = self._torch
         if tensor is None or self._schedule_mode != "tick":
             raise ValueError('step_batch requires backend="torch" and schedule="tick"')
@@ -838,7 +906,8 @@ class StepProgram:
         return BatchState(next_step, ids), out
 
     def _step(self, state: StepState, t: float, columns: Mapping[str, Any],
-              fires: Optional[Mapping[int, bool]], batch_size: int | None = None) -> Tuple[StepState, Any]:
+              fires: Optional[Mapping[int, bool]], batch_size: int | None = None, *,
+              refusing: bool = False) -> Tuple[StepState, Any]:
         t = float(t)
         if not math.isfinite(t):
             raise ValueError(f"step_program: t must be a finite number (got {t!r})")
@@ -847,20 +916,21 @@ class StepProgram:
                 f"step_program: times must increase strictly; got {t!r} after {state.t!r}. "
                 "Replay collapses repeated times, keeping the last row (StepProgram.replay)."
             )
-        inputs = {}
-        for name, idx in self._input_nodes.items():
-            if idx < 0:
-                continue                                # declared, but no output reads it
-            if name not in columns:
-                raise KeyError(f"step_program: no column for input {name!r} at t={t!r}")
-            inputs[name] = columns[name]
+        missing = tuple(name for name in self._required_inputs if name not in columns)
+        if missing:
+            raise StepInputError(missing, t=t)
+        if refusing and not self._refusal_nodes:
+            return StepState(state.t, state.slots), None
+        input_names = self._refusal_inputs if refusing else self._required_inputs
+        inputs = {name: columns[name] for name in input_names}
+        slots = ([_slot_at(slot, t) for slot in state.slots] if self._has_refusal_observers else list(state.slots))
         values: List[Any] = [None] * len(self._nodes)
         tensor = self._torch
         device = None
         tick = None
         missing_columns: set[int] = set()
         if tensor is not None:
-            previous = next((slot[0].device for slot in state.slots if slot is not _START), None)
+            previous = next((slot[0].device for slot in slots if slot is not _START), None)
             inputs, device = tensor.prepare(inputs, previous)
             # Oversized weak ints need the other operand's dtype before conversion.
             for idx, literal in self._large_int_constants.items():
@@ -893,15 +963,27 @@ class StepProgram:
                 if batch_size is not None and (not sample.data.ndim or sample.data.shape[0] != batch_size):
                     raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
             values[idx] = sample
-        slots = list(state.slots)
+        observed = set()
+        needed = set()
+        if refusing:
+            known = set()
+            for name in input_names:
+                i = self._input_nodes[name]
+                mask = values[i].known if tensor is not None else values[i].k
+                if bool(mask.all()):
+                    known.add(i)
+            for i, (dependencies, leaves) in self._refusal_nodes.items():
+                if leaves <= known:
+                    observed.add(i)
+                    needed.update(dependencies)
         fired: Dict[int, bool] = {}
         tick_mode = self._schedule_mode == "tick"
         prev = -math.inf if math.isnan(state.t) else state.t
-        if not tick_mode:
+        if not tick_mode and not refusing:
             self._check_skipped(prev, t, fires)
         for node in self._nodes:
             i = node.index
-            if values[i] is not None:
+            if values[i] is not None or (refusing and i not in needed):
                 continue
             op = node.op
             args = [values[a] for a in node.args]
@@ -969,10 +1051,21 @@ class StepProgram:
             if op == "fold":
                 slot = slots[node.slot]
                 initial = node.params["initial"]
+                if refusing and i not in observed:
+                    if tensor is None:
+                        acc = initial if slot is _START else slot if args else slot[0]
+                        values[i] = _fold_output(acc)
+                    else:
+                        acc = tensor.fold_value(initial, device) if slot is _START else (
+                            (slot[1], None) if args else slot[1])
+                        values[i] = tensor.fold_output(tensor.move_fold_value(acc, device))
+                    continue
                 if args:
                     if tensor is None:
                         acc = initial if slot is _START else slot
                         if bool(args[0].d):
+                            if refusing:
+                                acc = deepcopy(acc)
                             acc = node.params["fn"](acc, True)
                         slots[node.slot], v = acc, _fold_output(acc)
                     else:
@@ -987,12 +1080,17 @@ class StepProgram:
                 continue
             if op == _FROZEN:
                 slot = slots[node.slot]
-                if tensor is None:
+                if refusing and i not in observed:
+                    if tensor is None:
+                        v = _ingest(None) if slot is _START else slot[1]
+                    else:
+                        _, v = tensor.frozen_after(args[0], None if slot is _START else slot, update=False)
+                elif tensor is None:
                     v, slots[node.slot] = _frozen_after(node, t, args[0], slot,
-                                                        None if tick_mode else self._frozen_sources[i])
+                                                        None if tick_mode or refusing else self._frozen_sources[i])
                 else:
                     cutoff = node.params["origin"] + node.params["T"]
-                    if not tick_mode and prev <= cutoff < t:
+                    if not tick_mode and not refusing and prev <= cutoff < t:
                         _check_frozen_sources(node, prev, cutoff, self._frozen_sources[i])
                     slots[node.slot], v = tensor.frozen_after(
                         args[0], None if slot is _START else slot, update=t <= cutoff)
@@ -1000,7 +1098,9 @@ class StepProgram:
                 continue
             g = node.group
             assert g is not None  # compile gives every fold node (a slot, not frozen) a group
-            if g in fired:
+            if refusing:
+                fire = i in observed
+            elif g in fired:
                 fire = fired[g]
             elif fires is not None and g in fires:
                 fire = fired[g] = bool(fires[g])
@@ -1057,9 +1157,23 @@ class StepProgram:
                     v = tensor.ingest(None, device)
                 else:
                     v = tensor.ingest(slot[1], device)
+            elif op == "scan" and refusing:
+                v, slots[node.slot] = _numpy._k_scan(node, t, args, slots[node.slot], fire, copy_acc=True)
             else:
                 v, slots[node.slot] = _numpy._FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
             values[i] = v
+        if refusing:
+            retained = list(state.slots)
+            for index in observed:
+                slot_index = self._nodes[index].slot
+                previous = state.slots[slot_index]
+                while isinstance(previous, _RefusedSlot) and previous.t > t:
+                    previous = previous.previous
+                if slots[slot_index] is not _slot_at(previous, t):
+                    if isinstance(previous, _RefusedSlot) and previous.t == t:
+                        previous = previous.previous
+                    retained[slot_index] = _RefusedSlot(t, slots[slot_index], previous)
+            return StepState(state.t, tuple(retained)), None
         if tensor is not None:
             if batch_size is not None and self._first_records:
                 for record in self._first_records.values():
@@ -1220,7 +1334,8 @@ def _inputs(inputs: Any) -> Dict[str, Behavior]:
 
 def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
                  backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None,
-                 record_first: bool | Collection[str] = False) -> StepProgram:
+                 record_first: bool | Collection[str] = False,
+                 refusal_observers: Iterable[Behavior] = ()) -> StepProgram:
     """Compile a Stream graph into a pure per-step program (see the module text).
 
     ``outputs`` is a Behavior (or a ``rising()`` EventStream), a sequence or a mapping of them;
@@ -1229,6 +1344,8 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     Binding leaves). Unavailable Binding leaves raise when ``read_inputs()`` samples them.
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
+    ``refusal_observers`` declares the Behavior subgraphs whose memory can advance on a
+    row passed to :meth:`StepProgram.refuse` with all of the node's input leaves known.
 
     ``backend="torch"`` supports constants, time, addition, subtraction, multiplication,
     true division, negation, absolute value, comparisons (using PyTorch dtype promotion),
@@ -1286,4 +1403,5 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     sibling shifts positional segments. Name a check as its own output
     to give it a stable label. Output names cannot contain ``/`` or ``.``.
     """
-    return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device, record_first=record_first)
+    return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device,
+                       record_first=record_first, refusal_observers=refusal_observers)

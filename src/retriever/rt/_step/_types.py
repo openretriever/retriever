@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, NamedTuple, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, NamedTuple, Tuple
 
 if TYPE_CHECKING:
     from torch import Tensor as TorchTensor
@@ -48,3 +48,13 @@ class FirstTicks(NamedTuple):
 
 class StepCompileError(TypeError):
     """A node that ``step_program`` cannot compile. The message names the node and its path from an output."""
+
+
+class StepInputError(KeyError, ValueError):
+    """One or more required input names are absent from a row."""
+
+    def __init__(self, missing: Iterable[str], *, t: float):
+        self.missing = tuple(missing)
+        names = ", ".join(map(repr, self.missing))
+        detail = f"no column for input {names}" if len(self.missing) == 1 else f"no columns for inputs {names}"
+        super().__init__(f"step_program: {detail} at t={t!r}")

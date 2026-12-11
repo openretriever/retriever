@@ -94,6 +94,22 @@ Notes for live loops:
 
 ---
 
+### Refused rows
+
+Use `step_program(..., refusal_observers=[start_edge, arm_latch, start_window])`
+when observation state must follow a refused row. Pass the row to
+`state = program.refuse(state, t, columns)`. Supply every required column key
+and a finite time later than the last admitted time. A declared memory node
+updates when it reads at least one input leaf and every element of every input
+leaf is known. Other memory, including clock-only nodes, keeps its state.
+`refuse` emits no outputs and leaves `state.t` at the last admitted time.
+
+A corrected `step` at the same time evaluates against the observer state from
+the refused row. For example, if the observer already saw a rising start, the
+same start signal on the retry yields no second edge. Time integrators see zero
+elapsed time at that observer on the retry. The rule was validated on one
+benchmark corpus of 158 station traces.
+
 ## 3. Binding Recorded Series and Arrow `Storage`
 
 When evaluating recorded episodes or offline telemetry, construct a `Binding` from either an in-memory dict (`Binding.from_series`) or a `Storage` (`Binding.from_storage`). Binding row times must be finite. The standalone `elapsed` helper accepts infinite tick values when called without `hz`.

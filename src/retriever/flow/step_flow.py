@@ -33,7 +33,11 @@ class StepOutput:
 
 
 class StepFlow(Flow[StepInput, StepOutput]):
-    """A step program as a ``Flow``: ``reset()`` runs ``init()``; ``step(input)`` advances one tick."""
+    """A step program as a Flow. Reset initializes the state, and step admits one tick.
+
+    To handle a refused row outside the Flow, call ``program.refuse`` and retain its returned
+    state for the next admitted step.
+    """
 
     def __init__(self, program: StepProgram):
         self.program = program
