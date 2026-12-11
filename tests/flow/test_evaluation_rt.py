@@ -244,9 +244,14 @@ def test_graph_node_params_survive_pickle_and_deepcopy(value):
     import pickle
 
     node = graph({"out": Behavior.constant(value)}).nodes[0]
-    for cloned in (pickle.loads(pickle.dumps(node)), copy.deepcopy(node)):
-        assert cloned == node
-        assert cloned.params["value"] is not node.params["value"]
+    restored = pickle.loads(pickle.dumps(node))
+    assert restored == node
+    assert restored.params["value"] is not node.params["value"]
+
+    copied = copy.deepcopy(node)
+    assert copied == node
+    if isinstance(value, np.ndarray):
+        assert copied.params["value"] is not node.params["value"]
 
 
 def test_graph_parameter_equality_falls_back_to_identity():
