@@ -162,6 +162,30 @@ Use `sim.device(name).events(kind)` or `sim.events()` for the reserved events ki
 - `sim.frozen_after_reset(value, seconds, *, clock=None)` / `frozen_after_reset(value, seconds, *, origin=0.0, ticks=None, kept=None, hz=None)`: freezes `value` at `seconds` after reset (`ready` tracks whether the cutoff tick holds data for every read sparse leaf).
   With `hz=`, a gap-free tick grid supports live freezing. Use the `kept=` and `hz=` combination or a recorded clock with gaps for offline evaluation.
 
+### Reduce fast samples into slow windows
+
+Use `window_start(fast, period=T)` to reset a fast boolean latch. When each
+slow window contains at least one fast sample,
+`fast.latch(reset=window_start(fast, period=T))` read at slow tick `t`
+reports whether any fast sample was True in `(t - T, t]`. A True at the
+first fast sample sets the latch at the same tick as the reset. A sample
+exactly on a slow tick counts in the window ending at that tick.
+
+```python
+from retriever import Behavior
+from retriever.sim.clock import window_start
+
+fast = Behavior.sampled([0.0, 1.0, 1.25, 2.0, 3.0], [False, True, None, False, True])
+any_in_window = fast.latch(reset=window_start(fast, period=1.0))
+assert [any_in_window.at(t) for t in (1.0, 2.0, 3.0)] == [True, False, True]
+```
+
+Pass sorted `times=` for an irregular slow clock. The first listed tick
+closes the initial window and the last listed tick ends the clock. Missing
+fast values still count as samples when choosing the reset tick. A window
+with no fast samples has no reset tick. In a NumPy `schedule="tick"` step
+program, step on the fast sampling times.
+
 ---
 
 ## 5. Pose/Velocity Slicing and External Math Toolboxes

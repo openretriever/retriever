@@ -337,6 +337,7 @@ from retriever.sim.events import (
 - `Sparse(rows, values)` / `Constant(value)` / `UnknownName` / `InputNotAvailable` / `reads_sparse` (`retriever.sim.binding`).
 - `pos`, `quat`, `lin`, `ang`: slice pose 7-vectors `(px, py, pz, qx, qy, qz, qw)` and velocity 6-vectors `(vx, vy, vz, wx, wy, wz)`.
 - `retriever.sim.clock`: `Reference(value, ready)`, `rate_ticks(times, *, period, tol=None, after=None, on=None)`, `elapsed(ticks, origin=0.0, *, hz=None)`, `reference(value, ticks, *, after, origin=0.0, eps=0.0, hz=None)`, `previous_sample(value, ticks)`, `frozen_after_reset(value, seconds, *, origin=0.0, ticks=None, kept=None, hz=None)`.
+- `retriever.sim.clock.window_start(like, *, period=None, times=None, origin=0.0) -> Behavior[bool]` marks the first sample on `like`'s schedule in each right-closed window of the slow clock.
 - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
 
 Guide: `docs/guide_sim.md`.
