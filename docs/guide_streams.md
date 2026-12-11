@@ -608,13 +608,18 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 `step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. The [step-program API](API.md#8-per-step-stream-evaluation-retrieverrtstep) lists the exports from `retriever.rt.step` and the row-ID rules for live batches.
 
 ```python
+from retriever import Behavior
 from retriever.rt.step import step_program
 
-prog = step_program({"warm": warm, "steady": warm.held_for(1.0)}, schedule="tick")
-state = prog.init()
-state, out = prog.step(state, 0.5, {"temp": 21.0})
-# Or replay recorded schedules directly:
-# final_state, outputs = step_program({"warm": warm}).replay(recorded_times)
+temp = Behavior.sampled([0.0], [0.0])
+warm = temp > 20.0
+prog = step_program(
+    {"warm": warm, "steady": warm.held_for(1.0)},
+    inputs={"temp": temp},
+    schedule="tick",
+)
+state, out = prog.step(prog.init(), 0.5, {"temp": 21.0})
+assert out == {"warm": True, "steady": False}
 ```
 
 - `schedule="own"` (default) updates each memory node only on its own sampling schedule and raises `ValueError` if a step skips over a scheduled time; `schedule="tick"` updates every memory node on every step (for live loops whose times are not known up front).
@@ -656,7 +661,7 @@ for other declared dtypes.
 ```python
 from retriever.storage import Storage, sources
 
-store = Storage.from_numpy(times, {"temp": temps})   # or Storage.open("recording/rows.arrow")
+store = Storage.from_numpy([0.0, 1.0], {"temp": [18.0, 21.0]})
 temp = store.behavior("temp")
 rule = (temp > 20.0).held_for(1.0)
 sources(rule)   # ("temp",): columns read through operators and apply()
@@ -696,5 +701,91 @@ uses the missing-value handling of `from_pylists()`. An empty mapping adds
 no column and leaves that row masked in any columns under the key. Distinct
 paths that produce the same name raise `ValueError`, as do empty inputs or
 missing times.
+
+## Recipes
+
+These recipes use bool Behaviors on a shared tick schedule. A missing sample
+ends an unbroken True run in both `held_for()` and `held_time()`.
+
+```python
+import math
+
+from retriever import Behavior, sim
+
+ticks = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25]
+x = Behavior.sampled(ticks, [True, None, True, False, True, True])
+y = Behavior.sampled(ticks, [True, None, False, False, None, False])
+b = Behavior.sampled(ticks, [None, False, True, None, False, True])
+d, T = 0.25, 0.5
+```
+
+### Reset-wins latch
+
+True sets the latch unless the reset is True on the same tick. A missing
+input cannot set it, and a missing reset leaves it latched.
+
+```python
+latched = (x & ~y.default(False)).latch(y)
+assert [latched.at(t) for t in ticks] == [False, False, True, True, True, True]
+```
+
+### Dwell that restarts on a start event
+
+Arming requires `d` seconds of uninterrupted active time, with the timer
+restarted by each True start sample. Missing active ends the run and missing
+start leaves its timer alone.
+
+```python
+active, start = x, y
+clock = Behavior.time().on(active)
+dwell = active.held_time().minimum((clock - clock.last_when(start)).default(math.inf))
+armed = (active & (dwell >= d)).default(False)
+assert [armed.at(t) for t in ticks] == [False, False, False, False, False, True]
+```
+
+### Hold the last known value through missing samples
+
+For a bool `fast`, the result becomes True once the last known value has
+stayed True for `d` seconds. Missing samples retain that value and a known
+False ends the run.
+
+```python
+fast = x
+held = fast.last_when(fast.is_set()).held_for(d)
+assert [held.at(t) for t in ticks] == [False, True, True, False, False, True]
+```
+
+### Time of the first True
+
+The first True captures its timestamp. Missing samples cannot trigger the
+capture, and after capture the timestamp stays available.
+
+```python
+L = b.latch()
+first = Behavior.time().on(b).last_when(L & ~L.prev(initial=False).default(False))
+assert first.at(0.25) is None
+assert first.at(1.25) == 0.5
+```
+
+### Any True in each slow window
+
+At slow tick `t_k`, read whether any sample was True in
+`(t_{k-1}, t_k]`. Each window needs a fast tick. A missing sample still
+counts as a tick for resetting the latch but cannot set it.
+
+```python
+any_since = b.latch(reset=sim.clock.window_start(b, period=T))
+assert [any_since.at(t) for t in (0.0, 0.5, 1.0)] == [False, True, False]
+```
+
+### Rising edge as a bool Behavior
+
+A True sample fires at the first tick or after a False or missing prior sample. A missing
+current sample gives missing if an edge is still possible.
+
+```python
+edge = x & ~x.prev(initial=False).default(False)
+assert [edge.at(t) for t in ticks] == [True, False, True, False, True, False]
+```
 
 For lineage (FRP behaviors and events, stepper semantics), see [Concepts and Lineage](concepts_lineage.md).

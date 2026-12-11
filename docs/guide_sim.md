@@ -105,8 +105,7 @@ interval. Set `Rate` to the reciprocal of the full adapter interval. During
 `run_logical()` and manual steps with `dt=` or `now=`, `SimFlow` checks that
 the sample and scheduler advance by the same interval on consecutive logical
 steps. Wall-clock `pipe.step()` uses the sample clock and skips this interval
-check. Call the simulator's reset before
-the run. `SimFlow.reset()` clears its own clock history.
+check. Reset the simulator before the run. `SimFlow.reset()` clears its own clock history.
 
 This example runs a 100 Hz plant and a 10 Hz controller. It saves one Arrow
 row per plant tick and compares both controller outputs on the ticks when the
@@ -192,7 +191,8 @@ and the held `StepOutput`, or `None` before a command is available. Use
 Use `schedule="tick"` in live loops, including when calling `program.step`
 directly, so memory nodes advance with each controller step. With
 `schedule="own"`, `StepFlow` raises once a step goes past the last time of a
-finite memory schedule.
+finite memory schedule. The simulator live-loop tutorial uses `SimFlow` with
+explicit `dt=` steps and a tick-scheduled controller.
 
 The recording holds each controller output between firings. It also stores
 each flow's `.fired` flag, the base tick index in `run.tick`, the simulator
@@ -213,7 +213,8 @@ close and are lost if the process crashes. For long recordings, use
 Use `step_program(..., schedule="tick", refusal_observers=[start_edge, arm_latch, start_window])`
 when observation state must follow a refused row. Pass the row to
 `state = program.refuse(state, t, columns)`. Declaring observers requires
-`schedule="tick"`. Each observer must be reachable from an output and contain
+`schedule="tick"`. Calling `refuse()` without observers raises `ValueError`.
+Each observer must be reachable from an output and contain
 a memory node with an input leaf. Supply every required column key and a finite
 time strictly later than both the last admitted time and the latest refusal.
 A declared memory node updates when it reads at least one input leaf and every

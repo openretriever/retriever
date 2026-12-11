@@ -112,11 +112,14 @@ Architecture: `docs/architecture.md`.
 
 Preferred entry points:
 
-- `Pipeline.step(now=..., dt=...)` — one in-process debug step
-- `Pipeline.reset_stepper()` / `Pipeline.close_stepper()`
-- explicit stepper recording: `Pipeline.record(...)` / `Pipeline.replay(...)`
-- `pipe.run(backend="in-process", record="file.mcap")` remains available when
-  you want a wall-clock-bounded in-process run that also persists artifacts
+- `Pipeline.step(*, now=None, dt=None, honor_rates=False, record=None) -> StepResult` runs one in-process step. Set `honor_rates=True` to run periodic flows on their own clocks. `record` starts recording until `close_stepper()`.
+- `Pipeline.run_logical(until, *, start=0.0, stop=None, record=None) -> list[StepResult]` runs on the combined Rate clock in `[start, until)`. It returns all results through the first tick for which `stop(result)` is true, inclusive.
+- `Pipeline.record(arg1, arg2=None, *, steps, dt=None, sleep_s=0.0, name="stream", visualize=False)` records manual steps. Pass a session path or a `RecordConfig` as `arg1`. For a legacy pickle stream, pass a handle followed by the output path.
+- `RecordConfig(path, mirrors=(), visualize=False, format=None, auto_open=False, mcap_lossless=False)` infers the primary format from its suffix when `format=None`. A `.recorded-run` destination must be a new path or an empty directory. Recorded runs store tick-aligned simulator and controller rows.
+- `detect_recording_format(path)` from `retriever.recording` recognizes `.mcap`, `.rrd`, and `.recorded-run` suffixes regardless of whether the target exists.
+- `PipelineStepper.step(*, now=None, dt=None, honor_rates=False) -> StepResult` exposes the same clock scheduling in the underlying in-process stepper.
+- `Pipeline.reset_stepper()` / `Pipeline.close_stepper()` reset or close the interactive stepper. `Pipeline.replay(...)` replays a recorded stream.
+- `pipe.run(backend="in-process", record="file.mcap")` runs for a wall-clock duration and persists the recording.
 
 Implementation lives in:
 - `retriever/rt/stepper.py`
@@ -213,6 +216,7 @@ from retriever.rt.step import (
     FirstTicks,
     Masked,
     StepCompileError,
+    StepInputError,
     StepParity,
     StepProgram,
     StepState,
@@ -221,10 +225,14 @@ from retriever.rt.step import (
 )
 ```
 
-- `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None, record_first=False) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
+- `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None, record_first=False, refusal_observers=()) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
 - `StepProgram.step_batch(state, t, columns, *, row_ids) -> tuple[BatchState, Any]`: advances a NumPy or Torch program compiled with `schedule="tick"`. Pass `state=None` on the first tick and the returned `BatchState` on subsequent ticks. Each input and output has a leading row axis. Pass a sequence of integer or string IDs or a one-dimensional integer NumPy array. Torch also accepts a one-dimensional integer tensor. Duplicate IDs raise `ValueError`. State follows the ID across moves or resizes. To refill a slot, pass a new ID and its input values in the same call. The new ID starts fresh. An ID absent for even one tick loses its state.
+- `StepProgram.refuse(state, t, columns) -> StepState` updates declared input-backed memory observers without advancing admitted time. Declare `refusal_observers` with `schedule="tick"`. A call with no observers raises `ValueError`.
+- `StepProgram.schedule_mode` is the read-only schedule selected at compile time.
+- `StepInputError(missing, t)` lists the absent column names in `missing`. Catch it as `KeyError` or `ValueError`.
+- `BatchState(step, row_ids)` stores batch step state in the producing tick's row-ID order.
 - `StepCompileError` (subclass of `TypeError`): raised when a node cannot be compiled (for example an opaque node not in `inputs=`, missing schedule on a memory node, non-constant `default` fill, `frozen_after` depending on `Behavior.time()`, or an expression-graph cycle).
-- `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`).
+- `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`). It raises if an own schedule with finite memory ticks is exhausted.
 - `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The batch API returns each output as `Masked`, with NumPy arrays or Torch tensors on the selected device. Torch also uses `Masked` for single-step outputs and raises on unsupported expressions.
 - `step_parity(..., equal=..., backend="numpy", device=None) -> StepParity` compares a compiled program with eager samples once per distinct tick. Decreasing or nonfinite ticks are refused. Invalid compiler options raise `ValueError`. With `backend="torch"`, the equality callback receives a `Masked` tensor pair as the compiled sample.
 - `StepParity(status, ticks, compared, mismatches, first_mismatch, reason, refused)` reports completed ticks and output comparisons, mismatch counts by output name, and the first `(t, actual, expected)` for each mismatching output. `status` is `"match"`, `"mismatch"`, or `"incomplete"`. An incomplete result includes a reason. `refused` is `"compile"`, `"step"`, or `"ticks"` for a refusal and `None` otherwise.
@@ -244,7 +252,8 @@ Torch masks division by zero element by element. NumPy `step()` raises `ZeroDivi
 ### First-tick records for live batches
 
 - `record_first=True` records each row-scalar node with sample shape `()`. A collection of output names or node keys records the selected nodes and their subtrees. An explicitly selected boolean array raises `StepCompileError`. Use `.all()` or `.any()` to reduce its sample axes. Recording requires `schedule="tick"`. The default adds zero state slots or device kernels.
-- `StepProgram.first_ticks(state: BatchState) -> dict[str, FirstTicks]` reads records as NumPy arrays or device tensors of shape `[B]`, in the producing call's `state.row_ids` order. `first_false` and `first_unknown` contain the step time `t` as float64, with NaN for “never.” `first_false` is `None` for a non-boolean node. `known_now` is False for a row whose node was unknown at the producing tick. Treat the arrays as immutable. A plain `StepState` raises `TypeError`.
+- `StepProgram.first_ticks(state) -> dict[str, FirstTicks]` reads records as NumPy arrays or device tensors of shape `[B]`, in the producing call's `state.row_ids` order. `first_false` and `first_unknown` contain the step time `t` as float64, with NaN for “never.” `first_false` is `None` for a non-boolean node. `known_now` is False for a row whose node was unknown at the producing tick. Treat the arrays as immutable. A plain `StepState` raises `TypeError`.
+- `FirstTicks(first_false, first_unknown, known_now)` stores the corresponding arrays or tensors for one recorded node.
 - `StepProgram.node_keys() -> dict[str, tuple[str, ...]]` maps each recorded node's canonical key to every other route to that node, in declared output order. A sole route gives an empty tuple. For example, `goal/and.1/not.0/held_for.0` follows dependency 1 of `and`, then dependency 0 of `not`, then dependency 0 of `held_for`. Order includes operand, stream, and schedule dependencies. A shared node uses its first route unless it is a named output, which uses the bare output name. Output names cannot contain `/` or `.` with recording enabled.
 
 Keys are stable for a fixed outputs mapping. Edits outside a node's subtree preserve its key when its route is unchanged. Inserting a sibling before a node shifts the positional segment. Make a check its own output to label it with a stable bare key.
@@ -276,13 +285,16 @@ from retriever.storage import (
 )
 ```
 
-- `Storage`: immutable columns sharing one sorted time axis (`Storage.open`, `from_numpy`, `from_pylists`, `from_records`, `from_arrow`, `save`, `share`, zero-copy views `select`, `rows`, `between`, plus `.behavior(name)` and `.events(name)`).
-- `Storage.from_records(records, *, time="time_s", sep=".", metadata=None, backend=None) -> Storage` reads an iterable of parsed row mappings. It flattens nested keys and delegates dtype inference and backend conversion to `from_pylists()`.
-- `RowRecorder(dir, *, time="time_s", keep_last_s=None, compression="zstd", metadata=None)` buffers mappings passed to `append(row)`. The `time` key must contain finite, nondecreasing times. `keep_last_s` retains a trailing time window in seconds and is recommended for long runs. `compression` sets the Arrow IPC codec, with `None` for uncompressed output. `metadata` adds string metadata to the row table. Use a new path or an empty directory for `dir`.
-- `RowRecorder.event(item)` attaches a payload to the most recent row. `close() -> RecordReceipt` saves `rows.arrow` and an `events.arrow` sidecar when events are present. The event columns are `row` (zero-based index of the retained row), `time`, and `item`. Buffered data is lost if the process crashes before close.
+- `Storage`: immutable columns sharing one sorted time axis (`Storage.open`, `from_numpy`, `from_pylists`, `from_arrow`, `save`, `share`, zero-copy views `select`, `rows`, `between`, plus `.behavior(name)` and `.events(name)`).
+- `Storage.from_records(records, *, time="time_s", sep=".", metadata=None, backend=None) -> Storage` reads parsed row mappings with string keys and a nonmissing timestamp. It flattens nested mappings and keeps columns in first-seen order. Missing keys become masked values.
+- `RowRecorder(dir, *, time="time_s", keep_last_s=None, compression="zstd", metadata=None)` buffers rows for a new path or empty directory. `keep_last_s` bounds the retained time window. `compression=None` writes uncompressed Arrow IPC. `metadata` adds string metadata to the row table. A process crash before close loses buffered data.
+- `RowRecorder.append(row)` buffers a row with a finite, nondecreasing time.
+- `RowRecorder.event(item)` attaches a payload to the most recent row.
+- `RowRecorder.close() -> RecordReceipt` saves `rows.arrow` and an `events.arrow` sidecar when events are present. Event columns are `row` (zero-based index of the retained row), `time`, and `item`.
 - `RecordReceipt(path, rows, events)` reports the recording directory and persisted row and event counts.
 - `Column` / `ColumnMeta`: per-column view supporting sample-axis indexing (`col[..., :3]`), `.numpy()`, `.arrow()`, `.tolist()`, `.row_mask()`, `__dlpack__`, `.behavior()`, and `.events()`.
 - `EventTable`: lazy columnar `EventStream` backing `Storage.events(name)` with zero-copy `.between(t0, t1)`.
+- `numpy_to_column(values, *, rows_null=None, encoding=None)` uses native Arrow `list<string>` for one-dimensional object arrays of string-list rows. Empty lists, null rows, and null items retain their meaning through re-encoding.
 - `open_arrow_trace(path, /, *, mmap=True, columns=None) -> ArrowTrace` opens a recording directory or `rows.arrow`. The result holds `rows: Storage` and `events: Storage | None`. `columns` selects row columns. When present, the event table keeps its full file order and its row indices refer to the original rows.
 - `sources(stream) -> tuple[str, ...]`: walks `StreamExpr` operands and parameter streams to list read source names.
 - Backends: `"arrow"` (requires `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"`, and `"python"` (no numpy/pyarrow required); selected via `backend=` or `RETRIEVER_STORAGE_BACKEND`.
@@ -304,6 +316,11 @@ from retriever.sim import (
     InputNotAvailable,
     LogEvent,
     Reference,
+    SimAdapter,
+    SimEffects,
+    SimFlow,
+    SimSample,
+    SimSource,
     Sparse,
     UnknownName,
     ang,
@@ -342,7 +359,17 @@ from retriever.sim.events import (
 - `EventLog`: `TimedBuffer` subclass carrying `.source`. Its merged log item type is `LogEvent` (distinct from the sync adapter `retriever.Events`).
 - `Sparse(rows, values)` / `Constant(value)` / `UnknownName` / `InputNotAvailable` / `reads_sparse` (`retriever.sim.binding`).
 - `pos`, `quat`, `lin`, `ang`: slice pose 7-vectors `(px, py, pz, qx, qy, qz, qw)` and velocity 6-vectors `(vx, vy, vz, wx, wy, wz)`.
-- `retriever.sim.clock`: `Reference(value, ready)`, `rate_ticks(times, *, period, tol=None, after=None, on=None)`, `elapsed(ticks, origin=0.0, *, hz=None)`, `reference(value, ticks, *, after, origin=0.0, eps=0.0, hz=None)`, `previous_sample(value, ticks)`, `frozen_after_reset(value, seconds, *, origin=0.0, ticks=None, kept=None, hz=None)`, `window_start(like, *, period=None, ticks=None, origin=0.0) -> Behavior[bool]` (marks the first sample on `like`'s schedule in each right-closed window).
+- `retriever.sim.clock`: `Reference(value, ready)`, `rate_ticks(times, *, period, tol=None, after=None, on=None)`, `elapsed(ticks, origin=0.0, *, hz=None)`, `reference(value, ticks, *, after, origin=0.0, eps=0.0, hz=None)`, `previous_sample(value, ticks)`, `frozen_after_reset(value, seconds, *, origin=0.0, ticks=None, kept=None, hz=None)`.
+- `window_start(like, *, period=None, ticks=None, origin=0.0) -> Behavior[bool]` from `retriever.sim.clock` marks the first sample on `like` in each right-closed window. Supply exactly one of `period` or `ticks`.
+- `SimSample(epoch, tick, time, values)` is a committed simulator snapshot.
+- `SimEffects(epoch, observed_tick, observed_time, apply_tick, writes)` carries ordered effects targeting a tick in the observation's epoch.
+- `SimSource.sample() -> SimSample` returns a snapshot without advancing.
+- `SimAdapter.advance()` advances one adapter interval. An adapter implements `SimSource` and may run multiple physics substeps in one interval.
+- `SimAdapter.apply(effects)` applies effects before the next interval.
+- `SimFlow(adapter, act=None, *, optional=())` samples on the first tick and then applies effects, advances, and samples. `act(previous_sample, command)` receives the held command or `None`. Interval checks use logical time.
+- `SimFlow.check_inputs(*programs)` checks the first sample for the programs' required input paths. Absent optional paths are filled with `None`.
+- `SimFlow.reset()` clears the flow's clock state. Reset the simulator separately.
+- `SimFlow.step(cmd) -> StepInput` returns the current sample time and columns.
 - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
 
 Guide: `docs/guide_sim.md`.
@@ -351,17 +378,11 @@ Guide: `docs/guide_sim.md`.
 
 ## 11) Stream evaluation (`retriever.flow.evaluation`)
 
-```py
-def evaluate(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /) -> Iterator[tuple[float, dict[str, Any]]]: ...
-
-def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph: ...
-```
-
-- `evaluate()` yields `(time, samples)` pairs in the supplied time order. Each sample dictionary maps output names to values from `Behavior.at(time)`.
-- `graph()` reads recorded dependencies without sampling. `StreamGraph(roots, nodes, edges)` maps output names to node IDs in `roots`. Each `StreamNode(id, op, dtype, shape, source, opaque, kind, params)` describes a stream and its operation category. `params` is a read-only mapping of non-edge parameters whose values are shared with the expression. `opaque` flags dependencies the graph cannot fully describe. Each `StreamEdge(operand_id, consumer_id, slot, role)` identifies a dependency by operand index or parameter name in `slot` and describes its use in `role`.
-  Operand roles are `value`, `operand`, `lo`, `hi`, `reset`, `fill`, `gate`,
-  `control`, `true`, `false`, `mask`, `index`, and `key`. Stream-valued
-  parameter edges use their parameter names as roles.
+- `evaluate(outputs, times, /)` yields `(time, samples)` pairs in the supplied time order. Each sample dictionary maps output names to values from `Behavior.at(time)`.
+- `graph(outputs, /) -> StreamGraph` reads recorded dependencies without sampling.
+- `StreamGraph(roots, nodes, edges)` holds the output-to-node-ID map, node tuple, and dependency tuple.
+- `StreamNode(id, op, dtype, shape, source, opaque, kind, params={})` describes the operation and category. `opaque` flags partially known dependencies. `params` is a read-only mapping of non-edge parameters whose values are shared with the expression.
+- `StreamEdge(operand_id, consumer_id, slot, role)` identifies a dependency by operand index or parameter name in `slot`. Operand roles are `value`, `operand`, `lo`, `hi`, `reset`, `fill`, `gate`, `control`, `true`, `false`, `mask`, `index`, and `key`. Stream-valued parameters use their names as roles.
 
 Use [step_parity()](#8-per-step-stream-evaluation-retrieverrtstep) from `retriever.rt.step` to compare compiled results with eager samples.
 
