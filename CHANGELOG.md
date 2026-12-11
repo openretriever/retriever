@@ -61,7 +61,12 @@ under "Changed" or "Breaking changes".
 - `Window` still defaults to `agg="last"` and falls back to the newest visible value when no event is in its window. In-process reset now clears adapter state along with the buffers.
 - Runtime transforms cache the optional tracing provider lookup.
 
-### Breaking
+### Breaking changes
+
+- `StepParity.first_mismatch` maps each output name to `(t, actual, expected)`.
+  `StepParity` has a trailing `refused` field for compile, step, and tick
+  refusals. `step_parity()` compares tied times once and lets invalid compiler
+  options raise.
 
 - **`Behavior` equality, hashing, truthiness, and iteration**: `Behavior` no longer uses dataclass field equality. `==`, `!=`, `<`, `<=`, `>`, and `>=` now return a `Behavior` (or an `EventStream` when combined with an `EventStream`) instead of a `bool`. `Behavior` hashes by object identity, while `bool(b)` and `iter(b)` raise `TypeError`. Existing list searches (`b in items`, `items.index(b)`, `items.remove(b)`) raise `TypeError` when comparing unequal `Behavior` instances; use a `dict`, a `set`, or `any(x is b for x in items)`. `Behavior(fn)`, `.at(t)`, and `.sample(t)` are unchanged.
 - **Lazy `EventStream` truthiness and `TimedBuffer` operators**: `bool(stream)` raises `TypeError` on a lazy `EventStream` (so `if b == stream:` fails loudly instead of silently taking the branch); check `stream.events()` (`TimedBuffer`) instead. `TimedBuffer` keeps plain Python `list` operators and truthiness (`bool(buf)`) except when paired with a `Behavior` or lazy `EventStream`.
