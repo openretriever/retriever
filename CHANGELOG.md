@@ -18,6 +18,15 @@ under "Changed" or "Breaking changes".
 - `retriever.sim.clock.window_start(like, *, period=None, ticks=None, origin=0.0)`
   marks the first fast sample in each slow clock window for reductions such as
   a resettable latch.
+- Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for
+  updating selected observers on refused rows. The rule was derived from one
+  benchmark corpus of 158 traces. Observers require `schedule="tick"` and
+  batch refusal is unsupported. Refusal times must increase strictly, and a
+  step can retry at the latest refusal time. Per-sample accumulators in a
+  declared observer count the retried row again. `StepInputError` reports
+  every missing required key and can be caught as either `KeyError` or
+  `ValueError`.
+
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:

@@ -94,6 +94,26 @@ Notes for live loops:
 
 ---
 
+### Refused rows
+
+Use `step_program(..., schedule="tick", refusal_observers=[start_edge, arm_latch, start_window])`
+when observation state must follow a refused row. Pass the row to
+`state = program.refuse(state, t, columns)`. Declaring observers requires
+`schedule="tick"`. Each observer must be reachable from an output and contain
+a memory node with an input leaf. Supply every required column key and a finite
+time strictly later than both the last admitted time and the latest refusal.
+A declared memory node updates when it reads at least one input leaf and every
+element of every input leaf is known. Other memory keeps its state. Batch
+refusal is unsupported.
+`refuse` emits no outputs and leaves `state.t` at the last admitted time.
+
+The next `step` can use the latest refusal time or a later time. A same-time
+retry uses the observer state from the refused row. For example, if the observer
+already saw a rising start, the same start signal on the retry yields no second
+edge. Time integrators see zero elapsed time at that observer on the retry.
+Per-sample accumulators in a declared observer count the retried row again.
+The rule was derived from one benchmark corpus of 158 traces.
+
 ## 3. Binding Recorded Series and Arrow `Storage`
 
 When evaluating recorded episodes or offline telemetry, construct a `Binding` from either an in-memory dict (`Binding.from_series`) or a `Storage` (`Binding.from_storage`). Binding row times must be finite. The standalone `elapsed` helper accepts infinite tick values when called without `hz`.

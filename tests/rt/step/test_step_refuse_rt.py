@@ -1,0 +1,235 @@
+import operator
+import pickle
+from copy import copy
+
+import numpy as np
+import pytest
+
+from retriever import Behavior
+from retriever.rt.step import Masked, StepCompileError, StepInputError, step_program
+from retriever.sim import Binding
+
+
+def _scalar(value):
+    if isinstance(value, Masked):
+        return value.data.item() if value.known.item() else None
+    return value
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_refuse_consumes_only_the_start_edge(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    sim = Binding.from_series([], {"s/start": np.array([], dtype=bool), "s/speed": []})
+    start, speed = (sim.value("s", name) for name in ("start", "speed"))
+    edge = start & ~start.prev(False)
+    due = Behavior.time().on(speed) >= .02
+    program = step_program({"edge": edge, "timeout": due & ~due.prev()},
+                           schedule="tick", backend=backend, refusal_observers=[edge])
+    before, _ = program.step(program.init(), 0., {"s/start": False, "s/speed": 4.})
+    refused = program.refuse(before, .02, {"s/start": True, "s/speed": None})
+    assert refused is not before
+    assert refused.t == before.t == 0.
+    row = {"s/start": True, "s/speed": 4.}
+    _, recovered = program.step(refused, .04, row)
+    assert tuple(map(_scalar, recovered.values())) == (False, True)
+    _, untouched = program.step(before, .04, row)
+    assert tuple(map(_scalar, untouched.values())) == (True, True)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize(("op", "initial", "refused", "recovery", "advanced", "held"), [
+    (lambda x, g: x.prev(0.), 1., 4., 7., 4., 1.),
+    (lambda x, g: (x > 0).latch(g), 1., -1., -1., False, True),
+    (lambda x, g: (x > 0).held_time(), -1., 1., 1., 1., 0.),
+    (lambda x, g: (x > 0).held_for(1.), -1., 1., 1., True, False),
+    (lambda x, g: x.captured_at(1.), 1., 4., 7., 4., 7.),
+    (lambda x, g: (x > 0).accumulated_when(), -1., 1., -1., 1., 0.),
+    (lambda x, g: x.last_when(g, initial=0.), 1., 4., 7., 4., 0.),
+    (lambda x, g: x.scan(0., lambda a, t, dt, v: a + dt * v), 1., 4., 7., 11., 14.),
+    (lambda x, g: (x > 0).rising().fold(0, operator.add), -1., 4., -1., 1, 0),
+    (lambda x, g: x.frozen_after(1.), 1., 4., 7., 4., 1.),
+], ids=["prev", "latch-reset", "held-time", "held-for", "captured-at", "accumulated",
+        "last-when", "scan", "rising-fold", "frozen-after"])
+def test_refusal_memory_depends_on_declaration_and_known_leaves(
+    backend, op, initial, refused, recovery, advanced, held,
+):
+    times = np.array([0.])
+    x = Behavior.sampled(times, [0.])
+    gate = Behavior.sampled(times, [False]).on(x)
+    observer, other = op(x, gate), op(x, gate)
+    if backend == "torch":
+        pytest.importorskip("torch")
+        if observer.expr.op in {"last_when", "scan"}:
+            pytest.skip("last_when and scan are NumPy-only")
+    prog = step_program({"observer": observer, "other": other}, inputs={"x": x, "gate": gate},
+                        schedule="tick", backend=backend, refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 0., {"x": initial, "gate": False})
+    for value, expected in ((refused, advanced), (None, held), (float("nan"), held)):
+        refused_state = prog.refuse(state, 1., {"x": value, "gate": True})
+        _, out = prog.step(refused_state, 2., {"x": recovery, "gate": False})
+        assert {name: _scalar(value) for name, value in out.items()} == {"observer": expected, "other": held}
+
+
+def test_refuse_with_missing_reset_and_partly_known_input():
+    x = Behavior.sampled([0.], [[1., 2.]])
+    gate = Behavior.sampled([0.], [False]).on(x)
+    lat = (x[0] > 0).latch(gate)
+    prog = step_program(lat, inputs={"x": x, "gate": gate}, schedule="tick", refusal_observers=[lat])
+    state, _ = prog.step(prog.init(), 0., {"x": [1., 2.], "gate": False})
+    for row in ({"x": [-1., 2.], "gate": None}, {"x": np.ma.array([-1., 2.], mask=[0, 1]), "gate": True}):
+        refused = prog.refuse(state, 1., row)
+        _, out = prog.step(refused, 2., {"x": [-1., 2.], "gate": False})
+        assert out is True
+
+
+@pytest.mark.parametrize("retry", [.20, .22], ids=["same-time", "after-deadline"])
+def test_refuse_station_observers_leave_ack_dwell_and_deadline_pending(retry):
+    sim = Binding.from_series([0.], {"s/start": [False], "s/speed": [0.], "s/ack": [False]})
+    start, speed, ack = (sim.value("s", name) for name in ("start", "speed", "ack"))
+    start_edge = start & ~start.prev(False)
+    arm_latch = start_edge.latch()
+    start_window = Behavior.time().on(start).last_when(start_edge)
+    ack_edge = ack & ~ack.prev(False)
+    dwell = (speed > 3.).held_for(.05)
+    due = Behavior.time().on(speed) >= .20
+    pulse = due & ~due.prev(False)
+    clock_only = (Behavior.time().on([0., .20]) >= .20).prev(False)
+    outputs = dict(start=start_edge, arm=arm_latch, since=start_window,
+                   ack=ack_edge, dwell=dwell, pulse=pulse, clock_only=clock_only)
+    program = step_program(outputs, schedule="tick",
+                           refusal_observers=[start_edge, arm_latch, start_window])
+    state, _ = program.step(program.init(), .16, {"s/start": False, "s/speed": 4., "s/ack": False})
+    refused = program.refuse(state, .20, {"s/start": True, "s/speed": None, "s/ack": True})
+    assert refused.t == .16
+    _, out = program.step(refused, retry, {"s/start": True, "s/speed": 4., "s/ack": True})
+    assert out == dict(start=False, arm=True, since=.20, ack=True, dwell=retry == .22,
+                       pulse=True, clock_only=False)
+
+
+@pytest.mark.parametrize(("t_refused", "t_retry", "had_started"), [
+    (.0395, .04, False), (.04, .04, False), (.1995, .20, True)
+], ids=["preglitch", "same-time-corrected-start", "ack-retry"])
+def test_refuse_station_corrected_rows(t_refused, t_retry, had_started):
+    start, ack = (Behavior.sampled([0.], [False]) for _ in range(2))
+    speed = Behavior.sampled([0.], [1.])
+    edge = start & ~start.prev(False)
+    prog = step_program({"start": edge, "ack": ack & ~ack.prev(False), "speed": speed},
+                        inputs={"start": start, "ack": ack, "speed": speed},
+                        schedule="tick", refusal_observers=[edge])
+    state, _ = prog.step(prog.init(), .02, dict(start=had_started, ack=False, speed=1.))
+    state = prog.refuse(state, t_refused, dict(start=had_started, ack=had_started, speed=None))
+    _, out = prog.step(state, t_retry, dict(start=True, ack=had_started, speed=4.))
+    assert out == dict(start=not had_started, ack=had_started, speed=4.)
+
+
+def test_refuse_validation_lists_missing_columns_before_running_either_operation():
+    x = Behavior.sampled([0.], [False])
+    y = Behavior.sampled([0.], [False])
+    observed = x.prev(False)
+    prog = step_program(observed | y, inputs={"x": x, "y": y}, schedule="tick", refusal_observers=[observed])
+    state, _ = prog.step(prog.init(), 0., {"x": False, "y": False})
+    for advance in (prog.step, prog.refuse):
+        with pytest.raises(StepInputError) as missing:
+            advance(state, 1., {})
+        assert isinstance(missing.value, KeyError) and isinstance(missing.value, ValueError)
+        assert missing.value.missing == ("x", "y")
+        assert missing.value.args == ("step_program: no column for input 'x' at t=1.0; also missing 'y'",)
+        with pytest.raises(StepInputError) as single:
+            advance(state, 1., {"y": False})
+        assert single.value.args == ("step_program: no column for input 'x' at t=1.0",)
+        for t in (0., -1., float("inf"), float("nan")):
+            with pytest.raises(ValueError):
+                advance(state, t, {"x": True, "y": None})
+    _, out = prog.step(state, 1., {"x": True, "y": False})
+    assert out is False
+
+
+@pytest.mark.parametrize("times", [[0., 1.], [0., .5, 1.]], ids=["off-schedule", "on-schedule"])
+def test_refusal_observers_require_tick_schedule(times):
+    x = Behavior.sampled(times, [0.] * len(times))
+    observer = x.prev()
+    with pytest.raises(StepCompileError, match='refusal_observers requires schedule="tick"'):
+        step_program(observer, inputs={"x": x}, schedule="own", refusal_observers=[observer])
+
+
+@pytest.mark.parametrize("case", ["unreachable", "memoryless", "clock-only"])
+def test_refusal_observer_must_be_reachable_and_have_input_memory(case):
+    x = Behavior.sampled([0.], [0.])
+    observer = x.prev() if case == "unreachable" else x + 1
+    if case == "clock-only":
+        observer = Behavior.time().on([0., 1.]).prev()
+    output = x if case == "unreachable" else observer
+    with pytest.raises(StepCompileError, match=r"refusal_observers\[0\]"):
+        step_program(output, inputs={"x": x}, schedule="tick", refusal_observers=[observer])
+
+
+def test_refusals_and_admissions_reject_earlier_times():
+    x = Behavior.sampled([0.], [0.])
+    observed = x.prev()
+    prog = step_program(observed, inputs={"x": x}, schedule="tick", refusal_observers=[observed])
+    state, _ = prog.step(prog.init(), 0., {"x": 1.})
+    state = prog.refuse(state, 1., {"x": 2.})
+    state = prog.refuse(state, 3., {"x": 4.})
+    for t in (2., 3.):
+        with pytest.raises(ValueError, match="latest refused time"):
+            prog.refuse(state, t, {"x": 8.})
+    with pytest.raises(ValueError, match="latest refused time"):
+        prog.step(state, 2., {"x": 8.})
+    _, out = prog.step(state, 3., {"x": 3.})
+    assert out == 4.
+
+
+def test_many_refusals_keep_constant_state_size():
+    x = Behavior.sampled([0.], [0.])
+    observer = x.prev()
+    program = step_program(observer, inputs={"x": x}, schedule="tick", refusal_observers=[observer])
+    state, _ = program.step(program.init(), 0., {"x": 0.})
+    first = program.refuse(state, 1., {"x": 1.})
+    for t in range(1, 2001):
+        state = program.refuse(state, t, {"x": float(t)})
+    assert len(pickle.dumps(state)) <= len(pickle.dumps(first)) + 16
+    assert program.step(state, 2000., {"x": 0.})[1] == 2000.
+
+
+def test_refusal_time_is_tracked_even_without_an_observation():
+    x = Behavior.sampled([0.], [0.])
+    observer = x.prev()
+    program = step_program(observer, inputs={"x": x}, schedule="tick", refusal_observers=[observer])
+    state = program.refuse(program.init(), 2., {"x": None})
+    with pytest.raises(ValueError, match="latest refused time"):
+        program.step(state, 1., {"x": 1.})
+
+
+def test_step_input_error_round_trips_through_pickle_and_copy():
+    error = StepInputError(("x", "y"), t=1.5)
+    for restored in (pickle.loads(pickle.dumps(error)), copy(error)):
+        assert type(restored) is StepInputError
+        assert restored.missing == error.missing
+        assert restored.args == error.args
+
+
+def test_batch_steps_allow_observers_but_refuse_disallows_batch_state():
+    pytest.importorskip("torch")
+    x = Behavior.sampled([0.], [False])
+    prev = x.prev(False)
+    prog = step_program(prev, inputs={"x": x}, schedule="tick", backend="torch", refusal_observers=[prev])
+    state, out = prog.step_batch(None, 0., {"x": [True]}, row_ids=[0])
+    assert _scalar(out) is False
+    _, out = prog.step_batch(state, 1., {"x": [False]}, row_ids=[0])
+    assert _scalar(out) is True
+    with pytest.raises(TypeError, match="BatchState"):
+        prog.refuse(state, 1., {"x": [False]})
+
+
+@pytest.mark.parametrize("schedule", ["own", "tick"])
+def test_refuse_requires_observers(schedule):
+    program = step_program(Behavior.constant(1), schedule=schedule)
+    with pytest.raises(ValueError, match=r"refuse\(\) needs refusal_observers"):
+        program.refuse(program.init(), 1., {})
+
+
+def test_step_input_error_with_no_missing_names():
+    error = StepInputError((), t=0.)
+    assert error.missing == ()
+    assert error.args == ("step_program: missing inputs at t=0.0",)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import math
 import operator
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -799,7 +801,7 @@ def _k_hold(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tup
     return held, held
 
 
-def _k_scan(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tuple[_V, Any]:
+def _k_scan(node: _Node, t: float, args: List[_V], slot: Any, fire: bool, *, copy_acc: bool = False) -> Tuple[_V, Any]:
     initial = node.params.get("initial")
     if slot is _START:
         if not fire:
@@ -809,6 +811,8 @@ def _k_scan(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tup
         t_prev, acc, out = slot
         if not fire:
             return out, slot
+    if copy_acc:
+        acc = deepcopy(acc)
     acc = node.params["fn"](acc, t, _dt(t_prev, t), _bv.nan_as_missing(_host(args[0])))
     out = _ingest(acc)
     return out, (t, acc, out)
