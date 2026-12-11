@@ -14,7 +14,8 @@ Reader rules (``column_to_numpy``):
   ``to_numpy_ndarray()`` ignores validity, so the reader applies both the row
   validity and the element validity itself.
 - Variable-length ``list<T>`` columns: an object array with one entry per
-  row, a view of the child values (``None`` for a null row).
+  row. Numeric entries are views of the child values. Strings are Python
+  lists with ``None`` for null items. A null row is ``None``.
 - Columns of Arrow ``null`` type (null in every row) lose their dtype in
   Arrow. The ``retriever.dtype`` and ``retriever.shape`` field metadata give
   it back: the reader returns a fully masked array of that dtype and shape.
@@ -43,6 +44,7 @@ META_SHAPE = "retriever.shape"
 META_ENCODING = "retriever.encoding"
 
 ENCODING_JSON = "json"
+ENCODING_STRING_LIST = "string_list"
 ENCODING_STRING_TENSOR = "string_tensor"
 ENCODING_EMPTY = "empty"  # samples with a zero-size shape; Arrow has no zero-width list
 
@@ -97,6 +99,9 @@ def arrow_meta(field: Any) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[str
         raise ValueError(f"column {field.name!r}: string_tensor requires a sample shape")
     dtype = np.dtype(meta[META_DTYPE]) if META_DTYPE in meta else None
     typ = field.type
+    if encoding is None and (pa.types.is_list(typ) or pa.types.is_large_list(typ)):
+        if pa.types.is_string(typ.value_type) or pa.types.is_large_string(typ.value_type):
+            encoding = ENCODING_STRING_LIST
     if dtype is None:
         dtype = _type_dtype(typ)
     if not shape_known:
@@ -292,12 +297,17 @@ def _tensor_to_numpy(arr: Any, dtype: Any) -> Any:
 
 
 def _list_to_numpy(arr: Any) -> Any:
-    """Variable-length lists -> object array of per-row views (``None`` for null rows)."""
+    """Variable-length lists -> object array of per-row values."""
     np = np_module()
+    pa = arrow_module()
+    out = np.empty(len(arr), dtype=object)
+    item_type = arr.type.value_type
+    if pa.types.is_string(item_type) or pa.types.is_large_string(item_type):
+        out[:] = arr.to_pylist()
+        return out
     values = column_to_numpy(arr.values)          # the whole child; offsets are absolute
     offsets = arr.offsets.to_numpy(zero_copy_only=False)
     nulls = _null_mask(arr)
-    out = np.empty(len(arr), dtype=object)
     masked = np.ma.isMaskedArray(values)
     for i in range(len(arr)):
         if nulls is not None and nulls[i]:
@@ -358,8 +368,9 @@ def numpy_to_column(
     null; without it, a row whose elements are all masked is a null row.
 
     Multidimensional object-string arrays keep their sample shape in field metadata.
-    For one-dimensional object arrays, all ``str`` (or ``None``) gives a string column; arrays or
-    numeric lists give ``list<T>`` (variable length, shape ``None``).
+    For one-dimensional object arrays, all ``str`` (or ``None``) gives a string column.
+    Numeric sequences and lists of strings give variable-length ``list<T>`` columns.
+    The ``"string_list"`` encoding preserves the list type when no string items are present.
     ``encoding="json"`` stores one JSON text per row for any other values.
     Contiguous primitive input is not copied.
     """
@@ -377,7 +388,8 @@ def numpy_to_column(
         if rows_null.shape != (n,):
             raise ValueError(f"rows_null has shape {rows_null.shape}, expected ({n},)")
 
-    if allow_string_tensor and encoding != ENCODING_JSON and is_string_tensor(values, rows_null):
+    fixed_strings = allow_string_tensor and encoding not in (ENCODING_JSON, ENCODING_STRING_LIST)
+    if fixed_strings and is_string_tensor(values, rows_null):
         shape = data.shape[1:]
         width = math.prod(shape)
         if not width:
@@ -395,7 +407,7 @@ def numpy_to_column(
         )
         return arr, make_metadata(data.dtype, shape, ENCODING_STRING_TENSOR)
 
-    if encoding == ENCODING_JSON or data.dtype.kind in "OUS":
+    if encoding in (ENCODING_JSON, ENCODING_STRING_LIST) or data.dtype.kind in "OUS":
         return _object_to_column(data, mask, rows_null, encoding)
     if data.dtype.kind not in "biuf":
         raise TypeError(f"unsupported column dtype {data.dtype}")
@@ -443,6 +455,16 @@ def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[s
         texts = [None if v is None else json.dumps(v, default=_json_default) for v in items]
         return pa.array(texts, type=pa.string()), make_metadata(None, None, ENCODING_JSON)
     present = [v for v in items if v is not None]
+    string_rows = all(isinstance(v, (list, tuple)) or
+                      (isinstance(v, np.ndarray) and v.ndim == 1 and (v.dtype.kind in "OU" or not v.size))
+                      for v in present)
+    if string_rows:
+        string_items = {isinstance(item, str) for row in present for item in row if item is not None}
+        if string_items == {True} or (encoding == ENCODING_STRING_LIST and not string_items):
+            rows = [v.tolist() if isinstance(v, np.ndarray) else v for v in items]
+            return pa.array(rows, type=pa.list_(pa.string())), make_metadata(None, None, ENCODING_STRING_LIST)
+    if encoding == ENCODING_STRING_LIST:
+        raise TypeError("string_list column values must be 1-D sequences of strings or None")
     if all(isinstance(v, str) for v in present):
         return pa.array(items, type=pa.string()), make_metadata(None, None)
     if all(isinstance(v, (list, tuple, np.ndarray)) for v in present):
@@ -452,7 +474,7 @@ def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[s
             item_dtype = np.result_type(*[r.dtype for r in rows if r is not None])
             return _list_column(rows, item_dtype), make_metadata(item_dtype, None)
     raise TypeError(
-        "object column values must all be strings or 1-D numeric sequences; "
+        "object column values must all be strings, 1-D numeric sequences, or lists of strings; "
         "pass encoding='json' to store other Python values as JSON text"
     )
 

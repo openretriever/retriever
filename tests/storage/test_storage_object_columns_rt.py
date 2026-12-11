@@ -22,13 +22,9 @@ def test_nested_string_lists_keep_partial_and_missing_rows(backend):
     if backend == "arrow":
         pytest.importorskip("pyarrow")
     rows = [["a", None], [None, None], ["c", "d"]]
-    if backend == "arrow":
-        with pytest.raises(TypeError):
-            Storage.from_pylists([0, 1, 2], {"x": rows}, backend=backend)
-    else:
-        col = Storage.from_pylists([0, 1, 2], {"x": rows}, backend=backend)["x"]
-        assert col.tolist() == rows
-        np.testing.assert_array_equal(col.row_mask(), [False, False, False])
+    col = Storage.from_pylists([0, 1, 2], {"x": rows}, backend=backend)["x"]
+    assert col.tolist() == rows
+    np.testing.assert_array_equal(col.row_mask(), [False, False, False])
 
 
 @pytest.mark.parametrize("bad", [b"raw-id", bytearray(b"raw-id"), 7, 1.5, ["nested"]])

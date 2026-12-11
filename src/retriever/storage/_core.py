@@ -363,7 +363,7 @@ class Column:
         return self._encode_arrow()[0]
 
     def _encode_arrow(self) -> Any:
-        # Row views retain their parent schema even when the visible cells are all text.
+        # Row views retain fixed object shapes and encodings from their parent.
         fixed_object = self.shape is not None and self.dtype == np_module().dtype(object)
         return _arrow.numpy_to_column(self.numpy(), encoding=self.encoding, allow_string_tensor=fixed_object)
 

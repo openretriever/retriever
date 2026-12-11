@@ -8,6 +8,11 @@ under "Changed" or "Breaking changes".
 ### Added
 
 - Include operation parameters in `StreamNode.params` when exporting a stream graph.
+- Arrow storage supports native `list<string>` columns from one-dimensional
+  object arrays of list, tuple, or one-dimensional NumPy rows with at least one
+  string item. Empty lists, null rows, and null items are supported. Tuple rows
+  read back as lists. The Arrow type survives re-encoding when all visible
+  rows are empty or null.
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:
