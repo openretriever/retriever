@@ -233,11 +233,17 @@ def test_graph_params_compare_scalar_and_array_nans():
         assert result == graph({"out": Behavior.constant(independent)})
 
 
-def test_graph_node_params_survive_pickle_and_deepcopy():
+@pytest.mark.parametrize("value", [
+    np.array([1., np.nan]),
+    np.float32(np.nan),
+    [float("nan")],
+    {"nested": ([np.float32(np.nan)], {"value": float("nan")})},
+], ids=["array", "float32", "list", "nested"])
+def test_graph_node_params_survive_pickle_and_deepcopy(value):
     import copy
     import pickle
 
-    node = graph({"out": Behavior.constant(np.array([1., np.nan]))}).nodes[0]
+    node = graph({"out": Behavior.constant(value)}).nodes[0]
     for cloned in (pickle.loads(pickle.dumps(node)), copy.deepcopy(node)):
         assert cloned == node
         assert cloned.params["value"] is not node.params["value"]

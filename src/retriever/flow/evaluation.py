@@ -48,24 +48,28 @@ class _NodeParams(Mapping[str, Any]):
         if self.keys() != other.keys():
             return False
         np = np_or_none()
-        for key in self:
-            left, right = self[key], other[key]
-            if left is right:
-                continue
-            try:
-                if np is not None and (isinstance(left, np.ndarray) or isinstance(right, np.ndarray)):
-                    equal = (isinstance(left, np.ndarray) and isinstance(right, np.ndarray)
-                             and left.dtype == right.dtype and left.shape == right.shape
-                             and np.array_equal(left, right, equal_nan=left.dtype.kind == "f"))
-                elif isinstance(left, float) and isinstance(right, float) and isnan(left):
-                    equal = isnan(right)
-                else:
-                    equal = bool(left == right)
-            except Exception:
-                return False
-            if not equal:
-                return False
+        try:
+            return all(_param_equal(self[key], other[key], np) for key in self)
+        except Exception:
+            return False
+
+
+def _param_equal(left: Any, right: Any, np: Any) -> bool:
+    if left is right:
         return True
+    if np is not None and (isinstance(left, np.ndarray) or isinstance(right, np.ndarray)):
+        return (isinstance(left, np.ndarray) and isinstance(right, np.ndarray)
+                and left.dtype == right.dtype and left.shape == right.shape
+                and np.array_equal(left, right, equal_nan=left.dtype.kind == "f"))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_param_equal(left[key], right[key], np) for key in left)
+    if ((isinstance(left, list) and isinstance(right, list))
+            or (isinstance(left, tuple) and isinstance(right, tuple))):
+        return len(left) == len(right) and all(_param_equal(a, b, np) for a, b in zip(left, right))
+    float_types = (float,) if np is None else (float, np.floating)
+    if isinstance(left, float_types) and isinstance(right, float_types) and isnan(left):
+        return isnan(right)
+    return bool(left == right)
 
 
 class StreamNode(NamedTuple):
