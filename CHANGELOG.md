@@ -7,6 +7,9 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
+- Arrow storage supports native `list<string>` columns from one-dimensional
+  object arrays of string lists, including empty lists, null rows, and null items.
+
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:

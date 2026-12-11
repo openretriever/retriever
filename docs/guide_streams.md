@@ -649,4 +649,12 @@ sources(rule)   # ("temp",): columns read through operators and apply()
 - Backends: `"arrow"` (memory-mapped IPC files and zero-copy cross-process sharing; needs `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"` (in-memory arrays and `.npz` files), and `"python"` (Python lists; needs neither numpy nor pyarrow).
 - `sources(stream)` walks `StreamExpr` operands and parameter streams (such as `hold`) and returns the source column names read by the expression in first-seen order.
 
+#### Variable-length string lists
+
+Pass a one-dimensional object array with one list per row to `Storage.from_numpy()`
+or `numpy_to_column()`. With at least one string item, Arrow saves the column as
+`list<string>` and reads it back as an object array of Python lists. A `None`
+row, an empty list, and a list containing `None` remain distinct. Use
+`numpy_to_column(..., encoding="json")` for lists with mixed item types.
+
 For lineage (FRP behaviors and events, stepper semantics), see [Concepts and Lineage](concepts_lineage.md).
