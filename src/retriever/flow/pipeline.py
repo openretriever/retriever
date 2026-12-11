@@ -359,7 +359,9 @@ class Pipeline:
         Args:
             now: Optional wall-clock timestamp to associate with this step.
             dt: Optional logical time delta (seconds) to advance an internal clock.
-            honor_rates: Run periodic flows only when their own clock ticks.
+            honor_rates: A manual step that crosses one or more ticks of a periodic
+                flow runs that flow once at the supplied time. Use `run_logical()`
+                to execute every tick.
             record: Start recording to a path or RecordConfig. Later calls continue
                 the recording until `close_stepper()` saves it.
 
