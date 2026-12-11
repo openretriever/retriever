@@ -5,9 +5,10 @@ under "Changed" or "Breaking changes".
 
 ## [Unreleased]
 
+## [0.2.0] — Unreleased
+
 ### Added
 
-- Include operation parameters in `StreamNode.params` when exporting a stream graph.
 - Arrow storage supports native `list<string>` columns from one-dimensional
   object arrays of list, tuple, or one-dimensional NumPy rows with at least one
   string item. Empty lists, null rows, and null items are supported. Tuple rows
@@ -25,7 +26,6 @@ under "Changed" or "Breaking changes".
 - Record simulator and controller ticks as an Arrow recorded run with
   `RowRecorder` or Pipeline `record=`. `Pipeline.run_logical(..., stop=...)`
   can end the run after a result satisfies the stop condition.
-
 - Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for
   updating selected observers on refused rows. The rule was derived from one
   benchmark corpus of 158 traces. Observers require `schedule="tick"` and
@@ -34,7 +34,6 @@ under "Changed" or "Breaking changes".
   declared observer count the retried row again. `StepInputError` reports
   every missing required key and can be caught as either `KeyError` or
   `ValueError`.
-
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:
@@ -54,46 +53,42 @@ under "Changed" or "Breaking changes".
   - `retriever.sim.clock`: `Reference`, `rate_ticks(*, period=...)`, `elapsed(..., *, hz=...)`, `reference(..., *, after=..., hz=...)`, `previous_sample`, `frozen_after_reset(..., *, hz=...)`, and `Binding.clock(*, period=...)` using explicit keyword-only `period=` (seconds) and `hz=` (ticks/s).
   - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
   - `Binding.from_storage()` accepts `paths=` to select and rename columns, `extra_series=` to add series, and `sep=` to set the path separator.
-- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode` with `kind`, and `StreamEdge` with `role`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
+- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode` with `kind` and read-only `params`, and `StreamEdge` with `role`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
+  The report includes the first `(t, actual, expected)` mismatch per output
+  and indicates compile, step, and tick refusals. Tied times count once, and
+  invalid compiler options raise.
   With `inputs=None`, `step_program()` also infers sparse and unavailable
   Binding inputs. Reading an unavailable leaf still raises `InputNotAvailable`.
-
 - `Pipeline.run_logical(until, *, start=0.0)` runs the pipeline in logical
   time and returns a list of `StepResult` objects, one per tick of the
   combined Rate clocks in `[start, until)`. It raises `ValueError` if
   either bound is non-finite or the pipeline has no Rate clock.
 - `Pipeline.step()` and `PipelineStepper.step()` accept the keyword
   `honor_rates=False`. Set it to `True` to run periodic flows only when
-  their own clocks tick.
-
-### Fixed
-
-- Simulator `reference()` and `previous_sample()` track live ticks even when
-  the binding contains only schema rows. With a gap-free tick grid,
-  `frozen_after_reset(..., hz=...)` freezes at the last eligible live tick.
-  The combination `kept=...` and `hz=...` is offline-only.
+  their own clocks tick (closes #4).
+- `Prev(initial=...)` adds a previous-tick feedback edge. Same-tick cycles
+  warn by default and can be rejected with `Pipeline(cycles="strict")`.
+  The IR also exposes clock algebra for combining periodic tick grids.
+- Opt-in lossless MCAP recording through `RecordConfig(mcap_lossless=True)`.
+- Add a live simulator tutorial and six tested stream recipes.
+- `Latest(max_age=...)` optionally expires a sample in seconds.
 
 ### Changed
 
-- `RecordConfig.format` now chooses the primary artifact's format.
+- `RecordConfig.format` now chooses the primary artifact's format. Paths ending in `.recorded-run` always select the Arrow recorded-run format.
 
-- `EventStream.fold(initial, fn)` raises `ValueError` when sampling reaches a decreasing event timestamp. Earlier samples fold only the leading events with `ts <= t`. Unknown (missing) event sequences now raise `ValueError` (previously `TypeError`). During forward sampling of a growing log, `fold` calls `fn(acc, value)` exactly once per event. It records a `"fold"` stream expression that the NumPy backend of `step_program()` can compile. The six numeric reducers supported by the Torch backend use `fold`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`.
+- During forward sampling of a growing log, `EventStream.fold(initial, fn)`
+  calls `fn(acc, value)` once per event. Its recorded expression compiles on
+  NumPy. Torch supports six numeric reducers. `EventStream.fold_timed(initial,
+  fn)` calls `fn(acc, t, value)`.
 
 - Eager `Behavior` indexing follows NumPy for tuple keys containing `None`,
   integer arrays, or lists of integers, and for the empty tuple. Previously,
   a tuple containing `None` gave a missing sample, and the other cases
   raised `IndexError`.
 
-- Breaking: use `EventStream.events()` to read events and `Behavior.at(t)` to sample a value. The alternate accessors have been removed.
-
 - **Missing values and `NaN` handling**: a missing scalar is `None` and missing array elements are masked in `numpy.ma.MaskedArray`. Built-in `Behavior` operators, `Behavior.apply()`, and `Behavior.scan()` treat `NaN` scalars as `None` and `NaN` array elements as masked (`Behavior.map()`, `EventStream.map()`, `EventStream.fold()`, and `EventStream.fold_timed()` pass raw values unchanged, including `NaN`).
 
-- **Causal sync reads**: runtime samples at an explicit time see only events stamped up to that time. Future-only histories give no signal. In-process trigger arrivals for causal adapters wait until their timestamps are visible. Ordinary `Latest()` steps keep their existing arrival policy. `Prev` keeps its strict cutoff and initial value.
-- `Latest(max_age=...)` optionally expires a sample in seconds. The default has no age limit.
-- `Exact` matches only the newest event within its past tolerance. With an explicit read time, `Linear` now holds the newest visible sample. `Hold` drops cached values from a later time after a rewind, open-ended `Events` excludes future events, and `Chunking` raises `IndexError` when no chunk is visible.
-- A direct `Exact` call with an explicit read time raises `IndexError` when
-  no event is visible. It raises `FlowError` when the newest visible event
-  falls outside the tolerance.
 - `Window` still defaults to `agg="last"` and falls back to the newest visible value when no event is in its window. In-process reset now clears adapter state along with the buffers.
 - Runtime transforms cache the optional tracing provider lookup.
 
@@ -104,21 +99,45 @@ under "Changed" or "Breaking changes".
   branches at each time, so an error in the unchosen branch propagates.
   Previously, it sampled only the chosen branch.
 
-- `StepParity.first_mismatch` maps each output name to `(t, actual, expected)`.
-  `StepParity` has a trailing `refused` field for compile, step, and tick
-  refusals. `step_parity()` compares tied times once and lets invalid compiler
-  options raise.
-
 - **`Behavior` equality, hashing, truthiness, and iteration**: `Behavior` no longer uses dataclass field equality. `==`, `!=`, `<`, `<=`, `>`, and `>=` now return a `Behavior` (or an `EventStream` when combined with an `EventStream`) instead of a `bool`. `Behavior` hashes by object identity, while `bool(b)` and `iter(b)` raise `TypeError`. Existing list searches (`b in items`, `items.index(b)`, `items.remove(b)`) raise `TypeError` when comparing unequal `Behavior` instances; use a `dict`, a `set`, or `any(x is b for x in items)`. `Behavior(fn)`, `.at(t)`, and `.sample(t)` are unchanged.
 - **Lazy `EventStream` truthiness and `TimedBuffer` operators**: `bool(stream)` raises `TypeError` on a lazy `EventStream` (so `if b == stream:` fails loudly instead of silently taking the branch); check `stream.events()` (`TimedBuffer`) instead. `TimedBuffer` keeps plain Python `list` operators and truthiness (`bool(buf)`) except when paired with a `Behavior` or lazy `EventStream`.
 
-### Removed
+- Replace `EventStream.stream()` with `EventStream.events()` and
+  `Behavior.at_time(t)` with `Behavior.at(t)`.
+- `EventStream.fold()` raises `ValueError` when sampling reaches a decreasing
+  event timestamp or the event sequence is missing. Earlier samples fold
+  only the leading events with timestamps at or before the sample time.
+
+- **Causal sync reads**: runtime samples at an explicit time see only events stamped up to that time. Future-only histories give no signal. In-process trigger arrivals for causal adapters wait until their timestamps are visible. Ordinary `Latest()` steps keep their existing arrival policy. `Prev` keeps its strict cutoff and initial value.
+- `Exact` matches only the newest event within its past tolerance. With an explicit read time, `Linear` now holds the newest visible sample. `Hold` drops cached values from a later time after a rewind, open-ended `Events` excludes future events, and `Chunking` raises `IndexError` when no chunk is visible.
+- A direct `Exact` call with an explicit read time raises `IndexError` when
+  no event is visible. It raises `FlowError` when the newest visible event
+  falls outside the tolerance.
 
 - Remove the unused `retriever.flow.functional`, `retriever.ir.resources`,
   and `retriever.ir.temporal` modules. Resource labels for placement are
   planned again; see "Deferred features (TODO)" in `docs/architecture.md`.
 - Move `retriever.rt.backend.dora.benchmarks` out of the package to
   `scripts/benchmarks/dora_benchmarks.py`.
+
+### Fixed
+
+- Simulator `reference()` and `previous_sample()` track live ticks even when
+  the binding contains only schema rows. With a gap-free tick grid,
+  `frozen_after_reset(..., hz=...)` freezes at the last eligible live tick.
+  The combination `kept=...` and `hz=...` is offline-only.
+- SimFlow accepts manual wall-clock stepping and accounts for epoch-scale
+  floating-point precision when comparing logical intervals.
+- Reject occupied `.recorded-run` targets before stepping and preserve their
+  contents.
+- Refusing a row requires declared observers. `StepInputError` accepts an
+  empty list of missing names.
+- Stream graphs compare NaN parameters consistently. Stream nodes support
+  pickle and deep copy.
+- Preserve array shapes for empty values replayed from MCAP, and reject
+  non-finite timestamps consistently across synchronization backends.
+
+**Known limitations.** The schedulers still reject `AdaptiveRate`, `EventClock`, and `TimelineClock` (#5, deferred).
 
 ## [0.1.0] — 2026-12-06
 
