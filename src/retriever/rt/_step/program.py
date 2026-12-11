@@ -850,9 +850,11 @@ class StepProgram:
         """Observe a refused row without publishing outputs or moving the admitted clock.
 
         Declare at least one refusal observer when compiling the program.
-        Each declared memory observer with an input leaf applies its ordinary step rule
-        to the supplied values, including missing values. Refusal times must strictly
-        increase and follow the last admitted time. A corrected step at the latest refusal
+        From the same incoming state, one refusal gives the same observer state as an
+        ordinary step on that row, including missing values. Each consecutive refusal
+        re-evaluates non-observer dependencies from the last admitted state.
+        Refusal times must strictly increase and follow the last admitted time.
+        A corrected step at the latest refusal
         time uses the observer state from the refused row as prior state. Batch refusal is
         unsupported.
         """
@@ -996,7 +998,7 @@ class StepProgram:
                 raise ValueError(f"step_program: t={t!r} must {rule} the latest refused time {latest_refused!r}")
             previous_slots = previous_slots[:-1]
         inputs = self._step_inputs(t, columns, refusing=refusing)
-        slots = list(previous_slots)
+        slots = list(previous_slots)  # Evaluate into a separate slot container.
         values: List[Any] = [None] * len(self._nodes)
         tensor = self._torch
         device = None
@@ -1041,7 +1043,7 @@ class StepProgram:
         fired: Dict[int, bool] = {}
         tick_mode = self._schedule_mode == "tick"
         prev = -math.inf if math.isnan(state.t) else state.t
-        if not tick_mode and not refusing:
+        if not tick_mode:
             self._check_skipped(prev, t, fires)
         for node in self._nodes:
             i = node.index
@@ -1115,15 +1117,6 @@ class StepProgram:
             if op == "fold":
                 slot = slots[node.slot]
                 initial = node.params["initial"]
-                if refusing and i not in observed:
-                    if tensor is None:
-                        acc = initial if slot is _START else slot if args else slot[0]
-                        values[i] = _fold_output(acc)
-                    else:
-                        acc = tensor.fold_value(initial, device) if slot is _START else (
-                            (slot[1], None) if args else slot[1])
-                        values[i] = tensor.fold_output(tensor.move_fold_value(acc, device))
-                    continue
                 if args:
                     if tensor is None:
                         acc = initial if slot is _START else slot
@@ -1144,17 +1137,12 @@ class StepProgram:
                 continue
             if op == _FROZEN:
                 slot = slots[node.slot]
-                if refusing and i not in observed:
-                    if tensor is None:
-                        v = _ingest(None) if slot is _START else slot[1]
-                    else:
-                        _, v = tensor.frozen_after(args[0], None if slot is _START else slot, update=False)
-                elif tensor is None:
+                if tensor is None:
                     v, slots[node.slot] = _frozen_after(node, t, args[0], slot,
-                                                        None if tick_mode or refusing else self._frozen_sources[i])
+                                                        None if tick_mode else self._frozen_sources[i])
                 else:
                     cutoff = node.params["origin"] + node.params["T"]
-                    if not tick_mode and not refusing and prev <= cutoff < t:
+                    if not tick_mode and prev <= cutoff < t:
                         _check_frozen_sources(node, prev, cutoff, self._frozen_sources[i])
                     slots[node.slot], v = tensor.frozen_after(
                         args[0], None if slot is _START else slot, update=t <= cutoff)
@@ -1162,9 +1150,7 @@ class StepProgram:
                 continue
             g = node.group
             assert g is not None  # compile gives every fold node (a slot, not frozen) a group
-            if refusing:
-                fire = i in observed
-            elif g in fired:
+            if g in fired:
                 fire = fired[g]
             elif fires is not None and g in fires:
                 fire = fired[g] = bool(fires[g])

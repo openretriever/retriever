@@ -9,7 +9,7 @@ import pytest
 from retriever import Behavior
 from retriever.rt.step import Masked, StepCompileError, StepInputError, step_program
 from retriever.sim import Binding
-from retriever.sim.clock import frozen_after_reset
+from retriever.sim.clock import frozen_after_reset, window_start
 
 
 def _scalar(value):
@@ -40,14 +40,64 @@ def test_refused_missing_sample_ends_hold(backend):
         assert _scalar(actual["latched"]) is True
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_refuse_evaluates_clock_only_pulse(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    x = Behavior.sampled([0.], [False])
+    y = Behavior.sampled([0.], [False]).on(x)
+    clock = Behavior.time().on(x)
+    pulse = ((clock >= 1.) & (clock < 2.)).held_for(0.)
+    gate = (x | y) & ~pulse
+    hold, elapsed = gate.held_for(1.), gate.accumulated_when()
+    prog = step_program(dict(hold=hold, elapsed=elapsed), inputs={"x": x, "y": y},
+                        schedule="tick", backend=backend, refusal_observers=[hold, elapsed])
+    state, _ = prog.step(prog.init(), 0., {"x": False, "y": False})
+    missing = {"x": True, "y": None}
+    ordinary, _ = prog.step(state, 1., missing)
+    refused = prog.refuse(state, 1., missing)
+    assert refused.slots[0] is state.slots[0]  # pulse
+    assert ordinary.slots[0] is not state.slots[0]
+    for x_next, duration in ((True, 1.), (False, 0.)):
+        row = {"x": x_next, "y": False}
+        for incoming in (ordinary, refused):
+            _, out = prog.step(incoming, 2., row)
+            assert {name: _scalar(value) for name, value in out.items()} == {
+                "hold": False, "elapsed": duration,
+            }
+
+
+@pytest.mark.parametrize("consecutive", [False, True], ids=["single", "consecutive"])
+def test_refuse_evaluates_window_reset_from_admitted_state(consecutive):
+    x = Behavior.sampled([0.], [False])
+    reset = window_start(x, ticks=[1., 3.])
+    latch = x.latch(reset)
+    prog = step_program(latch, inputs={"x": x}, schedule="tick", refusal_observers=[latch])
+    admitted, _ = prog.step(prog.init(), 0., {"x": True})
+    admitted, _ = prog.step(admitted, .5, {"x": False})
+    incoming = prog.refuse(admitted, 2., {"x": True}) if consecutive else admitted
+    t = 2.5 if consecutive else 2.
+    missing = {"x": None}
+    ordinary, out = prog.step(incoming, t, missing)
+    assert out is False
+    refused = prog.refuse(incoming, t, missing)
+    assert refused.slots[0] is admitted.slots[0]  # window scan
+    assert ordinary.slots[0] is not admitted.slots[0]
+    for state in (ordinary, refused):
+        assert prog.step(state, 4., {"x": False})[1] is False
+
+
 @pytest.mark.parametrize("seed", range(8))
 def test_refused_missing_rows_match_ordinary_observer_steps(seed):
     rng = Random(seed)
     x = Behavior.sampled([0.], [True])
     reset = Behavior.sampled([0.], [False]).on(x)
+    clock = Behavior.time().on(x)
+    pulse = ((clock >= .1) & (clock < .4)).held_for(0.)
     outputs = dict(
         held=x.held_for(.03, eps=1e-9),
         duration=x.held_time(),
+        pulse_gated_time=((x | reset) & ~pulse).accumulated_when(),
         latched=x.latch(reset),
         edge=x & ~x.prev(False),
         rising_count=x.rising().fold(0, operator.add),

@@ -214,8 +214,10 @@ when observation state must follow a refused row. Pass the row to
 Each observer must be reachable from an output and contain
 a memory node with an input leaf. Supply every required column key and a finite
 time strictly later than both the last admitted time and the latest refusal.
-Each declared input-backed memory observer applies its ordinary step rule to
-the supplied values, including missing values. Other memory keeps its state.
+From the same incoming state, one refusal gives the same observer state as an
+ordinary step on that row, including missing values. Each consecutive refusal
+re-evaluates non-observer dependencies from the last admitted state.
+Only observer slots and the refusal timestamp are saved.
 Batch refusal is unsupported.
 `refuse` emits no outputs and leaves `state.t` at the last admitted time.
 

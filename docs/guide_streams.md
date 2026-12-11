@@ -607,6 +607,9 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 `step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. The [step-program API](API.md#8-per-step-stream-evaluation-retrieverrtstep) lists the exports from `retriever.rt.step` and the row-ID rules for live batches.
 
+With [refusal observers](guide_sim.md#refused-rows), each consecutive refusal
+re-evaluates non-observer dependencies from the last admitted state.
+
 ```python
 from retriever import Behavior
 from retriever.rt.step import step_program
