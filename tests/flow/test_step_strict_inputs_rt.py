@@ -311,3 +311,13 @@ def test_ndarray_admission_checks_shape_and_dtype_without_repacking(monkeypatch)
         assert admit_input(column, dtype, (), 3, None)[1].startswith("expected batch shape")
         assert admit_input(invalid_type, dtype, (), 2, None)[1].startswith("expected real")
     assert len(checked) == 1 and checked[0] is column
+
+
+def test_batch_keeps_exact_integers_when_row_dtypes_mix_signs():
+    x = Behavior.sampled([0.0], [0])
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    values = [-1, np.uint64(2**64 - 1)]
+    expected = [program.step(program.init(), 0.0, {"x": value})[1] for value in values]
+    _, out = program.step_batch(None, 0.0, {"x": values}, row_ids=[0, 1])
+    assert out.known.tolist() == [True, True]
+    assert out.data.tolist() == [-1, 2**64 - 1] == expected

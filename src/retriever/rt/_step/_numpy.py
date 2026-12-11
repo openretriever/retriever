@@ -579,14 +579,21 @@ def _batch_first_ticks(rows: list[tuple], dtype: Any) -> tuple:
     return unknown, known, first_false
 
 
-def _batch_output(rows: list[_V], stream: Any) -> Masked:
+def _batch_output(rows: list[_V], stream: Any, *, exact_integers: bool = False) -> Masked:
     np = _np()
     rows = [_compact(row) for row in rows]
     present = next((row for row in rows if row.p), None)
     shape = (stream.shape or ()) if present is None else present.d.shape
     if any(row.p and row.d.shape != shape for row in rows):
         raise ValueError("step_batch: each output needs the same sample shape across rows")
-    dtype = stream.dtype if present is None else np.result_type(*(row.d.dtype for row in rows if row.p))
+    if present is None:
+        dtype = stream.dtype
+    else:
+        dtypes = tuple(row.d.dtype for row in rows if row.p)
+        dtype = np.result_type(*dtypes)
+        if exact_integers and dtype.kind == "f" and all(dt.kind in "iu" for dt in dtypes):
+            # Signed and unsigned rows can otherwise promote to a lossy float.
+            dtype = object
     data = np.zeros((len(rows), *shape), dtype=dtype)
     known = np.zeros(data.shape, dtype=bool)
     for i, row in enumerate(rows):

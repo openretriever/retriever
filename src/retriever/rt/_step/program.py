@@ -964,7 +964,8 @@ class StepProgram:
             samples = [row[record.slot] for row in rows]
             dtype = self._nodes[record.node].stream.dtype
             slots.append(_numpy._batch_first_ticks(samples, dtype))
-        out = [_numpy._batch_output([row[i] for row in outputs], self._nodes[index].stream)
+        out = [_numpy._batch_output([row[i] for row in outputs], self._nodes[index].stream,
+                                    exact_integers=self._strict_inputs)
                for i, index in enumerate(self._out_index)]
         return BatchState(StepState(t, tuple(slots)), ids), self._format_outputs(out)
 
