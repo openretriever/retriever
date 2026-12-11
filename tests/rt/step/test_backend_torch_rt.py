@@ -1104,8 +1104,20 @@ def test_step_parity_accepts_torch_backend_and_device(tensor_device):
     assert actual == host and actual.status == "match" and actual.compared == 3
 
 
-def test_torch_first_ticks_match_eager_per_row_histories(tensor_device):
-    torch, device = tensor_device
+@pytest.fixture(params=["numpy", "cpu", "cuda"])
+def record_backend(request):
+    if request.param == "numpy":
+        return "numpy", None, np.asarray, np.asarray, nullcontext
+    torch = pytest.importorskip("torch")
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    device = torch.device(request.param)
+    return ("torch", device, lambda value: torch.as_tensor(value, device=device),
+            lambda value: value.cpu().numpy(), lambda: detect_cuda_sync(torch, device))
+
+
+def test_first_ticks_match_eager_per_row_histories(record_backend):
+    backend, device, asarray, to_host, sync = record_backend
     rng = np.random.default_rng(241)
     times = 1000.125 + np.cumsum(rng.integers(1, 20, size=12)) / 32
     orders = [[0, 1, 2, 3], [3, 1, 0, 2], [4, 3, 0], [0, 3, 2], [0, 2, 4], [],
@@ -1124,29 +1136,29 @@ def test_torch_first_ticks_match_eager_per_row_histories(tensor_device):
         }
 
     outputs, sources = graph_for(times, data[:, 0], known[:, 0], numeric[:, 0])
-    program = step_program(outputs, sources, backend="torch", schedule="tick", device=device, record_first=True)
+    program = step_program(outputs, sources, backend=backend, schedule="tick", device=device, record_first=True)
     state = None
     histories = {}
     for i, (t, ids) in enumerate(zip(times, orders)):
         histories = {row: [*histories.get(row, []), i] for row in ids}
         columns = {
-            name: Masked(torch.as_tensor(data[i, ids, j], device=device),
-                         torch.as_tensor(known[i, ids, j], device=device))
+            name: Masked(asarray(data[i, ids, j]),
+                         asarray(known[i, ids, j]))
             for j, name in enumerate(("a", "b"))
         }
-        columns["number"] = torch.as_tensor(numeric[i, ids], device=device)
-        with detect_cuda_sync(torch, device):
+        columns["number"] = asarray(numeric[i, ids])
+        with sync():
             state, actual = program.step_batch(state, t, columns, row_ids=ids)
             records = program.first_ticks(state)
         assert state.row_ids == tuple(ids)
         for key, rec in records.items():
             assert isinstance(rec, FirstTicks)
-            assert rec.first_unknown.dtype == torch.float64 and rec.known_now.dtype == torch.bool
-            assert all(part.shape == (len(ids),) and part.device == device for part in rec if part is not None)
+            assert to_host(rec.first_unknown).dtype == np.float64 and to_host(rec.known_now).dtype == np.bool_
+            assert all(part.shape == (len(ids),) and (device is None or part.device == device) for part in rec if part is not None)
             if rec.first_false is not None:
-                assert rec.first_false.dtype == torch.float64
+                assert to_host(rec.first_false).dtype == np.float64
         for name in outputs:
-            np.testing.assert_array_equal(records[name].known_now.cpu(), actual[name].known.cpu())
+            np.testing.assert_array_equal(to_host(records[name].known_now), to_host(actual[name].known))
         assert records["number"].first_false is None
         for pos, row in enumerate(ids):
             history = histories[row]
@@ -1166,8 +1178,8 @@ def test_torch_first_ticks_match_eager_per_row_histories(tensor_device):
                     np.testing.assert_equal(rec.first_false[pos].item(), first_false)
 
 
-def test_torch_record_keys_cover_aliases_and_dependency_positions(tensor_device):
-    torch, device = tensor_device
+def test_record_keys_cover_aliases_and_dependency_positions(record_backend):
+    backend, device, asarray, _, _ = record_backend
     times = [1.0, 2.0]
     a = Behavior.sampled(times, [True, False])
     b = Behavior.sampled(times, [False, True])
@@ -1180,7 +1192,7 @@ def test_torch_record_keys_cover_aliases_and_dependency_positions(tensor_device)
         "events": edges.fold(0, operator.add),
         "unrelated": a,
     }
-    opts = dict(inputs={"a": a, "b": b}, backend="torch", schedule="tick", device=device, record_first=True)
+    opts = dict(inputs={"a": a, "b": b}, backend=backend, schedule="tick", device=device, record_first=True)
     first = step_program(selected, **opts)
     keys = first.node_keys()
     assert keys == step_program(selected, **opts).node_keys()
@@ -1198,20 +1210,20 @@ def test_torch_record_keys_cover_aliases_and_dependency_positions(tensor_device)
         "goal/and.1/not.0": ("watch/on.0",),
         "goal/and.1/not.0/held_for.0": ("watch/on.0/held_for.0",),
     }
-    state, _ = by_alias.step_batch(None, 1, {"a": torch.tensor([True], device=device),
-                                           "b": torch.tensor([False], device=device)}, row_ids=["row"])
+    state, _ = by_alias.step_batch(None, 1, {"a": asarray([True]),
+                                           "b": asarray([False])}, row_ids=["row"])
     assert by_alias.first_ticks(state).keys() == by_alias.node_keys().keys()
 
     named = step_program({**selected, "stable": shared}, **opts).node_keys()
     assert named["stable"] == ("goal/and.1/not.0", "watch/on.0")
 
 
-def test_torch_first_ticks_excludes_array_fold(tensor_device):
-    torch, device = tensor_device
+def test_first_ticks_excludes_array_fold(record_backend):
+    backend, device, asarray, _, _ = record_backend
     signal = Behavior.sampled([0.0, 1.0], [False, True])
     folded = signal.rising().fold(np.zeros(3), operator.add)
     outputs = {"goal": (folded > 0).all()}
-    options = dict(inputs={"signal": signal}, backend="torch", schedule="tick", device=device)
+    options = dict(inputs={"signal": signal}, backend=backend, schedule="tick", device=device)
     fold_key = "goal/all.0/gt.0"
 
     with pytest.raises(StepCompileError, match=rf"record_first at {fold_key} requires a scalar sample"):
@@ -1221,17 +1233,17 @@ def test_torch_first_ticks_excludes_array_fold(tensor_device):
     assert fold_key not in program.node_keys()
     state = None
     for t, value in enumerate([False, True]):
-        state, _ = program.step_batch(state, t, {"signal": torch.tensor([value], device=device)}, row_ids=[0])
+        state, _ = program.step_batch(state, t, {"signal": asarray([value])}, row_ids=[0])
         records = program.first_ticks(state)
         assert fold_key not in records
         assert records["goal"].first_false.item() == 0.0
         assert records["goal"].known_now.item()
 
 
-def test_torch_first_ticks_records_scalar_fold(tensor_device):
-    _, device = tensor_device
+def test_first_ticks_records_scalar_fold(record_backend):
+    backend, device, _, to_host, _ = record_backend
     folded = event_stream([(1.0, 2.0), (2.0, np.nan)]).fold(0.0, operator.add)
-    program = step_program({"folded": folded}, backend="torch", schedule="tick", device=device, record_first=True)
+    program = step_program({"folded": folded}, backend=backend, schedule="tick", device=device, record_first=True)
     assert program.node_keys() == {"folded": ()}
 
     state = None
@@ -1239,15 +1251,15 @@ def test_torch_first_ticks_records_scalar_fold(tensor_device):
         state, _ = program.step_batch(state, t, {}, row_ids=[0, 1])
         record = program.first_ticks(state)["folded"]
         assert record.first_false is None
-        np.testing.assert_array_equal(record.first_unknown.cpu(), [expected_unknown, expected_unknown])
+        np.testing.assert_array_equal(to_host(record.first_unknown), [expected_unknown, expected_unknown])
         assert record.known_now.tolist() == [t < 2.0, t < 2.0]
 
 
-def test_torch_first_ticks_flags_vector_selections_and_leaves_disabled_state_unchanged(tensor_device):
-    torch, device = tensor_device
+def test_first_ticks_flags_vector_selections_and_leaves_disabled_state_unchanged(record_backend):
+    backend, device, asarray, _, _ = record_backend
     x = Behavior.sampled([1.0], [[True, False]])
     outputs = {"vector": x, "scalar": x.any(), "scalar_num": x.norm()}
-    opts = dict(backend="torch", schedule="tick", inputs={"x": x}, device=device)
+    opts = dict(backend=backend, schedule="tick", inputs={"x": x}, device=device)
     disabled = step_program(outputs, **opts)
     active = step_program(outputs, **opts, record_first=True)
     scalar_only = step_program(outputs, **opts, record_first=["scalar"])
@@ -1255,7 +1267,7 @@ def test_torch_first_ticks_flags_vector_selections_and_leaves_disabled_state_unc
     assert active.node_keys() == {"scalar": (), "scalar_num": ()}
     assert scalar_only.node_keys() == {"scalar": ()}
     assert len(disabled.init().slots) == 0 and len(active.init().slots) == 2
-    columns = {"x": torch.tensor([[True, False]], device=device)}
+    columns = {"x": asarray([[True, False]])}
     state, _ = disabled.step_batch(None, 1, columns, row_ids=[0])
     assert state.step.slots == () and disabled.first_ticks(state) == {}
     with pytest.raises(TypeError, match="BatchState"):
@@ -1270,10 +1282,41 @@ def test_torch_first_ticks_flags_vector_selections_and_leaves_disabled_state_unc
             step_program({name: x}, **opts, record_first=True)
 
 
-@pytest.mark.parametrize("backend,schedule", [("numpy", "tick"), ("torch", "own")])
-def test_first_ticks_require_torch_tick_mode(backend, schedule):
-    with pytest.raises(StepCompileError, match='record_first requires backend="torch" and schedule="tick"'):
-        step_program(Behavior.constant(False), backend=backend, schedule=schedule, record_first=True)
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_first_ticks_require_tick_mode(backend):
+    with pytest.raises(StepCompileError, match='record_first requires .*schedule="tick"'):
+        step_program(Behavior.constant(False), backend=backend, schedule="own", record_first=True)
+
+
+def test_first_ticks_numpy_torch_parity_with_missing_inputs():
+    pytest.importorskip("torch")
+    x = Behavior.sampled([0.0], [True])
+    y = Behavior.sampled([0.0], [False])
+    outputs = {"latch": x.latch(reset=y.on(x)), "prior": x.prev(), "x": x, "y": y}
+    programs = [step_program(outputs, {"x": x, "y": y}, backend=backend,
+                             schedule="tick", record_first=True)
+                for backend in ("numpy", "torch")]
+    states = [None, None]
+    for tick in range(14):
+        x_column = None if tick % 3 == 0 else Masked([tick % 2 == 0, False], [True, tick % 4 != 0])
+        columns = {"x": x_column, "y": None if tick % 5 == 0 else [False, tick % 3 == 1]}
+        ids = np.array([7, 9] if tick % 4 < 2 else [9, 8])
+        results = [program.step_batch(state, tick / 2, columns, row_ids=ids)
+                   for program, state in zip(programs, states)]
+        (states[0], host_out), (states[1], torch_out) = results
+        for name, host in host_out.items():
+            assert isinstance(host, Masked)
+            reference = torch_out[name]
+            np.testing.assert_array_equal(host.known, reference.known.cpu())
+            np.testing.assert_array_equal(host.data[host.known], reference.data[reference.known].cpu())
+        host, reference = (program.first_ticks(state) for program, state in zip(programs, states))
+        assert host.keys() == reference.keys()
+        for key, record in host.items():
+            for actual, expected in zip(record, reference[key]):
+                if expected is None:
+                    assert actual is None
+                else:
+                    np.testing.assert_array_equal(actual, expected.cpu())
 
 
 def assert_arithmetic_parity(tensor_device, outputs, inputs, columns, *, relative_eps=0, normalize=None):
