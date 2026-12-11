@@ -855,6 +855,7 @@ class StepProgram:
         Declare at least one refusal observer when compiling the program.
         A refusal observer covers all memory its declared Behavior reads.
         A refused row updates that memory exactly as an ordinary step with the refused columns missing.
+        Memory outside that closure is unchanged.
         As in an ordinary step, reducers receive the existing accumulator and must
         return their result without mutating it.
         Refusal times must strictly increase and follow the last admitted time.
@@ -1047,9 +1048,14 @@ class StepProgram:
                     raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
             values[idx] = sample
         for i, value in zip(self._refusal_inputless, retry_outputs):
-            if tensor is not None and value.data.device != device:
-                value = Masked(value.data.to(device, non_blocking=True),
-                               value.known.to(device, non_blocking=True))
+            if tensor is not None:
+                if value.data.device != device:
+                    value = tensor.move_sample(value, device)
+                node = self._nodes[i]
+                slot = slots[node.slot]
+                if slot is not _START and slot[0].device != device:
+                    slots[node.slot] = tensor.move_slot(
+                        slot, device, logged_fold=node.op == "fold" and not node.args)
             values[i] = value
         needed = self._refusal_needed
         fired: Dict[int, bool] = {}

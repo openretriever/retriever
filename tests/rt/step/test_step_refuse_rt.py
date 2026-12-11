@@ -1,6 +1,6 @@
 import operator
 import pickle
-from copy import copy
+from copy import copy, deepcopy
 from random import Random
 from types import MappingProxyType
 
@@ -555,3 +555,83 @@ def test_step_input_error_with_no_missing_names():
     error = StepInputError((), t=0.)
     assert error.missing == ()
     assert error.args == ("step_program: missing inputs at t=0.0",)
+
+
+def _pickle_round_trip(state):
+    return pickle.loads(pickle.dumps(state))
+
+
+@pytest.mark.parametrize("restore", [deepcopy, _pickle_round_trip], ids=["deepcopy", "pickle"])
+@pytest.mark.parametrize("case", ["public", "callback", "rising"])
+def test_refusal_clock_cache_survives_state_round_trip(restore, case):
+    x = Behavior.sampled([0.], [0.])
+    time = Behavior.time().on(x)
+    if case == "rising":
+        clock = (time >= 2.).rising()
+        observer = (x.default(0.) + clock.fold(0, operator.add)).on(x).prev(0.)
+    else:
+        clock = (time >= 0.).accumulated_when()
+        observer = (x.default(0.) + clock).prev(0.)
+    outputs = dict(clock=clock, observer=observer)
+    if case == "callback":
+        outputs["outside"] = clock.scan(0., lambda acc, t, dt, v: acc + v)
+    prog = step_program(outputs, {"x": x}, schedule="tick", refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 0., {"x": 0.})
+    refused = prog.refuse(state, 1., {"x": None})
+    row = {"x": 7.}
+
+    _, expected = prog.step(refused, 1., row)
+    if case == "rising":
+        assert expected["clock"] is False
+    else:
+        assert expected["clock"] == 1.
+    if case == "callback":
+        assert expected["outside"] == 1.
+    _, actual = prog.step(restore(refused), 1., row)
+    assert actual == expected
+    assert type(actual["clock"]) is type(expected["clock"])
+
+
+@pytest.mark.parametrize("restore", [deepcopy, _pickle_round_trip], ids=["deepcopy", "pickle"])
+@pytest.mark.parametrize("phase", ["initial", "admitted", "refused", "refused-with-cache"])
+def test_next_outputs_survive_state_round_trip(restore, phase):
+    x = Behavior.sampled([0.], [False])
+    observed = x.default(False)
+    if phase == "refused-with-cache":
+        clock = (Behavior.time().on(x) >= 1.).held_for(0.)
+        observed = observed | clock
+    observer = observed.latch()
+    prog = step_program(dict(observer=observer, outside=x.prev(False)), {"x": x},
+                        schedule="tick", refusal_observers=[observer])
+    state = prog.init()
+    if phase == "admitted":
+        state, _ = prog.step(state, 0., {"x": False})
+    elif phase in ("refused", "refused-with-cache"):
+        state = prog.refuse(state, 1., {"x": None})
+
+    restored = restore(state)
+    for t, sample in ((1., True), (2., False)):
+        state, expected = prog.step(state, t, {"x": sample})
+        restored, actual = prog.step(restored, t, {"x": sample})
+        assert actual == expected
+
+
+def test_correction_moves_cached_clock_state_to_inferred_cuda_device():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    x = Behavior.sampled([0.], [0.])
+    clock = Behavior.time().on(x).prev(-1.)
+    observer = clock + x.prev(0.).default(0.)
+    prog = step_program(dict(clock=clock, observer=observer), {"x": x},
+                        schedule="tick", backend="torch", refusal_observers=[observer])
+    refused = prog.refuse(prog.init(), 1., {"x": None})
+    sample = torch.tensor(2., device="cuda", dtype=torch.float64)
+
+    for start in (prog.init(), refused):
+        state, out = prog.step(start, 1., {"x": sample})
+        assert out["clock"].data.device == sample.device
+        assert _scalar(out["clock"]) == -1.
+        _, later = prog.step(state, 2., {"x": 3.})
+        assert later["clock"].data.device == sample.device
+        assert _scalar(later["clock"]) == 1.

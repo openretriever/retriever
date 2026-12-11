@@ -29,7 +29,8 @@ under "Changed" or "Breaking changes".
 - Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for
   updating observation state. A refusal observer covers all memory its declared
   Behavior reads. A refused row updates that memory exactly as an ordinary step
-  with the refused columns missing. Reducers receive the existing accumulator and must
+  with the refused columns missing. Memory outside that closure is unchanged.
+  Reducers receive the existing accumulator and must
   return their result without mutating it. One benchmark corpus of 158 traces
   motivated the refusal API. Observers require `schedule="tick"` and batch
   refusal is unsupported. Refusal times must increase strictly, and a

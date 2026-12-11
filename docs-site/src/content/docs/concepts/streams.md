@@ -643,7 +643,8 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 A [refusal observer](/concepts/simulators/#refused-rows) covers all memory its declared Behavior reads.
 A refused row updates that memory exactly as an ordinary step with the refused
-columns missing. Reducers receive the existing accumulator and must return their
+columns missing. Memory outside that closure is unchanged.
+Reducers receive the existing accumulator and must return their
 result without mutating it. A same-time retry uses the refused row's committed state
 as prior state. Memory that depends only on time or the event log updates once per
 time, so a corrected step at the refused time does not advance it again.

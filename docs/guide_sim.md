@@ -219,6 +219,7 @@ Pass `None` for unavailable values.
 A refusal observer covers all memory its declared Behavior reads.
 A refused row updates that memory exactly as an ordinary step with the refused
 columns missing.
+Memory outside that closure is unchanged.
 Reducers receive the existing accumulator and must return their result without
 mutating it.
 Batch refusal is unsupported.

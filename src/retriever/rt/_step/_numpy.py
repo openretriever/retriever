@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import operator
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from retriever._internal import sample_values as _samples
@@ -20,7 +21,14 @@ if TYPE_CHECKING:
 # Values: data, known, present, dense selection, and the public form (raw)
 # ---------------------------------------------------------------------------
 
-_NORAW = object()
+class _Marker(Enum):
+    """Identity markers carried by copied and serialized step states."""
+
+    NORAW = "noraw"
+    START = "start"
+
+
+_NORAW = _Marker.NORAW
 
 
 class _V:
@@ -547,7 +555,7 @@ def _fold_output(acc: Any) -> _V:
     return _ingest(_bv.nan_as_missing(acc))
 
 
-_START = ("start",)
+_START = _Marker.START
 
 
 def _record_first(value: _V, t: float, slot: tuple, dtype: Any, path: str) -> tuple:
