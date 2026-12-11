@@ -17,20 +17,51 @@ _INPUT_KINDS = {
     "u": ("iu", "integer"),
     "f": ("iuf", "real integer or float"),
 }
+_NONFINITE = "expected finite values, got NaN or infinity"
+_NOT_RECTANGULAR = "expected a rectangular sample with a numeric dtype"
 
 
-def input_error(value: Any, dtype: Any, shape: tuple[int, ...] | None,
-                batch_size: int | None, tensor: TorchKernels | None) -> str | None:
-    """Return one reason for an invalid column while preserving explicit missing values."""
+def _type_error(value: Any, expected: str) -> str:
+    if hasattr(value, "dtype"):
+        actual = f"dtype {value.dtype}"
+    elif isinstance(value, str):
+        actual = f"{type(value).__name__} {value[:80]!r}"
+    else:
+        actual = type(value).__name__
+    return f"expected {expected}, got {actual}"
+
+
+def _scalar_error(value: Any, allowed: str, expected: str, np: Any) -> str | None:
+    if isinstance(value, np.generic):
+        kind = value.dtype.kind
+    elif isinstance(value, bool):
+        kind = "b"
+    elif isinstance(value, int):
+        kind = "i"
+    elif isinstance(value, float):
+        kind = "f"
+    else:
+        return _type_error(value, expected)
+    if kind not in allowed:
+        return _type_error(value, expected)
+    if kind == "f" and not np.isfinite(value):
+        return _NONFINITE
+    return None
+
+
+def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
+                batch_size: int | None, tensor: TorchKernels | None) -> tuple[Any, str | None]:
+    """Return the value safe for ingestion and a reason if admission failed."""
     if value is None or dtype is None or dtype.kind not in _INPUT_KINDS:
-        return None
+        return value, None
     allowed, expected = _INPUT_KINDS[dtype.kind]
     np = np_module()
     torch = None if tensor is None else tensor.torch
+    masked = isinstance(value, (Masked, np.ma.MaskedArray))
     known = None
     if isinstance(value, Masked):
         value, known = value
-    elif isinstance(value, np.ma.MaskedArray):
+    elif masked:
         value, known = np.ma.getdata(value), ~np.ma.getmaskarray(value)
 
     on_tensor = torch is not None and isinstance(value, torch.Tensor)
@@ -39,49 +70,68 @@ def input_error(value: Any, dtype: Any, shape: tuple[int, ...] | None,
         kind = tensor.input_kind(data)
     else:
         try:
-            data = np.asarray(value)
+            # Keep the original element types until the mask has selected known values.
+            data = np.asarray(value, dtype=object) if masked and not isinstance(value, np.ndarray) else np.asarray(value)
         except (ValueError, TypeError, OverflowError):
-            return "expected a rectangular sample with a numeric dtype"
-        # NumPy represents sufficiently large Python integers with object dtype.
+            return value, _NOT_RECTANGULAR
         kind = "i" if isinstance(value, int) and not isinstance(value, bool) else data.dtype.kind
 
     actual_shape = tuple(data.shape)
     if batch_size is None:
         if shape is not None and actual_shape != shape:
-            return f"expected sample shape {shape}, got {actual_shape}"
+            return value, f"expected sample shape {shape}, got {actual_shape}"
     elif actual_shape[:1] != (batch_size,) or (shape is not None and actual_shape[1:] != shape):
         if shape is None:
-            return f"expected a leading batch dimension of {batch_size}, got shape {actual_shape}"
-        return f"expected batch shape {(batch_size, *shape)}, got {actual_shape}"
+            return value, f"expected a leading batch dimension of {batch_size}, got shape {actual_shape}"
+        return value, f"expected batch shape {(batch_size, *shape)}, got {actual_shape}"
 
-    mask_device = None
-    if known is not None:
-        try:
-            if on_tensor or (torch is not None and isinstance(known, torch.Tensor)):
-                mask_device = data.device if on_tensor else known.device
-                known = tensor.as_tensor(known, mask_device, torch.bool).broadcast_to(actual_shape)
-            else:
-                known = np.broadcast_to(np.asarray(known, dtype=bool), actual_shape)
-        except (TypeError, ValueError, RuntimeError, OverflowError):
-            return f"expected a known mask broadcastable to shape {actual_shape}"
-
+    if masked:
+        return _admit_masked(data, known, dtype, allowed, expected, np, tensor, on_tensor)
     if kind not in allowed:
-        if known is not None and not bool(known.any()):
-            return None
-        if on_tensor or isinstance(value, np.ndarray):
-            actual = f"dtype {data.dtype}"
-        elif isinstance(value, str):
-            actual = f"{type(value).__name__} {value[:80]!r}"
-        else:
-            actual = type(value).__name__
-        return f"expected {expected}, got {actual}"
+        return value, _type_error(value, expected)
+    if kind == "f" and not bool((torch.isfinite(data) if on_tensor else np.isfinite(data)).all()):
+        return value, _NONFINITE
+    return value, None
 
-    if kind == "f":
-        finite = torch.isfinite(data) if on_tensor else np.isfinite(data)
-        if known is not None:
-            if mask_device is not None and not on_tensor:
-                finite = tensor.as_tensor(finite, mask_device, torch.bool)
-            finite = finite | ~known
-        if not bool(finite.all()):
-            return "expected finite values, got NaN or infinity"
-    return None
+
+def _admit_masked(data: Any, known: Any, dtype: Any, allowed: str, expected: str,
+                  np: Any, tensor: TorchKernels | None, on_tensor: bool) -> tuple[Any, str | None]:
+    shape = tuple(data.shape)
+    try:
+        if on_tensor:
+            torch = tensor.torch
+            known = tensor.as_tensor(known, data.device, torch.bool).broadcast_to(shape)
+        else:
+            if tensor is not None and isinstance(known, tensor.torch.Tensor):
+                known = known.detach().cpu().numpy()
+            known = np.broadcast_to(np.asarray(known, dtype=bool), shape)
+    except (TypeError, ValueError, RuntimeError, OverflowError):
+        return data, f"expected a known mask broadcastable to shape {shape}"
+
+    if on_tensor:
+        kind = tensor.input_kind(data)
+        if kind not in allowed:
+            if bool(known.any()):
+                return data, _type_error(data, expected)
+            return tensor.missing(shape, data.device, dtype), None
+        if kind == "f" and not bool((torch.isfinite(data) | ~known).all()):
+            return data, _NONFINITE
+        return Masked(tensor._fold_where(known, data, torch.zeros_like(data)), known), None
+
+    if data.dtype.kind in allowed:
+        if data.dtype.kind == "f" and not bool(np.isfinite(data, where=known, out=np.ones(shape, dtype=bool)).all()):
+            return data, _NONFINITE
+        clean = np.zeros_like(data)
+        np.copyto(clean, data, where=known)
+    else:
+        elements = data[known]
+        for element in elements:
+            reason = _scalar_error(element, allowed, expected, np)
+            if reason is not None:
+                return data, reason
+        values = np.asarray(list(elements)) if elements.size else np.empty(0, dtype=dtype)
+        if dtype.kind in "iu" and values.dtype.kind not in "iu":
+            values = np.asarray(list(elements), dtype=object)
+        clean = np.zeros(shape, dtype=values.dtype)
+        clean[known] = values
+    return Masked(clean, known), None

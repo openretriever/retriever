@@ -162,3 +162,48 @@ def test_random_admitted_values_match_default_program():
         strict_state, actual = strict.step(strict_state, t, row)
         loose_state, expected = loose.step(loose_state, t, row)
         assert actual == expected, (t, row)
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda data, known: Masked(data, known),
+    lambda data, known: np.ma.array(data, mask=np.logical_not(known)),
+])
+@pytest.mark.parametrize("data, known", [
+    (np.array([1.5, "x"], dtype=object), [True, False]),
+    (["x", "x"], [False, False]),
+])
+def test_masked_payload_only_checks_known_values(wrap, data, known):
+    x = Behavior.sampled([0.0], [[0.0, 0.0]])
+    program = step_program({"x": x, "positive": x > 0}, {"x": x}, strict_inputs=True)
+    _, out = program.step(program.init(), 0.0, {"x": wrap(data, known)})
+    assert out["x"].dtype.kind == "f"
+    assert out["x"].data.tolist() == [1.5 if known[0] else 0.0, 0.0]
+    assert out["positive"].shape == (2,)
+    assert out["positive"].mask.tolist() == np.logical_not(known).tolist()
+    assert out["positive"].compressed().tolist() == ([True] if known[0] else [])
+
+
+def test_masked_payload_checks_known_values_and_rejects_unmasked_object_arrays():
+    x = Behavior.sampled([0.0], [[0.0, 0.0]])
+    program = step_program(x, {"x": x}, strict_inputs=True)
+    for value in (
+        Masked([True, 1.5], [True, True]),
+        Masked([1.5, np.inf], [True, True]),
+        Masked(np.array(["x", 1.5], dtype=object), [True, False]),
+        np.array([1.5, 2.5], dtype=object),
+    ):
+        with pytest.raises(step.StepInputTypeError, match="x"):
+            program.step(program.init(), 0.0, {"x": value})
+
+
+def test_masked_payload_in_batch(batch_backend):
+    options, _ = batch_backend
+    x = Behavior.sampled([0.0], [0.0])
+    program = step_program({"x": x, "positive": x > 0}, {"x": x},
+                           schedule="tick", strict_inputs=True, **options)
+    _, out = program.step_batch(None, 0.0, {
+        "x": Masked(np.array([1.5, "x"], dtype=object), [True, False]),
+    }, row_ids=[0, 1])
+    assert out["x"].data.tolist() == [1.5, 0.0]
+    assert out["positive"].known.tolist() == [True, False]
+    assert out["positive"].data[0].item() is True

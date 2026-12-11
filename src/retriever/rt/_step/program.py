@@ -94,7 +94,7 @@ from retriever.flow import _behavior_values as _bv
 from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE, _built_events, _is_source_leaf
 from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
 from retriever.rt._step import _numpy
-from retriever.rt._step._inputs import input_error
+from retriever.rt._step._inputs import admit_input
 from retriever.rt._step._numpy import (
     _START,
     _V,
@@ -992,7 +992,9 @@ class StepProgram:
         invalid = {}
         for name, value in inputs.items():
             stream = self._nodes[self._input_nodes[name]].stream
-            reason = input_error(value, stream.dtype, stream.shape, batch_size, self._torch)
+            admitted, reason = admit_input(value, stream.dtype, stream.shape, batch_size, self._torch)
+            if admitted is not value:
+                inputs[name] = admitted
             if reason is not None:
                 invalid[name] = reason
         if invalid:
