@@ -91,6 +91,7 @@ Notes for live loops:
 - **Strictly increasing time:** `StepProgram.step` expects `t` to be a finite `float` strictly greater than the previous `state.t` (to reset between episodes, call `state = prog.init()`).
 - **Masked / NaN readings:** pass `None` for a missing scalar, a `numpy.ma.MaskedArray` or `Masked(data, known)` for partially missing arrays, or let `NaN` values enter and be handled as missing by operators and `apply()`.
 - For offline replay, build `task_done` from the leaves of a `Binding.from_storage(...)` binding and compile a new `StepProgram`. Call `replay` on that program. `replay` samples the compiled program's inputs, so replaying the live program would still read its schema values.
+- **Inferred inputs and live clock helpers:** with `inputs=None`, `step_program()` takes the Binding paths as inputs (`program.inputs` lists them). `sim.reference()`, `sim.previous_sample()` and `sim.frozen_after_reset()` on a schema Binding follow the live steps. A runnable example is `examples/tutorial/d_closed_loop_state_feedback/20_simulator_live_loop.py`.
 
 ---
 
