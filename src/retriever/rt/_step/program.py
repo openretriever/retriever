@@ -118,6 +118,7 @@ from retriever.rt._step._numpy import (
     _not3,
     _np,
     _or3,
+    _public,
     _public_out,
 )
 from retriever.rt._step._types import BatchState, FirstTicks, Masked, StepCompileError, StepState
@@ -149,7 +150,7 @@ _ARITH: Dict[str, Callable[..., Any]] = {
 _UNARY: Dict[str, Callable[..., Any]] = {"neg": operator.neg, "abs": operator.abs}
 _POINTWISE = frozenset(_ARITH) | frozenset(_UNARY) | {
     "and", "or", "not", "between", "is_set", "is_missing", "sum", "max", "min", "mean", "norm", "all", "any",
-    "clip", "default", "single", "stack", "getitem", "apply", "on",
+    "clip", "default", "select", "single", "stack", "getitem", "apply", "on",
 }
 _FOLDS = frozenset({
     "held_time", "held_for", "accumulated_when", "latch", "prev", "captured_at", "last_when", "running_max",
@@ -234,7 +235,7 @@ def _built_events(stream: Any) -> bool:
 def _describe(stream: Any) -> str:
     e = getattr(stream, "expr", None)
     if e is None:
-        return f"an opaque {type(stream).__name__} (no expr: built from a function, map, lift or select)"
+        return f"an opaque {type(stream).__name__} (no expr: built from a function, map or lift)"
     src = e.params.get("source") if hasattr(e.params, "get") else None
     return f"{e.op!r}" + (f" (source {src!r})" if src else "")
 
@@ -672,6 +673,8 @@ class StepProgram:
             node.run = lambda t, a: _or3(a[0], a[1])
         elif op == "not":
             node.run = lambda t, a: _not3(a[0])
+        elif op == "select":
+            node.run = lambda t, a: _ingest(_bv.select_value(*map(_public, a)), keep_raw=False)
         elif op == "between":
             tol, lo, hi = p["tol"], bool(p["has_lo"]), bool(p["has_hi"])
             node.run = lambda t, a: _k_between(a[0], *a[1:], tol=tol, has_lo=lo, has_hi=hi)

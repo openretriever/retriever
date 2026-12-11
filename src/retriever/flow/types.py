@@ -1098,24 +1098,16 @@ class Behavior(Stream[T]):
         """
         Switch between two behaviors based on a boolean control.
 
-        FRP Concept: `select` (or `switch`) dynamically chooses which behavior to
-        sample based on a control behavior. At each sample time, if the control is True,
-        sample from true_behavior; otherwise sample from false_behavior.
+        A true control selects ``true_behavior``, a false control selects
+        ``false_behavior``, and a missing control gives a missing result.
+        With an array control, the control and branches broadcast together
+        and selection is elementwise. Missing values in the unselected
+        branch do not affect the result.
 
         Example:
             output = Behavior.select(is_paused, frozen_value, live_value)
         """
-        def switched_sample(t: float) -> T:
-            if control.at(t):
-                return true_behavior.at(t)
-            else:
-                return false_behavior.at(t)
-        return Behavior(
-            switched_sample,
-            schedule=_bv.shared_schedule(
-                b.schedule for b in (control, true_behavior, false_behavior)
-            ),
-        )
+        return Behavior._pointwise("select", _bv.select_value, (control, true_behavior, false_behavior))
 
     @staticmethod
     def lift2(fn: Callable[[T, U], Any], b1: "Behavior[T]", b2: "Behavior[U]") -> "Behavior[Any]":
