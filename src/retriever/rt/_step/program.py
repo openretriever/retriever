@@ -349,7 +349,8 @@ class StepProgram:
             if i not in selected:
                 continue
             node = self._nodes[i]
-            if shapes[i] != ():
+            dynamic_selection = self._torch is None and i in explicit and shapes[i] is None
+            if shapes[i] != () and not dynamic_selection:
                 if shapes[i] and i in explicit:
                     if node.op == "fold":
                         raise StepCompileError(
@@ -358,6 +359,9 @@ class StepProgram:
                         raise StepCompileError(
                             f"step_program: record_first at {node.path} requires a scalar boolean sample; "
                             "add .all() or .any() to reduce its sample axes")
+                    if self._torch is None:
+                        raise StepCompileError(
+                            f"step_program: record_first at {node.path} requires a scalar sample")
                 continue
             records[node.path] = _FirstRecord(i, self._n_slots + len(records),
                                                tuple(key for key in keys if key != node.path))
@@ -374,8 +378,8 @@ class StepProgram:
                 shape = self._consts[node.index].d.shape
             elif node.op == "getitem" and self._torch is not None:
                 shape = node.run[1].shape
-            elif node.op == "getitem":
-                pass  # A dynamic index may have a data-dependent result shape.
+            elif node.op in ("getitem", "apply"):
+                pass  # The result shape can differ from the operands' shapes.
             elif node.op == "fold":
                 event_shape = node.params["stream"].shape
                 initial = node.params["initial"]
@@ -689,8 +693,9 @@ class StepProgram:
             fn = _ARITH[op]
             bounds = _bv.int_result_bounds(op, s.dtype, s.shape)
             divide = op == "truediv"
-            node.run = lambda t, a, fn=fn, b=bounds, d=divide, op=op, dt=s.dtype: _k_binop(
-                fn, a[0], a[1], divide=d, bounds=b, op=op, dtype=dt)
+            node.run = lambda t, a, *, mask_zero_divisor=False: _k_binop(
+                fn, a[0], a[1], divide=divide, mask_zero_divisor=mask_zero_divisor,
+                bounds=bounds, op=op, dtype=s.dtype)
         elif op in _UNARY:
             fn = _UNARY[op]
             bounds = _bv.int_result_bounds(op, s.dtype, s.shape)
@@ -812,6 +817,7 @@ class StepProgram:
         Torch also accepts tensor IDs. CUDA ID tensors stay on device, with host
         synchronization for exact ID comparisons and duplicate validation.
         Outputs are ``Masked`` and each output must have a common sample shape across rows.
+        NumPy evaluates rows one at a time for reference use and small batches.
 
         A ``captured_at`` slot keeps the dtype and shape of its first capture and casts
         later captures to that dtype. Use a consistent sample shape across ticks.
@@ -1002,7 +1008,9 @@ class StepProgram:
                         constant = tensor.constant(node.args[position], Masked(float(literal), True), device)
                         args[position] = constant if batch_size is None else tensor.repeat_rows(constant, batch_size)
                 if tensor is None:
-                    values[i] = _nan_rule(node.run(t, args))
+                    result = (node.run(t, args, mask_zero_divisor=True)
+                              if numpy_row and op == "truediv" else node.run(t, args))
+                    values[i] = _nan_rule(result)
                     continue
                 batched = batch_size is not None
                 missing = id(args[0]) in missing_columns
@@ -1146,10 +1154,10 @@ class StepProgram:
                         raise OverflowError(f"Python integer {values[i]} exceeds Torch's integer range")
             out = [Masked(values[i].data.clone(), values[i].known.clone()) for i in self._out_index]
         elif numpy_row:
-            for record in self._first_records.values():
+            for path, record in self._first_records.items():
                 value = values[record.node]
                 dtype = self._nodes[record.node].stream.dtype
-                slots[record.slot] = _numpy._record_first(value, t, slots[record.slot], dtype)
+                slots[record.slot] = _numpy._record_first(value, t, slots[record.slot], dtype, path)
             return StepState(t, tuple(slots)), [values[i] for i in self._out_index]
         else:
             out = [_public_out(values[i]) for i in self._out_index]
@@ -1341,8 +1349,9 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     cast safely to the sample dtype, or compilation raises
     :class:`StepCompileError`.
 
-    Torch division by zero marks the affected elements unknown. NumPy ``step()``
-    raises ``ZeroDivisionError`` for zero divisors in scalar pairs. A weak Python int
+    Torch evaluation and NumPy ``step_batch()`` mark elements with zero divisors
+    unknown. NumPy ``step()`` raises ``ZeroDivisionError`` for zero divisors in
+    scalar pairs. A weak Python int
     constant outside the range of an integer array operand raises ``OverflowError``.
     Integer overflow in runtime tensor arithmetic wraps. Complex arithmetic on CPU
     and CUDA, and integer scalar division on CUDA, can differ from NumPy by a few
@@ -1352,7 +1361,9 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     ``record_first=True`` records every row-scalar node in a NumPy or Torch tick
     program. A collection of output names or node keys selects their
     subtrees. Reduce an explicitly selected boolean array with ``.all()``
-    or ``.any()``. Use :meth:`StepProgram.node_keys` to find aliases and
+    or ``.any()``. NumPy checks the sample shape of explicitly selected nodes with
+    unknown shapes at runtime and raises ``ValueError`` for a non-scalar sample.
+    Use :meth:`StepProgram.node_keys` to find aliases and
     :meth:`StepProgram.first_ticks` to read a batch state's records.
     A node key starts at its output name and adds ``/op.i`` per dependency,
     where ``i`` is its position, including schedule and stream dependencies.

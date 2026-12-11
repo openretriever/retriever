@@ -228,7 +228,8 @@ def _align(a: _V, b: _V) -> Tuple[_V, _V, Any]:
 
 
 def _k_binop(fn: Callable[[Any, Any], Any], a: _V, b: _V, *, divide: bool = False,
-             bounds: Optional[Tuple[int, int]] = None, op: str = "", dtype: Any = None) -> _V:
+             mask_zero_divisor: bool = False, bounds: Optional[Tuple[int, int]] = None,
+             op: str = "", dtype: Any = None) -> _V:
     """``fn(a, b)`` elementwise; missing in, missing out."""
     np = _np()
     a, b, sel = _align(a, b)
@@ -236,6 +237,8 @@ def _k_binop(fn: Callable[[Any, Any], Any], a: _V, b: _V, *, divide: bool = Fals
         return _missing()
     x, y = _scalar_operand(a), _scalar_operand(b)
     x, y = _bv._big_int_as(x, y), _bv._big_int_as(y, x)
+    if mask_zero_divisor and a.d.ndim == b.d.ndim == 0 and y == 0:
+        return _missing()
     with np.errstate(all="ignore"):
         r = fn(x, y)
     if bounds is not None and type(r) is int and not bounds[0] <= r <= bounds[1]:
@@ -244,6 +247,8 @@ def _k_binop(fn: Callable[[Any, Any], Any], a: _V, b: _V, *, divide: bool = Fals
         r = np.ma.getdata(r)
     r = np.asarray(r)
     k = np.broadcast_to(a.k & b.k, r.shape) if r.shape != () or a.k.shape or b.k.shape else a.k & b.k
+    if mask_zero_divisor:
+        k = k & (b.d != 0)
     if divide and ((a.d.ndim and not a.k.all()) or (b.d.ndim and not b.k.all())):
         # A masked operand takes numpy.ma's division, which also masks the domain and
         # non-finite results.
@@ -544,9 +549,9 @@ def _fold_output(acc: Any) -> _V:
 _START = ("start",)
 
 
-def _record_first(value: _V, t: float, slot: tuple, dtype: Any) -> tuple:
+def _record_first(value: _V, t: float, slot: tuple, dtype: Any, path: str) -> tuple:
     if value.d.ndim:
-        return _START
+        raise ValueError(f"step_program: record_first at {path} requires a scalar sample")
     known = bool(value.k)
     first_unknown, _, first_false = (math.nan, False, None) if slot is _START else slot
     if not known and math.isnan(first_unknown):
@@ -563,8 +568,6 @@ def _record_first(value: _V, t: float, slot: tuple, dtype: Any) -> tuple:
 
 def _batch_first_ticks(rows: list[tuple], dtype: Any) -> tuple:
     np = _np()
-    if any(row is _START for row in rows):
-        return _START
     unknown = np.asarray([row[0] for row in rows], dtype=np.float64)
     known = np.asarray([row[1] for row in rows], dtype=bool)
     times = [row[2] for row in rows]
