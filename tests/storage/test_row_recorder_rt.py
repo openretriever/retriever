@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 
@@ -81,7 +83,11 @@ def test_row_recorder_rechecks_destination_before_publishing(tmp_path):
     assert writer.close().rows == 1
 
 
-@pytest.mark.parametrize(("latest", "boundary"), [(.4, .3), (1000.4, 1000.3 - 5e-10)])
+@pytest.mark.parametrize(("latest", "boundary"), [
+    (.1, 0.),
+    (.4, .3),
+    (1000.4, math.nextafter(1000.3, -math.inf)),
+])
 def test_row_recorder_keeps_rows_on_the_trailing_window_boundary(tmp_path, latest, boundary):
     pytest.importorskip("pyarrow")
     from retriever.storage import RowRecorder, Storage
@@ -92,3 +98,16 @@ def test_row_recorder_keeps_rows_on_the_trailing_window_boundary(tmp_path, lates
         writer.append({"time_s": boundary})
         writer.append({"time_s": latest})
     assert Storage.open(path).times.tolist() == [boundary, latest]
+
+
+def test_row_recorder_expires_rows_outside_short_epoch_window(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, Storage
+
+    path = tmp_path / "run"
+    latest = 1700000000.001
+    with RowRecorder(path, keep_last_s=.0001) as writer:
+        writer.append({"time_s": 1700000000.})
+        writer.append({"time_s": latest})
+    assert writer.close().rows == 1
+    assert Storage.open(path).times.tolist() == [latest]

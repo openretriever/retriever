@@ -86,8 +86,8 @@ class RowRecorder:
         sample[self._time] = t
         self._rows.append((sample, []))
         if self._keep_last_s is not None:
-            window = self._keep_last_s + 1e-12 * max(1., abs(t))
-            while t - self._rows[0][0][self._time] > window:
+            cutoff = t - self._keep_last_s - 8 * math.ulp(t)
+            while self._rows[0][0][self._time] < cutoff:
                 self._rows.popleft()
 
     def event(self, item: Any) -> None:
