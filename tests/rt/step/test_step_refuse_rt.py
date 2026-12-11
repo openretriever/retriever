@@ -7,7 +7,7 @@ from types import MappingProxyType
 import numpy as np
 import pytest
 
-from retriever import Behavior
+from retriever import Behavior, event_stream
 from retriever.rt.step import Masked, StepCompileError, StepInputError, step_program
 from retriever.sim import Binding
 from retriever.sim.clock import frozen_after_reset, window_start
@@ -57,8 +57,7 @@ def test_refuse_evaluates_clock_only_pulse(backend):
     missing = {"x": True, "y": None}
     ordinary, _ = prog.step(state, 1., missing)
     refused = prog.refuse(state, 1., missing)
-    assert refused.slots[0] is state.slots[0]  # pulse
-    assert ordinary.slots[0] is not state.slots[0]
+    assert refused.slots[0] is not state.slots[0]  # pulse
     for x_next, duration in ((True, 1.), (False, 0.)):
         row = {"x": x_next, "y": False}
         for incoming in (ordinary, refused):
@@ -69,23 +68,76 @@ def test_refuse_evaluates_clock_only_pulse(backend):
 
 
 @pytest.mark.parametrize("consecutive", [False, True], ids=["single", "consecutive"])
-def test_refuse_evaluates_window_reset_from_admitted_state(consecutive):
+def test_refuse_advances_window_reset(consecutive):
     x = Behavior.sampled([0.], [False])
     reset = window_start(x, ticks=[1., 3.])
     latch = x.latch(reset)
     prog = step_program(latch, inputs={"x": x}, schedule="tick", refusal_observers=[latch])
     admitted, _ = prog.step(prog.init(), 0., {"x": True})
     admitted, _ = prog.step(admitted, .5, {"x": False})
-    incoming = prog.refuse(admitted, 2., {"x": True}) if consecutive else admitted
+    ordinary = refused = admitted
+    if consecutive:
+        ordinary, _ = prog.step(ordinary, 2., {"x": True})
+        refused = prog.refuse(refused, 2., {"x": True})
     t = 2.5 if consecutive else 2.
     missing = {"x": None}
-    ordinary, out = prog.step(incoming, t, missing)
-    assert out is False
-    refused = prog.refuse(incoming, t, missing)
-    assert refused.slots[0] is admitted.slots[0]  # window scan
-    assert ordinary.slots[0] is not admitted.slots[0]
+    ordinary, out = prog.step(ordinary, t, missing)
+    assert out is consecutive  # The reset fires once, at the first row in the window.
+    refused = prog.refuse(refused, t, missing)
     for state in (ordinary, refused):
-        assert prog.step(state, 4., {"x": False})[1] is False
+        assert prog.step(state, 4., {"x": False})[1] is consecutive
+
+
+@pytest.mark.parametrize("recovery_time", [2., 3.], ids=["same-time", "later"])
+def test_consecutive_refusals_advance_clock_dependency(recovery_time):
+    x = Behavior.sampled([0.], [False])
+    y = Behavior.sampled([0.], [False]).on(x)
+    late = (Behavior.time().on(x) >= 1.).prev(False)
+    gate = (x | y) & ~late
+    outputs = dict(hold=gate.held_for(1.), timer=gate.accumulated_when(),
+                   count=gate.scan(0, lambda acc, t, dt, v: acc + int(bool(v))))
+    prog = step_program(outputs, {"x": x, "y": y}, schedule="tick",
+                        refusal_observers=outputs.values())
+    ordinary, _ = prog.step(prog.init(), 0., {"x": False, "y": False})
+    refused = ordinary
+    observer_slots = [prog._nodes[i].slot for i in prog._out_index]
+    row = {"x": True, "y": None}
+    for t in (1., 2.):
+        ordinary, expected = prog.step(ordinary, t, row)
+        refused = prog.refuse(refused, t, row)
+        assert [refused.slots[i][-1].d.item() for i in observer_slots] == list(expected.values())
+
+    recovery = {"x": True, "y": False}
+    expected = {"hold": False, "timer": 1., "count": 1}
+    assert prog.step(ordinary, 3., recovery)[1] == expected
+    assert prog.step(refused, recovery_time, recovery)[1] == expected
+
+
+def test_logged_fold_dependency_only_reduces_new_events_on_refusal():
+    calls = 0
+
+    def add(acc, value):
+        nonlocal calls
+        calls += 1
+        return acc + value
+
+    x = Behavior.sampled([0.], [0.])
+    ticks = range(1, 2001)
+    log = event_stream([(t, 1) for t in ticks]).fold(0, add).on(x)
+    observer = (x.default(0.) + log).prev()
+    prog = step_program(observer, {"x": x}, schedule="tick", refusal_observers=[observer])
+    seed, _ = prog.step(prog.init(), 0., {"x": 0.})
+    ordinary = refused = seed
+    row = {"x": None}
+    for t in ticks:
+        ordinary, _ = prog.step(ordinary, t, row)
+    assert calls == len(ticks)
+    calls = 0
+    for t in ticks:
+        refused = prog.refuse(refused, t, row)
+    assert calls == len(ticks)
+    assert prog.step(refused, 2000., {"x": 0.})[1] == 2000.
+    assert calls == len(ticks)
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -95,6 +147,8 @@ def test_refused_missing_rows_match_ordinary_observer_steps(seed):
     reset = Behavior.sampled([0.], [False]).on(x)
     clock = Behavior.time().on(x)
     pulse = ((clock >= .1) & (clock < .4)).held_for(0.)
+    late = (clock >= .1).prev(False)
+    log = event_stream([(i / 100, 1) for i in range(1, 61)]).fold(0, operator.add).on(x)
     outputs = dict(
         held=x.held_for(.03, eps=1e-9),
         duration=x.held_time(),
@@ -106,16 +160,20 @@ def test_refused_missing_rows_match_ordinary_observer_steps(seed):
         last=x.last_when(reset, initial=False),
         window_start=Behavior.time().on(x).last_when(x),
         frozen=frozen_after_reset(x, .10).value,
+        logged_count=((x.default(False) & ~late) + log).prev(),
     )
     prog = step_program(outputs, inputs={"x": x, "reset": reset}, schedule="tick",
                         refusal_observers=outputs.values())
     ordinary = refused = prog.init()
     t = 0.
+    streak = rng.randint(2, 20)
     for tick in range(60):
         t += rng.choice((.005, .01, .02))
         row = {name: rng.choice((True, False, None)) for name in ("x", "reset")}
+        if tick < streak:
+            row[rng.choice(("x", "reset"))] = None
         ordinary, expected = prog.step(ordinary, t, row)
-        if tick < 59 and None in row.values() and rng.random() < .5:
+        if tick < streak:
             refused = prog.refuse(refused, t, row)
         else:
             refused, actual = prog.step(refused, t, row)
@@ -264,6 +322,9 @@ def test_refuse_station_observers_leave_ack_dwell_and_deadline_pending(retry):
     state, _ = program.step(program.init(), .16, {"s/start": False, "s/speed": 4., "s/ack": False})
     refused = program.refuse(state, .20, {"s/start": True, "s/speed": None, "s/ack": True})
     assert refused.t == .16
+    for memory in (dwell, clock_only):
+        slot = program._nodes[program._ids[id(memory)]].slot
+        assert refused.slots[slot] is state.slots[slot]
     _, out = program.step(refused, retry, {"s/start": True, "s/speed": 4., "s/ack": True})
     assert out == dict(start=False, arm=True, since=.20, ack=True, dwell=retry == .22,
                        pulse=True, clock_only=False)

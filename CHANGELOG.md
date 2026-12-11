@@ -27,12 +27,16 @@ under "Changed" or "Breaking changes".
   `RowRecorder` or Pipeline `record=`. `Pipeline.run_logical(..., stop=...)`
   can end the run after a result satisfies the stop condition.
 - Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for
-  updating selected observers on refused rows. Each observer applies its ordinary
-  step rule to the supplied values, including missing values. The rule was derived
-  from one benchmark corpus of 158 traces. Observers require `schedule="tick"` and
-  batch refusal is unsupported. Refusal times must increase strictly, and a
-  step can retry at the latest refusal time. Per-sample accumulators in a
-  declared observer count the retried row again. `StepInputError` reports
+  updating observation state. A refused row updates the observers and the memory
+  they depend on exactly as an ordinary step with the refused columns missing;
+  other memory is unchanged. Reducers receive the existing accumulator and must
+  return their result without mutating it. One benchmark corpus of 158 traces
+  motivated the refusal API. Observers require `schedule="tick"` and batch
+  refusal is unsupported. Refusal times must increase strictly, and a
+  step can retry at the latest refusal time using the refused row's committed
+  state, including clock and logged-fold dependencies, as prior state.
+  Per-sample accumulators in a declared observer count the retried row again.
+  `StepInputError` reports
   every missing required key and can be caught as either `KeyError` or
   `ValueError`.
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`

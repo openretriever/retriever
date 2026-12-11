@@ -641,8 +641,12 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 `step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. Import the compiler, its state types, and `step_parity()` from `retriever.rt.step`.
 
-With [refusal observers](/concepts/simulators/#refused-rows), each consecutive refusal
-re-evaluates non-observer dependencies from the last admitted state.
+With [refusal observers](/concepts/simulators/#refused-rows), a refused row updates
+the observers and the memory they depend on exactly as an ordinary step with the
+refused columns missing; other memory is unchanged. Reducers receive the existing
+accumulator and must return their result without mutating it. A same-time retry uses
+the refused row's committed state, including clock and logged-fold dependencies, as
+prior state.
 
 `step_parity()` compares once per distinct tick. Its `first_mismatch` entries contain `(t, actual, expected)`, and `refused` identifies compile, step, or tick errors.
 
