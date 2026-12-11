@@ -340,8 +340,9 @@ class McapRecordingSink(_FileRecordingSink):
     def _open_file(self, path: Path) -> None:
         from retriever.lib.mcap import MCAPWriter
 
-        self._writer = MCAPWriter(path, lossless=self.lossless)
-        self._writer.__enter__()
+        writer = MCAPWriter(path, lossless=self.lossless)
+        writer.__enter__()
+        self._writer = writer
 
     def write_step(self, result: Any, step_idx: int) -> None:
         if self._writer is None:

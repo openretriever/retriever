@@ -146,3 +146,36 @@ def test_recording_rolls_back_opened_sinks_when_mirror_start_fails(tmp_path, exi
     if existing_directory:
         assert not list(path.iterdir())
     assert mcap.read_bytes() == b"original"
+
+
+def test_mcap_sink_closes_file_when_writer_start_fails(tmp_path, monkeypatch):
+    from mcap.writer import Writer
+
+    from retriever.recording import McapRecordingSink
+
+    first, second = [McapRecordingSink(tmp_path / f"{index}.mcap") for index in range(2)]
+    start = Writer.start
+    enter = MCAPWriter.__enter__
+    writers = []
+
+    def capture_writer(writer):
+        writers.append(writer)
+        return enter(writer)
+
+    def fail_second_start(writer, *args, **kwargs):
+        if len(writers) == 2:
+            raise OSError("start failed")
+        return start(writer, *args, **kwargs)
+
+    monkeypatch.setattr(MCAPWriter, "__enter__", capture_writer)
+    monkeypatch.setattr(Writer, "start", fail_second_start)
+    try:
+        with pytest.raises(OSError, match="start failed"):
+            CompositeRecordingSink([first, second]).open()
+        assert writers[1]._file.closed
+        assert first._writer is second._writer is None
+        assert not list(tmp_path.iterdir())
+    finally:
+        for writer in writers:
+            if not writer._file.closed:
+                writer._file.close()
