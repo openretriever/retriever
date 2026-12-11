@@ -1019,7 +1019,8 @@ class StepProgram:
         device = None
         if tensor is not None:
             previous = next((slot[0].device for slot in previous_slots if slot is not _START), None)
-            inputs, device = tensor.prepare(inputs, previous)
+            inputs, device = tensor.prepare(
+                inputs, previous, missing_placeholders=self._strict_inputs and batch_size is None)
         if self._strict_inputs and not numpy_row:
             self._check_input_types(t, inputs, batch_size, refusing=refusing)
         slots = list(previous_slots)
@@ -1445,7 +1446,9 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
     ``strict_inputs=True`` checks boolean, integer, and floating input columns for dtype and
-    sample shape before evaluation. Known floating values must be finite. Invalid columns raise
+    sample shape before evaluation. Only known elements of masked inputs count towards admission.
+    For a single step, a false scalar mask in ``Masked`` represents a missing sample of any shape.
+    Known floating values must be finite. Invalid columns raise
     :class:`StepInputTypeError` together after required input names have been checked.
     ``refusal_observers`` requires ``schedule="tick"`` and declares Behavior subgraphs used
     by the outputs. Each must contain a memory node with an input leaf. The node can

@@ -261,3 +261,30 @@ def test_large_python_integer_has_the_same_value_in_step_and_batch():
     _, out = program.step_batch(None, 0.0, {"x": [big]}, row_ids=[0])
     assert out.known.tolist() == [True]
     assert out.data.tolist() == [program.step(program.init(), 0.0, {"x": big})[1]] == [big]
+
+
+def test_unknown_scalar_placeholder_is_missing_for_vector_leaf():
+    x = Behavior.sampled([0.0], [[0.0, 0.0]])
+    for strict in (False, True):
+        program = step_program(x, {"x": x}, strict_inputs=strict)
+        _, out = program.step(program.init(), 0.0, {"x": Masked("unknown", False)})
+        assert out is None
+
+    class UnreadablePayload:
+        def __array__(self, *args, **kwargs):
+            pytest.fail("a wholly missing sample must never inspect its payload")
+
+    _, out = program.step(program.init(), 0.0, {"x": Masked(UnreadablePayload(), np.array(False))})
+    assert out is None
+    _, out = program.step(program.init(), 0.0, {"x": Masked(["x", "x"], False)})
+    assert out is None
+
+
+def test_batch_unknown_scalar_mask_still_requires_row_axis(batch_backend):
+    options, _ = batch_backend
+    x = Behavior.sampled([0.0], [0.0])
+    program = step_program(x > 0, {"x": x}, schedule="tick", strict_inputs=True, **options)
+    _, out = program.step_batch(None, 0.0, {"x": Masked(["x", "x"], False)}, row_ids=[0, 1])
+    assert out.known.tolist() == [False, False]
+    with pytest.raises(step.StepInputTypeError, match="expected batch shape"):
+        program.step_batch(None, 0.0, {"x": Masked("unknown", False)}, row_ids=[0, 1])

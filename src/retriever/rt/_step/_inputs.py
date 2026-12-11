@@ -57,6 +57,17 @@ def _element_error(elements: Any, allowed: str, expected: str, np: Any) -> str |
     return None
 
 
+def is_missing_mask(known: Any, torch: Any = None) -> bool:
+    """A false scalar mask marks a missing sample without inspecting its payload."""
+    if torch is not None and isinstance(known, torch.Tensor):
+        return known.ndim == 0 and not bool(known)
+    try:
+        mask = np_module().asarray(known, dtype=bool)
+    except (TypeError, ValueError, OverflowError):
+        return False  # The regular mask check will report the invalid mask.
+    return mask.ndim == 0 and not bool(mask)
+
+
 def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
                 batch_size: int | None, tensor: TorchKernels | None) -> tuple[Any, str | None]:
     """Return the value safe for ingestion and a reason if admission failed."""
@@ -69,6 +80,8 @@ def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
     known = None
     if isinstance(value, Masked):
         value, known = value
+        if batch_size is None and is_missing_mask(known, torch):
+            return None, None
     elif masked:
         value, known = np.ma.getdata(value), ~np.ma.getmaskarray(value)
 
