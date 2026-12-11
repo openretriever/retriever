@@ -25,7 +25,6 @@ from contextlib import ExitStack
 from dataclasses import dataclass, fields, is_dataclass
 from importlib import import_module
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import ModuleType
 try:
     from types import UnionType
@@ -246,6 +245,32 @@ def _recorded_run_value(value: Any) -> Any:
     return value
 
 
+def _preflight_recording_target(path: Path, *, recorded_run: bool = False) -> None:
+    if recorded_run:
+        _validate_recorded_run_target(path)
+    elif path.is_dir():
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+    path.resolve().parent.mkdir(parents=True, exist_ok=True)
+
+
+def _create_recording_file(path: Path) -> os.stat_result | None:
+    """Claim a new destination and remember the file owned by this open."""
+    try:
+        with path.open("xb") as file:
+            return os.fstat(file.fileno())
+    except FileExistsError:
+        return None
+
+
+def _unlink_created_recording(path: Path, created: os.stat_result | None) -> None:
+    if created is not None:
+        try:
+            if os.path.samestat(created, path.lstat()):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 class CompositeRecordingSink:
     """Fan out one step stream into multiple persisted recording targets."""
 
@@ -258,9 +283,9 @@ class CompositeRecordingSink:
             return
         for sink in self._sinks:
             if isinstance(sink, _RecordedRunSink):
-                _validate_recorded_run_target(sink.path)
-            elif isinstance(sink, _FileRecordingSink):
-                sink._validate_target()
+                _preflight_recording_target(sink.path, recorded_run=True)
+            elif isinstance(sink, (McapRecordingSink, RrdRecordingSink)):
+                _preflight_recording_target(sink.path)
         with ExitStack() as opened:
             for sink in self._sinks:
                 sink.open()
@@ -285,63 +310,29 @@ class CompositeRecordingSink:
             raise first_error
 
 
-class _FileRecordingSink:
-    """Stage a file beside its destination until the writer is finalized."""
-
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
-        self._target = self.path
-        self._staging: TemporaryDirectory | None = None
-
-    def _validate_target(self) -> None:
-        if self.path.is_dir():
-            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), self.path)
-
-    def open(self) -> None:
-        if self._staging is not None:
-            return
-        self._validate_target()
-        target = self.path.resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        staging = TemporaryDirectory(prefix=".recording-", dir=target.parent)
-        try:
-            self._open_file(Path(staging.name) / target.name)
-        except BaseException:
-            staging.cleanup()
-            raise
-        self._target = target
-        self._staging = staging
-
-    def close(self) -> None:
-        self._release(publish=True)
-
-    def _discard(self) -> None:
-        self._release(publish=False)
-
-    def _release(self, *, publish: bool) -> None:
-        if self._staging is None:
-            return
-        staging, self._staging = self._staging, None
-        with staging as directory:
-            self._finish_file()
-            if publish:
-                (Path(directory) / self._target.name).replace(self._target)
-
-
-class McapRecordingSink(_FileRecordingSink):
+class McapRecordingSink:
     """Persist step results to MCAP."""
 
     def __init__(self, path: str | Path, *, lossless: bool = False):
-        super().__init__(path)
+        self.path = Path(path)
         self.lossless = lossless
         self._writer = None
+        self._created_file: os.stat_result | None = None
         self._written_specs: set[str] = set()
 
-    def _open_file(self, path: Path) -> None:
+    def open(self) -> None:
         from retriever.lib.mcap import MCAPWriter
 
-        writer = MCAPWriter(path, lossless=self.lossless)
-        writer.__enter__()
+        if self._writer is not None:
+            return
+        _preflight_recording_target(self.path)
+        writer = MCAPWriter(self.path, lossless=self.lossless)
+        self._created_file = _create_recording_file(self.path)
+        try:
+            writer.__enter__()
+        except BaseException:
+            self._discard()
+            raise
         self._writer = writer
 
     def write_step(self, result: Any, step_idx: int) -> None:
@@ -355,15 +346,25 @@ class McapRecordingSink(_FileRecordingSink):
             self._written_specs.add(spec.node_id)
         self._writer.write_step(result, step_idx)
 
-    def _finish_file(self) -> None:
+    def close(self) -> None:
+        self._created_file = None
+        if self._writer is None:
+            return
         try:
             self._writer.__exit__(None, None, None)
         finally:
             self._writer = None
             self._written_specs.clear()
 
+    def _discard(self) -> None:
+        created = self._created_file
+        try:
+            self.close()
+        finally:
+            _unlink_created_recording(self.path, created)
 
-class RrdRecordingSink(_FileRecordingSink):
+
+class RrdRecordingSink:
     """Persist step results to a Rerun `.rrd` recording."""
 
     def __init__(
@@ -373,23 +374,35 @@ class RrdRecordingSink(_FileRecordingSink):
         app_id: str,
         auto_open: bool = False,
     ):
-        super().__init__(path)
+        self.path = Path(path)
         self.app_id = app_id
         self.auto_open = auto_open
         self._manager = None
+        self._created_file: os.stat_result | None = None
         self._written_specs: set[str] = set()
 
-    def _open_file(self, path: Path) -> None:
+    def open(self) -> None:
         from retriever.lib.rerun import RerunConfig, RerunManager
 
+        if self._manager is not None:
+            return
+        _preflight_recording_target(self.path)
         cfg = RerunConfig(
             mode="record",
-            recording_path=str(path),
+            recording_path=str(self.path),
             app_id=self.app_id,
             auto_open_on_exit=self.auto_open,
         )
         manager = RerunManager(cfg, app_id=self.app_id)
-        manager.init()
+        self._created_file = _create_recording_file(self.path)
+        try:
+            manager.init()
+        except BaseException:
+            try:
+                manager.cleanup(open_recording=False)
+            finally:
+                self._discard()
+            raise
         self._manager = manager
 
     def write_step(self, result: Any, step_idx: int) -> None:
@@ -408,14 +421,21 @@ class RrdRecordingSink(_FileRecordingSink):
             self._manager.log(_rrd_replay_payload_path(str(node_id)), payload)
 
     def close(self) -> None:
-        manager = self._manager
-        super().close()
-        if manager is not None and self.auto_open:
-            manager._open_rrd(self._target)
+        self._close(open_recording=True)
 
-    def _finish_file(self) -> None:
+    def _discard(self) -> None:
+        created = self._created_file
         try:
-            self._manager.cleanup(open_recording=False)
+            self._close(open_recording=False)
+        finally:
+            _unlink_created_recording(self.path, created)
+
+    def _close(self, *, open_recording: bool) -> None:
+        self._created_file = None
+        if self._manager is None:
+            return
+        try:
+            self._manager.cleanup(open_recording=open_recording)
         finally:
             self._manager = None
             self._written_specs.clear()
