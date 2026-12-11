@@ -194,7 +194,8 @@ def test_many_refusals_keep_constant_state_size():
 
 def test_refusal_time_is_tracked_even_without_an_observation():
     x = Behavior.sampled([0.], [0.])
-    program = step_program(x, inputs={"x": x})
+    observer = x.prev()
+    program = step_program(observer, inputs={"x": x}, schedule="tick", refusal_observers=[observer])
     state = program.refuse(program.init(), 2., {"x": None})
     with pytest.raises(ValueError, match="latest refused time"):
         program.step(state, 1., {"x": 1.})

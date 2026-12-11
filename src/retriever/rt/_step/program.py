@@ -844,6 +844,7 @@ class StepProgram:
     def refuse(self, state: StepState, t: float, columns: Mapping[str, Any]) -> StepState:
         """Observe a refused row without publishing outputs or moving the admitted clock.
 
+        Declare at least one refusal observer when compiling the program.
         Only declared memory nodes with at least one input leaf and with all of their input
         values known can update. Refusal times must strictly increase and follow the last
         admitted time. A corrected step at the latest refusal time uses the observer state
