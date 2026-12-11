@@ -44,6 +44,7 @@ META_SHAPE = "retriever.shape"
 META_ENCODING = "retriever.encoding"
 
 ENCODING_JSON = "json"
+ENCODING_STRING_LIST = "string_list"
 ENCODING_STRING_TENSOR = "string_tensor"
 ENCODING_EMPTY = "empty"  # samples with a zero-size shape; Arrow has no zero-width list
 
@@ -98,6 +99,9 @@ def arrow_meta(field: Any) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[str
         raise ValueError(f"column {field.name!r}: string_tensor requires a sample shape")
     dtype = np.dtype(meta[META_DTYPE]) if META_DTYPE in meta else None
     typ = field.type
+    if encoding is None and (pa.types.is_list(typ) or pa.types.is_large_list(typ)):
+        if pa.types.is_string(typ.value_type) or pa.types.is_large_string(typ.value_type):
+            encoding = ENCODING_STRING_LIST
     if dtype is None:
         dtype = _type_dtype(typ)
     if not shape_known:
@@ -366,6 +370,7 @@ def numpy_to_column(
     Multidimensional object-string arrays keep their sample shape in field metadata.
     For one-dimensional object arrays, all ``str`` (or ``None``) gives a string column.
     Numeric sequences and lists of strings give variable-length ``list<T>`` columns.
+    The ``"string_list"`` encoding preserves the list type when no string items are present.
     ``encoding="json"`` stores one JSON text per row for any other values.
     Contiguous primitive input is not copied.
     """
@@ -383,7 +388,8 @@ def numpy_to_column(
         if rows_null.shape != (n,):
             raise ValueError(f"rows_null has shape {rows_null.shape}, expected ({n},)")
 
-    if allow_string_tensor and encoding != ENCODING_JSON and is_string_tensor(values, rows_null):
+    fixed_strings = allow_string_tensor and encoding not in (ENCODING_JSON, ENCODING_STRING_LIST)
+    if fixed_strings and is_string_tensor(values, rows_null):
         shape = data.shape[1:]
         width = math.prod(shape)
         if not width:
@@ -401,7 +407,7 @@ def numpy_to_column(
         )
         return arr, make_metadata(data.dtype, shape, ENCODING_STRING_TENSOR)
 
-    if encoding == ENCODING_JSON or data.dtype.kind in "OUS":
+    if encoding in (ENCODING_JSON, ENCODING_STRING_LIST) or data.dtype.kind in "OUS":
         return _object_to_column(data, mask, rows_null, encoding)
     if data.dtype.kind not in "biuf":
         raise TypeError(f"unsupported column dtype {data.dtype}")
@@ -449,12 +455,18 @@ def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[s
         texts = [None if v is None else json.dumps(v, default=_json_default) for v in items]
         return pa.array(texts, type=pa.string()), make_metadata(None, None, ENCODING_JSON)
     present = [v for v in items if v is not None]
+    string_rows = all(isinstance(v, (list, tuple)) or
+                      (isinstance(v, np.ndarray) and v.ndim == 1 and (v.dtype.kind in "OU" or not v.size))
+                      for v in present)
+    if string_rows:
+        string_items = {isinstance(item, str) for row in present for item in row if item is not None}
+        if string_items == {True} or (encoding == ENCODING_STRING_LIST and not string_items):
+            rows = [v.tolist() if isinstance(v, np.ndarray) else v for v in items]
+            return pa.array(rows, type=pa.list_(pa.string())), make_metadata(None, None, ENCODING_STRING_LIST)
+    if encoding == ENCODING_STRING_LIST:
+        raise TypeError("string_list column values must be 1-D sequences of strings or None")
     if all(isinstance(v, str) for v in present):
         return pa.array(items, type=pa.string()), make_metadata(None, None)
-    if all(isinstance(v, (list, tuple)) for v in present):
-        string_items = {isinstance(item, str) for row in present for item in row if item is not None}
-        if string_items == {True}:
-            return pa.array(items, type=pa.list_(pa.string())), make_metadata(None, None)
     if all(isinstance(v, (list, tuple, np.ndarray)) for v in present):
         rows = [None if v is None else masked_row(v) for v in items]
         kinds = {r.dtype.kind for r in rows if r is not None}
