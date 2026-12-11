@@ -220,12 +220,17 @@ class _RecordedRunSink:
                     path = str(name).replace("/", ".")
                     held[f"{flow}.{path}"] = _recorded_run_value(value)
 
-        offset = self._time_offset
-        if sample_time is not None:
-            if self._row_time is not None and sample_time < self._row_time:
-                self._raise_sample_clock_error(sample_time, self._row_time, ", ".join(samples), sim_flows, epoch, step_idx)
-            offset = sample_time - result.now
+        offset = self._time_offset if sample_time is None else sample_time - result.now
         row_time = sample_time if sample_time is not None else result.now + offset
+        if self._row_time is not None and row_time <= self._row_time:
+            flows = ", ".join(samples)
+            if sample_time is not None and row_time < self._row_time:
+                self._raise_sample_clock_error(row_time, self._row_time, flows, sim_flows, epoch, step_idx)
+            sample_note = f" (sample from {flows})" if samples else ""
+            raise ValueError(
+                f"recorded-run: row at tick {step_idx} has t={row_time} which does not advance past "
+                f"t={self._row_time}; replay by time needs strictly increasing rows{sample_note}"
+            )
         put("time_s", row_time)
         if epoch is not None:
             put("run.epoch", epoch)

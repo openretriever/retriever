@@ -419,6 +419,34 @@ def test_recorded_run_reanchors_when_simulator_starts_late_in_logical_time(tmp_p
     assert [binding.body("box").x.at(t) for t in store.times] == [None, 0, None]
 
 
+def test_recorded_run_refuses_late_sample_that_ties_an_earlier_row(tmp_path):
+    pytest.importorskip("pyarrow")
+
+    class Heartbeat(Flow[None, None]):
+        def step(self, _):
+            pass
+
+    with Pipeline() as pipe:
+        (Heartbeat() @ Rate(20)).named("heartbeat")
+        (SimFlow(CountBox()) @ Trigger("values")).named("sim")
+    path = tmp_path / "late.recorded-run"
+    try:
+        pipe.step(now=0., honor_rates=True, record=path)
+        pipe.inject_input("sim", "values", 1, timestamp=.05)
+        with pytest.raises(ValueError, match=(
+            r"^recorded-run: row at tick 1 has t=0\.0 which does not advance past t=0\.0; "
+            r"replay by time needs strictly increasing rows \(sample from sim\)$"
+        )):
+            pipe.step(now=.05, honor_rates=True)
+    finally:
+        pipe.close_stepper()
+    store = Storage.open(path)
+    binding = Binding.from_storage(store)
+    assert store.times.tolist() == [0.]
+    assert binding.value("heartbeat", "fired").at(0.) is True
+    assert binding.value("sim", "fired").at(0.) is False
+
+
 def test_recorded_run_keeps_row_times_with_fresh_inputs(tmp_path):
     pytest.importorskip("pyarrow")
 
