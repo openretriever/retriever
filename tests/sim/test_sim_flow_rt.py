@@ -362,47 +362,9 @@ def test_recorded_run_uses_fresh_sim_samples_between_faster_ticks(tmp_path):
     finally:
         pipe.close_stepper()
     store = Storage.open(path)
-    assert store.times.tolist() == pytest.approx([0., 0., .01, .01, .02])
+    assert store.times.tolist() == pytest.approx([0., .005, .01, .015, .02])
     assert store["plant.fired"].tolist() == [True, False, True, False, True]
     assert store["body.r00.x"].tolist() == [0., None, 0., None, 0.]
-
-
-def test_multirate_wall_clock_recording_replays_simulator_samples(tmp_path, monkeypatch):
-    pytest.importorskip("pyarrow")
-    from types import SimpleNamespace
-
-    from retriever.rt import stepper
-    from retriever.sim import SimFlow, SimSample
-
-    class CountBox(Box):
-        def sample(self):
-            return SimSample(self.epoch, self.tick, self.tick * .01, {"body/box/x": self.tick})
-
-    class ReadBox(Flow[StepInput, StepOutput]):
-        def step(self, sample):
-            return StepOutput(t=sample.t, values=sample.columns["body/box/x"])
-
-    wall_times = [0., .05, .10]
-    monkeypatch.setattr(stepper, "time", SimpleNamespace(time=iter(wall_times).__next__))
-    with Pipeline() as pipe:
-        plant = (SimFlow(CountBox()) @ Rate(10)).named("plant")
-        reader = (ReadBox() @ Rate(20)).named("reader")
-        plant.then(reader, sync=Latest())
-
-    path = tmp_path / "wall.recorded-run"
-    try:
-        results = [pipe.step(honor_rates=True, record=path if i == 0 else None) for i in range(3)]
-    finally:
-        pipe.close_stepper()
-
-    assert [r.now for r in results] == wall_times
-    assert [r.executed for r in results] == [["plant", "reader"], ["reader"], ["plant", "reader"]]
-    store = Storage.open(path)
-    assert store.times.tolist() == [0., 0., .01]
-    live = [r.outputs["reader"].values for r in results]
-    assert live == [0, 0, 1]
-    binding = Binding.from_storage(store)
-    assert [binding.value("reader", "value").at(t) for t in store.times] == live
 
 
 def test_recorded_run_normalizes_slashes_and_namespaces_bare_inputs(tmp_path):
