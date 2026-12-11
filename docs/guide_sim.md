@@ -181,11 +181,15 @@ any_in_window = fast.latch(reset=window_start(fast, period=1.0))
 assert [any_in_window.at(t) for t in (1.0, 2.0, 3.0)] == [True, False, True]
 ```
 
-Pass sorted `times=` for an irregular slow clock. The first listed tick
-closes the initial window and the last listed tick ends the clock. Missing
-fast values still count as samples when choosing the reset tick. A window
-with no fast samples has no reset tick. In a NumPy `schedule="tick"` step
-program, step on the fast sampling times.
+With `period=`, the slow ticks form the fixed grid `origin + k * period`.
+`rate_ticks(period=...)` and `Binding.clock(period=...)` keep a row once
+a period has passed since the last kept row.
+
+Pass sorted `ticks=` for an irregular slow clock and leave `origin` at 0.0.
+The first listed tick closes the initial window and the last listed tick ends
+the clock. Missing fast values still count as samples when choosing the reset
+tick. A window with no fast samples has no reset tick. In a NumPy
+`schedule="tick"` step program, step on the fast sampling times.
 
 ---
 

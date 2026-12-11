@@ -7,9 +7,9 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
-- `retriever.sim.clock.window_start()` marks the first fast sample in each
-  slow clock window for reductions such as a resettable latch.
-
+- `retriever.sim.clock.window_start(like, *, period=None, ticks=None, origin=0.0)`
+  marks the first fast sample in each slow clock window for reductions such as
+  a resettable latch.
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:

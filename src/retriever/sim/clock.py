@@ -519,20 +519,24 @@ def rate_ticks(times: Any, *, period: float, tol: Optional[float] = None, after:
     return out[np.isin(out, _real_times("on", on))]    # float times, as the given times become
 
 
-def window_start(like: Behavior, *, period: float | None = None, times: Any = None,
+def window_start(like: Behavior, *, period: float | None = None, ticks: Any = None,
                  origin: float = 0.0) -> Behavior[bool]:
     """Mark the first sample of each slow window on ``like``'s schedule.
 
-    Pass exactly one of ``period`` or ``times``. Each slow tick closes a
-    window ``(previous_tick, tick]``. Periodic ticks are ``origin + k * period``.
-    For explicit ticks, the first window has no lower bound and there are
-    no windows after the last tick. Missing values in ``like`` still count
-    as samples on its schedule.
+    Pass exactly one of ``period`` or ``ticks``. Each slow tick closes a
+    window ``(previous_tick, tick]``. With ``period``, the slow ticks form the
+    fixed grid ``origin + k * period``. The ``rate_ticks(period=...)`` and
+    ``Binding.clock(period=...)`` helpers keep a row once a period has passed since
+    the last kept row. With explicit ``ticks``, leave ``origin`` at 0.0. The
+    first window has no lower bound and there are no windows after the last
+    tick. Missing values in ``like`` still count as samples on its schedule.
     """
-    if (period is None) == (times is None):
-        raise ValueError("window_start: pass exactly one of period or times")
-    if period is None:
-        ticks = _ticks(times, "times").copy()
+    if (period is None) == (ticks is None):
+        raise ValueError("window_start: pass exactly one of period or ticks")
+    if ticks is not None:
+        if origin != 0.0:
+            raise ValueError("window_start: origin must be 0.0 with explicit ticks")
+        ticks = _ticks(ticks, "ticks").copy()
 
         def end_at(t: float) -> float | Fraction | None:
             k = bisect_left(ticks, t)
