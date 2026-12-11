@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from retriever import Behavior
+from retriever.flow import StepFlow, StepInput
 from retriever.rt import step
 from retriever.rt.step import Masked, StepInputError, step_program
 
@@ -207,3 +208,56 @@ def test_masked_payload_in_batch(batch_backend):
     assert out["x"].data.tolist() == [1.5, 0.0]
     assert out["positive"].known.tolist() == [True, False]
     assert out["positive"].data[0].item() is True
+
+
+@pytest.mark.parametrize("value", [[True, 7], (np.bool_(True), 7)])
+def test_mixed_integer_sequence_is_invalid_in_step_replay_and_flow(value):
+    x = Behavior(lambda _: value, dtype=int, shape=(2,))
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    with pytest.raises(step.StepInputTypeError, match="expected integer"):
+        program.step(program.init(), 0.0, {"x": value})
+    with pytest.raises(step.StepInputTypeError, match="expected integer"):
+        program.replay([0.0])
+    flow = StepFlow(program)
+    before = flow.state
+    with pytest.raises(step.StepInputTypeError, match="expected integer"):
+        flow.step(StepInput(t=0.0, columns={"x": value}))
+    assert flow.state is before
+
+
+def test_refusal_skips_invalid_sequence_for_observers():
+    x = Behavior.sampled([0.0], [[0, 0]])
+    previous = x.prev()
+    program = step_program(previous, {"x": x}, schedule="tick", strict_inputs=True,
+                           refusal_observers=[previous])
+    refused = program.refuse(program.init(), 0.0, {"x": [True, 7]})
+    assert program.step(refused, 0.0, {"x": [1, 2]})[1] is None
+
+
+def test_mixed_integer_batch_sequence_is_invalid(batch_backend):
+    options, _ = batch_backend
+    x = Behavior.sampled([0.0], [0])
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True, **options)
+    with pytest.raises(step.StepInputTypeError, match="expected integer"):
+        program.step_batch(None, 0.0, {"x": [True, 7]}, row_ids=[0, 1])
+
+
+@pytest.mark.parametrize("dtype, value", [
+    (float, [[True, 7.5]]),
+    (int, [[1, 2.0]]),
+    (bool, [[True, 0]]),
+])
+def test_nested_sequences_use_scalar_rules(dtype, value):
+    x = Behavior(lambda _: None, dtype=dtype, shape=(1, 2))
+    program = step_program(x, {"x": x}, strict_inputs=True)
+    with pytest.raises(step.StepInputTypeError, match="x"):
+        program.step(program.init(), 0.0, {"x": value})
+
+
+def test_large_python_integer_has_the_same_value_in_step_and_batch():
+    x = Behavior.sampled([0.0], [0])
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    big = 2**100
+    _, out = program.step_batch(None, 0.0, {"x": [big]}, row_ids=[0])
+    assert out.known.tolist() == [True]
+    assert out.data.tolist() == [program.step(program.init(), 0.0, {"x": big})[1]] == [big]

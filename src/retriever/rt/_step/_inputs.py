@@ -49,6 +49,14 @@ def _scalar_error(value: Any, allowed: str, expected: str, np: Any) -> str | Non
     return None
 
 
+def _element_error(elements: Any, allowed: str, expected: str, np: Any) -> str | None:
+    for element in elements:
+        reason = _scalar_error(element, allowed, expected, np)
+        if reason is not None:
+            return reason
+    return None
+
+
 def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
                 batch_size: int | None, tensor: TorchKernels | None) -> tuple[Any, str | None]:
     """Return the value safe for ingestion and a reason if admission failed."""
@@ -64,6 +72,7 @@ def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
     elif masked:
         value, known = np.ma.getdata(value), ~np.ma.getmaskarray(value)
 
+    sequence = isinstance(value, (list, tuple))
     on_tensor = torch is not None and isinstance(value, torch.Tensor)
     if on_tensor:
         data = value
@@ -71,7 +80,8 @@ def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
     else:
         try:
             # Keep the original element types until the mask has selected known values.
-            data = np.asarray(value, dtype=object) if masked and not isinstance(value, np.ndarray) else np.asarray(value)
+            preserve_elements = sequence or (masked and not isinstance(value, np.ndarray))
+            data = np.asarray(value, dtype=object if preserve_elements else None)
         except (ValueError, TypeError, OverflowError):
             return value, _NOT_RECTANGULAR
         kind = "i" if isinstance(value, int) and not isinstance(value, bool) else data.dtype.kind
@@ -87,6 +97,17 @@ def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
 
     if masked:
         return _admit_masked(data, known, dtype, allowed, expected, np, tensor, on_tensor)
+    if sequence:
+        reason = _element_error(data.flat, allowed, expected, np)
+        if reason is not None:
+            return value, reason
+        if not data.size:
+            return np.empty(data.shape, dtype=dtype), None
+        if dtype.kind in "iu" and np.asarray(value).dtype.kind not in "iu":
+            # NumPy can infer object for oversized integers, or float for
+            # signed/unsigned mixtures. Keep the exact integers in both cases.
+            return data, None
+        return value, None
     if kind not in allowed:
         return value, _type_error(value, expected)
     if kind == "f" and not bool((torch.isfinite(data) if on_tensor else np.isfinite(data)).all()):
@@ -125,10 +146,9 @@ def _admit_masked(data: Any, known: Any, dtype: Any, allowed: str, expected: str
         np.copyto(clean, data, where=known)
     else:
         elements = data[known]
-        for element in elements:
-            reason = _scalar_error(element, allowed, expected, np)
-            if reason is not None:
-                return data, reason
+        reason = _element_error(elements, allowed, expected, np)
+        if reason is not None:
+            return data, reason
         values = np.asarray(list(elements)) if elements.size else np.empty(0, dtype=dtype)
         if dtype.kind in "iu" and values.dtype.kind not in "iu":
             values = np.asarray(list(elements), dtype=object)
