@@ -2,36 +2,45 @@
 20_simulator_live_loop.py - Check rules while a simulator runs
 
 A schema Binding names the simulator signals. The rules are compiled once
-with step_program(schedule="tick"). A StepFlow then advances them one
-physics step at a time. The simulator here is a plain Python loop. The same
-pattern works with any step-based simulator: copy its values into the
-columns on each step.
+with step_program(schedule="tick"). SimFlow reads a committed sample and
+advances the adapter, and StepFlow evaluates the rules at each sample time.
+The tick schedule keeps the rules live after the one-row schema ends.
 
 Run:
   pixi run python -m examples.tutorial.d_closed_loop_state_feedback.20_simulator_live_loop
 """
 
 from retriever import Behavior
-from retriever.flow import Flow, Latest, Pipeline, Rate, StepFlow, StepInput, StepOutput, Trigger
+from retriever.flow import Flow, Latest, Pipeline, Rate, StepFlow, StepOutput, Trigger
 from retriever.rt.step import step_program
-from retriever.sim import Binding
+from retriever.sim import Binding, SimEffects, SimFlow, SimSample
 
 DT = 0.1
 
 
-class PushedBox(Flow[None, StepInput]):
+class PushedBox:
     """A box pushed for 0.3 s, then slowed by friction."""
 
-    def reset(self) -> None:
-        self.t, self.x, self.vx = 0.0, 0.0, 0.0
+    def __init__(self):
+        self.tick = 0
+        self.x = self.vx = self.force = 0.0
 
-    def step(self, _) -> StepInput:
-        sample = StepInput(t=round(self.t, 6), columns={"body/box/x": self.x, "body/box/vx": self.vx})
-        force = 2.0 if self.t < 0.3 else -6.0 * self.vx
-        self.vx = round(self.vx + force * DT, 6)
+    def sample(self):
+        t = round(self.tick * DT, 6)
+        return SimSample(0, self.tick, t, {"body/box/x": self.x, "body/box/vx": self.vx})
+
+    def apply(self, effects):
+        self.force = dict(effects.writes)["force"]
+
+    def advance(self):
+        self.vx = round(self.vx + self.force * DT, 6)
         self.x = round(self.x + self.vx * DT, 6)
-        self.t += DT
-        return sample
+        self.tick += 1
+
+
+def push(sample, _command):
+    force = 2.0 if sample.time < 0.3 else -6.0 * sample.values["body/box/vx"]
+    return SimEffects(sample.epoch, sample.tick, sample.time, sample.tick + 1, (("force", force),))
 
 
 class Report(Flow[StepOutput, None]):
@@ -63,7 +72,9 @@ def main() -> None:
 
     # 4. Run the simulator and the rules together in a Pipeline.
     pipe = Pipeline("simulator_live_loop")
-    simulator = PushedBox() @ Rate(hz=1 / DT)
+    plant = SimFlow(PushedBox(), push)
+    plant.check_inputs(program)
+    simulator = plant @ Rate(hz=1 / DT)
     rules = StepFlow(program) @ Trigger("columns")
     report = Report() @ Trigger("values")
     pipe.connect(simulator, rules, sync=Latest())
