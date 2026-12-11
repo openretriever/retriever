@@ -754,4 +754,28 @@ or `numpy_to_column()`. With at least one string item, Arrow saves the column as
 row, an empty list, and a list containing `None` remain distinct. Use
 `numpy_to_column(..., encoding="json")` for lists with mixed item types.
 
+#### Build storage from records
+
+`Storage.from_records()` accepts an iterable of parsed rows, such as JSONL
+records. Each row is a mapping with string keys and a non-None timestamp
+under the top-level `time` key, which defaults to `"time_s"`.
+
+```python
+from retriever.storage import Storage
+
+store = Storage.from_records([
+    {"time_s": 0.0, "sensor": {"temp": 18.0}, "channels": [1, 2]},
+    {"time_s": 0.1, "channels": [1]},
+])
+assert store.names == ("time_s", "sensor.temp", "channels")
+assert store["sensor.temp"].tolist() == [18.0, None]
+```
+
+Nested keys join with `sep="."` by default. Data columns follow first
+appearance, and lists stay as row values. A missing key or a `None` value
+uses the missing-value handling of `from_pylists()`. An empty mapping adds
+no column and leaves that row masked in any columns under the key. Distinct
+paths that produce the same name raise `ValueError`, as do empty inputs or
+missing times.
+
 For lineage (FRP behaviors and events, stepper semantics), see [Concepts and Lineage](/concepts/lineage/).

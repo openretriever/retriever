@@ -14,7 +14,7 @@ import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, Iterable, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
 from retriever._internal.optional import arrow_module, np_module, np_or_none
 from retriever._internal.sample_values import merge_initial, out, sampled_meta, uniform_meta
@@ -542,6 +542,55 @@ class Storage:
         meta[time] = ColumnMeta(np.dtype(float) if np is not None else None, (), False)
         store = cls(backend="python", base=base, meta=meta, time=time, length=len(t), metadata=metadata)
         return store if chosen == "python" else store._convert(chosen)
+
+    @classmethod
+    def from_records(cls, records: Iterable[Mapping[str, Any]], *, time: str = "time_s", sep: str = ".",
+                     metadata: Optional[Mapping[str, str]] = None, backend: Optional[str] = None) -> "Storage":
+        """Build columns from row mappings and delegate conversion to :meth:`from_pylists`.
+
+        Each row must be a mapping with string keys and a non-None value
+        for the top-level ``time`` key. Nested mappings flatten with ``sep``.
+        Lists stay as values. An empty mapping adds no column, and its
+        row is masked in any columns under that key. Data columns follow
+        first appearance, and missing keys contribute ``None``. Distinct paths
+        that produce the same column name raise ``ValueError``.
+        """
+        def leaves(row: Mapping[str, Any], index: int,
+                   prefix: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Any]]:
+            for key, value in row.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"Storage.from_records: record {index} must have string keys")
+                if not prefix and key == time:
+                    continue
+                path = (*prefix, key)
+                if isinstance(value, Mapping):
+                    yield from leaves(value, index, path)
+                else:
+                    yield path, value
+
+        times = []
+        columns: dict[str, list[Any]] = {}
+        paths = {time: (time,)}
+        for i, row in enumerate(records):
+            if not isinstance(row, Mapping):
+                raise ValueError(f"Storage.from_records: record {i} must be a mapping")
+            timestamp = row[time] if time in row else None
+            if timestamp is None:
+                raise ValueError(f"Storage.from_records: record {i} requires a non-None value for time key {time!r}")
+            times.append(timestamp)
+            for column in columns.values():
+                column.append(None)
+            for path, value in leaves(row, i):
+                name = sep.join(path)
+                if paths.setdefault(name, path) != path:
+                    raise ValueError(f"Storage.from_records: column name collision for {name!r}")
+                if name in columns:
+                    columns[name][-1] = value
+                else:
+                    columns[name] = [None] * i + [value]
+        if not times:
+            raise ValueError("Storage.from_records: expected at least one record")
+        return cls.from_pylists(times, columns, time=time, metadata=metadata, backend=backend)
 
     @classmethod
     def from_arrow(cls, table: Any, *, time: Optional[str] = None, backend: Optional[str] = None,

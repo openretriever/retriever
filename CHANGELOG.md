@@ -13,6 +13,8 @@ under "Changed" or "Breaking changes".
   string item. Empty lists, null rows, and null items are supported. Tuple rows
   read back as lists. The Arrow type survives re-encoding when all visible
   rows are empty or null.
+- `Storage.from_records()` builds columns from parsed row mappings with
+  flattened keys, first-seen column order, and masks for missing values.
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:
