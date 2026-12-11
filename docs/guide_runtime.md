@@ -69,6 +69,7 @@ More details: `docs/guides/debugging.md`.
 ### Record + replay (stepper-first)
 
 For deterministic persisted recording, prefer `pipe.record(...)`.
+A recording supports at most one `.rrd` destination across the primary and mirrors.
 
 If you use `pipe.run(record=...)`, you must opt into the in-process backend explicitly:
 

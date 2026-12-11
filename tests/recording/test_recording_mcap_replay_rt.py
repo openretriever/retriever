@@ -9,7 +9,13 @@ import pytest
 from retriever.config import RecordConfig
 from retriever.flow import Flow, Pipeline, Rate, io
 from retriever.lib.mcap import MCAPWriter
-from retriever.recording import CompositeRecordingSink, build_recording_sink, open_recording_reader
+from retriever.recording import (
+    CompositeRecordingSink,
+    McapRecordingSink,
+    RrdRecordingSink,
+    build_recording_sink,
+    open_recording_reader,
+)
 from retriever.rt.stepper import StepResult
 
 
@@ -293,6 +299,30 @@ def test_recording_to_parent_alias_publishes_once(tmp_path):
     mirror = alias / first.name
     Pipeline().record(RecordConfig(first, mirrors=(mirror,)), steps=1)
     assert Storage.open(first)["run.tick"].tolist() == [0]
+
+
+@pytest.mark.parametrize("primary_suffix", [".rrd", ".mcap"])
+def test_recording_refuses_two_rrd_destinations_before_open(tmp_path, monkeypatch, primary_suffix):
+    pytest.importorskip("rerun")
+    primary = tmp_path / "new" / f"primary{primary_suffix}"
+    first_rrd = tmp_path / "new" / "first.rrd"
+    second_rrd = tmp_path / "new" / "second.rrd"
+    mirrors = (first_rrd,) if primary_suffix == ".rrd" else (first_rrd, second_rrd)
+    opened = []
+
+    def track_open(open_sink):
+        def tracked(sink):
+            opened.append(sink.path)
+            return open_sink(sink)
+        return tracked
+
+    for sink_type in (McapRecordingSink, RrdRecordingSink):
+        monkeypatch.setattr(sink_type, "open", track_open(sink_type.open))
+
+    with pytest.raises(ValueError, match=r"^RecordConfig: at most one \.rrd destination per recording$"):
+        Pipeline().record(RecordConfig(primary, mirrors=mirrors), steps=1, dt=.1)
+    assert opened == []
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_in_process_viewer_start_failure_rolls_back_recording(tmp_path, monkeypatch):

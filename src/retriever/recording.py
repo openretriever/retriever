@@ -289,7 +289,7 @@ def _recorded_run_value(value: Any) -> Any:
     return value
 
 
-def _preflight_recording_target(path: Path, *, recorded_run: bool = False) -> Path:
+def _resolve_recording_target(path: Path, *, recorded_run: bool = False) -> Path:
     if recorded_run:
         _validate_recorded_run_target(path)
     path = path.resolve()
@@ -297,11 +297,14 @@ def _preflight_recording_target(path: Path, *, recorded_run: bool = False) -> Pa
         if path.is_dir():
             raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
         _reject_recorded_run_suffix(path, writer="recording")
+    return path
+
+
+def _prepare_recording_target(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     for target in (path.parent, path):
         if target.exists() and not os.access(target, os.W_OK):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
-    return path
 
 
 def _create_recording_file(path: Path) -> os.stat_result | None:
@@ -352,7 +355,7 @@ class CompositeRecordingSink:
                 new_sinks.append(sink)
                 continue
             recorded_run = isinstance(sink, _RecordedRunSink)
-            sink.path = _preflight_recording_target(sink.path, recorded_run=recorded_run)
+            sink.path = _resolve_recording_target(sink.path, recorded_run=recorded_run)
             if sink.path in seen:
                 if seen[sink.path] is not type(sink):
                     raise ValueError(f"recording: conflicting formats for destination {sink.path}")
@@ -363,6 +366,10 @@ class CompositeRecordingSink:
             else:
                 new_sinks.append(sink)
         sinks = new_sinks + existing_sinks
+        if sum(isinstance(sink, RrdRecordingSink) for sink in sinks) > 1:
+            raise ValueError("RecordConfig: at most one .rrd destination per recording")
+        for path in seen:
+            _prepare_recording_target(path)
         with ExitStack() as opened:
             for sink in sinks:
                 sink.open()
@@ -411,7 +418,8 @@ class McapRecordingSink:
 
         if self._writer is not None:
             return
-        self.path = _preflight_recording_target(self.path)
+        self.path = _resolve_recording_target(self.path)
+        _prepare_recording_target(self.path)
         writer = MCAPWriter(self.path, lossless=self.lossless)
         self._created_file = _create_recording_file(self.path)
         try:
@@ -472,7 +480,8 @@ class RrdRecordingSink:
 
         if self._manager is not None:
             return
-        self.path = _preflight_recording_target(self.path)
+        self.path = _resolve_recording_target(self.path)
+        _prepare_recording_target(self.path)
         cfg = RerunConfig(
             mode="record",
             recording_path=str(self.path),

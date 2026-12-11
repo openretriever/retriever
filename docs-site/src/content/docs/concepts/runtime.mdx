@@ -200,7 +200,8 @@ Record with `pipe.record(...)` (in-process) to MCAP or RRD; replay drives the sa
 An existing MCAP or RRD destination is replaced when its writer opens. It stays
 replaced if startup or a later step fails. A failed startup removes any new
 recording file it created. A recorded-run destination must be a new path
-or an empty directory.
+or an empty directory. A recording supports at most one `.rrd` destination
+across the primary and mirrors.
 
 To preserve bytes, tuples and array shapes in MCAP, use `RecordConfig(path="session.mcap", mcap_lossless=True)` or `MCAPWriter("session.mcap", lossless=True)`. The opt-in format requires string keys in mappings and a reader that supports it.
 
