@@ -10,6 +10,7 @@ import pytest
 np = pytest.importorskip("numpy")
 
 from retriever import Behavior, EventStream, Events as AdapterEvents, Stream  # noqa: E402
+from retriever.rt.step import step_program  # noqa: E402
 import retriever.sim as sim_pkg  # noqa: E402
 from retriever.sim import (  # noqa: E402
     Binding,
@@ -726,6 +727,48 @@ def test_items_of_a_sparse_entry_read_each_recorded_value():
         sim = Binding.from_series(T3, {"device/d/items": Sparse(rows, values)})
         got = sim.device("d").items("items", ["a"])
         assert [None if v is None else int(np.asarray(v)[0]) for v in (got.at(t) for t in T3)] == want
+
+
+def test_step_infers_sparse_inputs_and_keeps_constant_fills():
+    sim = Binding.from_series(T, {
+        "joint/arm/q": [1., 2., 3., 4., 5.],
+        "body/box/z": Sparse([1, 3], [0.5, 0.7]),
+        "body/box/fill": Constant(2.0),
+    })
+    dense, sparse = sim.joint("arm").q, sim.body("box").z
+    fill = sim.body("box").fill
+    outputs = {"sparse": sparse, "mixed": dense + sparse.default(fill)}
+    program = step_program(outputs)
+    assert set(program.inputs) == {"joint/arm/q", "body/box/z"}
+    assert program.replay(T)[1] == [{name: s.at(t) for name, s in outputs.items()} for t in T]
+
+
+def test_step_infers_unavailable_leaf_but_refuses_to_read_it():
+    sim = Binding.from_series(T, {}, unavailable=["contact"])
+    program = step_program(sim.group("contact", "pad")["f"])
+    assert set(program.inputs) == {"contact/pad/f"}
+    with pytest.raises(InputNotAvailable, match="contact/pad/f"):
+        program.read_inputs(0.0)
+
+
+@pytest.mark.parametrize("path", ["joint/arm/q", "body/box/z"])
+def test_step_freeze_guard_keeps_row_schedule_under_a_coarse_binding(path):
+    sim = Binding(T, {"joint/arm/q": [1., 2., 3., 4., 5.],
+                      "body/box/z": Sparse([1, 3], [0.5, 0.7])}, on=T[::2])
+    kind, name, field = path.split("/")
+    value = sim.group(kind, name)[field]
+    program = step_program(value.default(0.0).frozen_after(0.1))
+    with pytest.raises(ValueError, match="frozen_after"):
+        program.replay(T[::2])
+
+
+def test_step_infers_distinct_inputs_for_sparse_items_on_one_path():
+    sim = Binding.from_series(T, {"device/d/items": Sparse([0, 2], [{"a": 1, "b": 2}, {"a": 9, "b": 8}])})
+    group = sim.device("d")
+    a, b = group.items("items", ["a"]).single(), group.items("items", ["b"]).single()
+    program = step_program({"a": a, "b": b})
+    assert len(program.inputs) == 2
+    assert program.replay(T)[1] == [{"a": a.at(t), "b": b.at(t)} for t in T]
 
 
 def test_events_reads_an_iterator_of_kinds_once():

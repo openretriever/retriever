@@ -94,6 +94,7 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Seque
 import numpy as np
 
 import retriever
+from retriever.flow import _behavior_values as _bv
 from retriever.flow._stream_walk import walk_streams
 from retriever.flow.types import Behavior, StreamExpr, TimedBuffer
 from retriever.sim.clock import (Reference, _hz, _leaf_types, _real_scalar, _real_times, _real_values, _ticks,
@@ -1132,7 +1133,9 @@ class Binding:
 
     def _sparse_leaf(self, raw: Behavior, path: str, *, rows: Optional[np.ndarray] = None,
                      **extra: Any) -> Behavior:
-        leaf = _sourced(raw.on(self._clock), path, sparse=True, **extra)
+        raw = Behavior(raw.sample, schedule=_bv.FixedTimes(self.rows))
+        source = _sourced(raw, path, sparse=True, **extra)
+        leaf = _sourced(source.on(self._clock), path, sparse=True, **extra)
         self._sparse_leaves[id(leaf)] = leaf
         self._sparse_rows[id(leaf)] = np.empty(0, dtype=np.int64) if rows is None else rows
         return leaf

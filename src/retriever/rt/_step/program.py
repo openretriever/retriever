@@ -25,7 +25,8 @@ is reported as missing (``None`` or a masked element).
 The optional Torch backend returns tensor data and masks instead (see :func:`step_program`).
 
 Inputs. ``inputs`` maps names to the Behaviors that are filled from outside (``None`` takes every
-``Behavior.sampled`` and ``Behavior.hold`` source under the outputs). The caller passes one
+``Behavior.sampled`` and ``Behavior.hold`` data source and named dynamic Binding leaf under the
+outputs). The caller passes one
 column per input that an output reads at each step: a value in the public form, or
 ``Masked(data, known)``; a declared input that no output reads needs no column. Nothing
 below an input is compiled. Any other node the compiler cannot run raises
@@ -450,6 +451,8 @@ class StepProgram:
             return False
         e = s.expr
         if e.op == "sampled":
+            return True
+        if not e.operands and e.op != "constant" and isinstance(e.params.get("source"), str):
             return True
         return e.op == "hold" and not _built_events(e.params.get("stream"))
 
@@ -1183,7 +1186,8 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
 
     ``outputs`` is a Behavior (or a ``rising()`` EventStream), a sequence or a mapping of them;
     ``step`` returns the outputs in the same structure. ``inputs`` maps names to the Behaviors the
-    caller fills at each step (``None``: every ``Behavior.sampled`` and ``Behavior.hold`` source).
+    caller fills at each step (``None``: sampled and held data sources and named dynamic
+    Binding leaves). Unavailable Binding leaves raise when ``read_inputs()`` samples them.
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
 
