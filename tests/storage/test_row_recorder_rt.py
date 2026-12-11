@@ -135,3 +135,15 @@ def test_row_recorder_zero_window_keeps_only_latest_timestamp(tmp_path):
         for t in (math.nextafter(latest, -math.inf), latest, latest):
             writer.append({"time_s": t})
     assert Storage.open(path).times.tolist() == [latest, latest]
+
+
+def test_finite_retention_window_expires_overflowing_elapsed_time(tmp_path):
+    import sys
+
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder
+
+    writer = RowRecorder(tmp_path / "max-window.recorded-run", keep_last_s=sys.float_info.max)
+    for t in (-1e308, 1e308):
+        writer.append({"time_s": t})
+    assert writer.close().rows == 1
