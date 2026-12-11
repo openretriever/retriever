@@ -269,6 +269,32 @@ def test_graph_parameter_equality_falls_back_to_identity():
     assert build(param) != build(OpaqueParam())
 
 
+@pytest.mark.parametrize("case", ["ordered-dict", "mask", "scalar-dtype"])
+def test_graph_parameter_equality_keeps_value_distinctions(case):
+    from collections import OrderedDict
+
+    if case == "ordered-dict":
+        left, right = OrderedDict([("a", 1), ("b", 2)]), OrderedDict([("b", 2), ("a", 1)])
+    elif case == "mask":
+        left = [np.ma.array([1], mask=[True])]
+        right = [np.ma.array([1], mask=[False])]
+    else:
+        left, right = {"x": np.float32(np.nan)}, {"x": np.float64(np.nan)}
+    assert graph({"g": Behavior.constant(left)}) != graph({"g": Behavior.constant(right)})
+
+
+def test_graph_compares_only_unmasked_array_values():
+    def node(value):
+        return graph({"g": Behavior.constant([value])}).nodes[0]
+
+    masked = node(np.ma.array([91., 1., np.nan], mask=[True, False, False]))
+    equal = node(np.ma.array([29., 1., np.nan], mask=[True, False, False]))
+    assert masked == equal
+    assert hash(masked) == hash(equal)
+    assert masked != node(np.ma.array([91., 2., np.nan], mask=[True, False, False]))
+    assert masked != node(np.array([91., 1., np.nan]))
+
+
 def test_graph_params_keep_a_fixed_schedule():
     b = Behavior.constant(1)
     result = graph({"f": b.on([0, 1])})

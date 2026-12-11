@@ -58,14 +58,29 @@ def _param_equal(left: Any, right: Any, np: Any) -> bool:
     if left is right:
         return True
     if np is not None and (isinstance(left, np.ndarray) or isinstance(right, np.ndarray)):
-        return (isinstance(left, np.ndarray) and isinstance(right, np.ndarray)
-                and left.dtype == right.dtype and left.shape == right.shape
-                and np.array_equal(left, right, equal_nan=left.dtype.kind == "f"))
-    if isinstance(left, dict) and isinstance(right, dict):
+        if not (isinstance(left, np.ndarray) and isinstance(right, np.ndarray)
+                and left.dtype == right.dtype and left.shape == right.shape):
+            return False
+        masked = np.ma.isMaskedArray(left)
+        if masked != np.ma.isMaskedArray(right):
+            return False
+        if masked:
+            if left.dtype.names is not None:
+                return all(_param_equal(left[name], right[name], np) for name in left.dtype.names)
+            mask = np.ma.getmaskarray(left)
+            if not np.array_equal(mask, np.ma.getmaskarray(right)):
+                return False
+            left, right = left.data[~mask], right.data[~mask]
+        return np.array_equal(left, right, equal_nan=left.dtype.kind == "f")
+    if type(left) is dict and type(right) is dict:
         return left.keys() == right.keys() and all(_param_equal(left[key], right[key], np) for key in left)
-    if ((isinstance(left, list) and isinstance(right, list))
-            or (isinstance(left, tuple) and isinstance(right, tuple))):
+    if type(left) is type(right) and type(left) in (list, tuple):
         return len(left) == len(right) and all(_param_equal(a, b, np) for a, b in zip(left, right))
+    if np is not None:
+        left_dtype = left.dtype if isinstance(left, np.generic) else None
+        right_dtype = right.dtype if isinstance(right, np.generic) else None
+        if left_dtype != right_dtype:
+            return False
     float_types = (float,) if np is None else (float, np.floating)
     if isinstance(left, float_types) and isinstance(right, float_types) and isnan(left):
         return isnan(right)
