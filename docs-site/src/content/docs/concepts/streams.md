@@ -462,10 +462,12 @@ assert [complete.at(t) for t in times] == [False, False, True, True]
 | Read at `t` | Read adapter or sync policy | Notes |
 |---|---|---|
 | `Behavior.hold(initial, stream)`, `Behavior.sampled(times, values)`, `stream.latest(now=t)` | `Latest` | the last value stamped at or before `t`; equal timestamps: the last inserted wins in both. Before the first event `Latest` raises `IndexError`; `hold` and `sampled` return `initial` |
-| none | `Hold` | `Hold` returns the newest buffered event without filtering by `now`, and keeps debounce state across calls. It equals `hold` only when the buffer holds no event after `t` and `debounce=0` |
-| none (`stream.within(duration=W, now=t)` gives the same events) | `Window` | `Window` aggregates the events stamped in `[t - W, t]`; when there are none it falls back to the newest buffered event, which can be stamped after `t` |
-| `stream.within(duration=d, now=t)`; `stream.fold_timed` folds over all events at or before `t` | `Events` | with `duration`, `Events` returns the events in `[t - d, t]`; without it, the whole retained buffer, not filtered by `now` |
-| none | `Exact`, `Linear`, `Chunking` | Behaviors compare times exactly and do not interpolate |
+| none | `Hold` | `Hold` samples the newest visible event and keeps debounce state across calls. A rewind clears a cached value stamped after the new read time. |
+| none (`stream.within(duration=W, now=t)` gives the same events) | `Window` | `Window` aggregates the events stamped in `[t - W, t]`; when there are none it falls back to the newest event stamped at or before `t` |
+| `stream.within(duration=d, now=t)`; `stream.fold_timed` folds over all events at or before `t` | `Events` | with `duration`, `Events` returns the events in `[t - d, t]`; without it, all retained events stamped at or before `t` |
+| none | `Exact` | Samples the newest event in `[t - tolerance, t]`. |
+| none | `Linear` | Holds the newest visible value at an explicit read time. |
+| none | `Chunking` | Samples an item from the newest chunk stamped at or before `t`. |
 
 ### Methods that use wall-clock time or call history
 

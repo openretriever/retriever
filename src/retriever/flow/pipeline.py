@@ -341,7 +341,8 @@ class Pipeline:
         ir = self._build_ir()
         return ir.compile(policy=policy, **kwargs)
 
-    def step(self, *, now: Optional[float] = None, dt: Optional[float] = None):
+    def step(self, *, now: Optional[float] = None, dt: Optional[float] = None,
+             honor_rates: bool = False):
         """
         Execute one discrete debugging step in-process.
 
@@ -351,6 +352,7 @@ class Pipeline:
         Args:
             now: Optional wall-clock timestamp to associate with this step.
             dt: Optional logical time delta (seconds) to advance an internal clock.
+            honor_rates: Run periodic flows only when their own clock ticks.
 
         Returns:
             `StepResult` (see `retriever.rt.stepper.StepResult`)
@@ -360,7 +362,48 @@ class Pipeline:
         if self._stepper is None:
             self._stepper = PipelineStepper(self)
 
+        if honor_rates:
+            return self._stepper.step(now=now, dt=dt, honor_rates=True)
         return self._stepper.step(now=now, dt=dt)
+
+    def run_logical(self, until: float, *, start: float = 0.0):
+        """
+        Run the pipeline in deterministic logical time over [start, until).
+
+        Steps at every tick of the pipeline's covering clock (the union of its Rate
+        clocks, nested groups included). Rate flows follow their clock grids,
+        Trigger flows run on new arrivals, and flows run in dependency order.
+        Composite wrappers advance their nested pipelines on every covering tick.
+        The inner clocks determine when those flows run, so a 10 Hz flow inside
+        a wrapper declared at 2 Hz still runs at 10 Hz. For the same inputs and
+        initial state the returned trace is the same on every call.
+
+        Only the periodic ticks of the covering clock are stepped: an input injected
+        between ticks (for example at 0.35 with ticks at 0.3 and 0.4) is read, and
+        wakes Trigger/Hybrid flows, at the next tick. The run starts a fresh rate
+        cursor at `start`, so earlier manual `step()` calls do not suppress its first
+        ticks; Flow state and buffered inputs are kept (call `reset()` for a fresh
+        run). The diagnostic trace retains every step snapshot in memory, so memory
+        use grows with the number of covering ticks. Use recording to capture inputs
+        for replay.
+
+        Returns:
+            List of `StepResult`, one per covering tick.
+        """
+        import math
+
+        from retriever.ir.clock_algebra import covering_clock
+        from retriever.rt.stepper import PipelineStepper
+
+        if not (math.isfinite(start) and math.isfinite(until)):
+            raise ValueError("run_logical requires finite bounds")
+        cover = covering_clock(self._build_ir())
+        if not cover.rates_hz:
+            raise ValueError("run_logical needs at least one Rate clock in the pipeline")
+        if self._stepper is None:
+            self._stepper = PipelineStepper(self)
+        self._stepper.restart_rate_cursor()
+        return [self.step(now=t, honor_rates=True) for t in cover.ticks(start, until)]
 
     def inject_input(
         self,

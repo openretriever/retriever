@@ -26,6 +26,14 @@ under "Changed" or "Breaking changes".
   - `Binding.from_storage()` accepts `paths=` to select and rename columns, `extra_series=` to add series, and `sep=` to set the path separator.
 - **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode`, `StreamEdge`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
 
+- `Pipeline.run_logical(until, *, start=0.0)` runs the pipeline in logical
+  time and returns a list of `StepResult` objects, one per tick of the
+  combined Rate clocks in `[start, until)`. It raises `ValueError` if
+  either bound is non-finite or the pipeline has no Rate clock.
+- `Pipeline.step()` and `PipelineStepper.step()` accept the keyword
+  `honor_rates=False`. Set it to `True` to run periodic flows only when
+  their own clocks tick.
+
 ### Changed
 
 - `EventStream.fold(initial, fn)` raises `ValueError` when sampling reaches a decreasing event timestamp. Earlier samples fold only the leading events with `ts <= t`. Unknown (missing) event sequences now raise `ValueError` (previously `TypeError`). During forward sampling of a growing log, `fold` calls `fn(acc, value)` exactly once per event. It records a `"fold"` stream expression that the NumPy backend of `step_program()` can compile. The six numeric reducers supported by the Torch backend use `fold`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`.
@@ -39,10 +47,26 @@ under "Changed" or "Breaking changes".
 
 - **Missing values and `NaN` handling**: a missing scalar is `None` and missing array elements are masked in `numpy.ma.MaskedArray`. Built-in `Behavior` operators, `Behavior.apply()`, and `Behavior.scan()` treat `NaN` scalars as `None` and `NaN` array elements as masked (`Behavior.map()`, `EventStream.map()`, `EventStream.fold()`, and `EventStream.fold_timed()` pass raw values unchanged, including `NaN`).
 
+- **Causal sync reads**: runtime samples at an explicit time see only events stamped up to that time. Future-only histories give no signal. In-process trigger arrivals for causal adapters wait until their timestamps are visible. Ordinary `Latest()` steps keep their existing arrival policy. `Prev` keeps its strict cutoff and initial value.
+- `Latest(max_age=...)` optionally expires a sample in seconds. The default has no age limit.
+- `Exact` matches only the newest event within its past tolerance. With an explicit read time, `Linear` now holds the newest visible sample. `Hold` drops cached values from a later time after a rewind, open-ended `Events` excludes future events, and `Chunking` raises `IndexError` when no chunk is visible.
+- A direct `Exact` call with an explicit read time raises `IndexError` when
+  no event is visible. It raises `FlowError` when the newest visible event
+  falls outside the tolerance.
+- `Window` still defaults to `agg="last"` and falls back to the newest visible value when no event is in its window. In-process reset now clears adapter state along with the buffers.
+
 ### Breaking
 
 - **`Behavior` equality, hashing, truthiness, and iteration**: `Behavior` no longer uses dataclass field equality. `==`, `!=`, `<`, `<=`, `>`, and `>=` now return a `Behavior` (or an `EventStream` when combined with an `EventStream`) instead of a `bool`. `Behavior` hashes by object identity, while `bool(b)` and `iter(b)` raise `TypeError`. Existing list searches (`b in items`, `items.index(b)`, `items.remove(b)`) raise `TypeError` when comparing unequal `Behavior` instances; use a `dict`, a `set`, or `any(x is b for x in items)`. `Behavior(fn)`, `.at(t)`, and `.sample(t)` are unchanged.
 - **Lazy `EventStream` truthiness and `TimedBuffer` operators**: `bool(stream)` raises `TypeError` on a lazy `EventStream` (so `if b == stream:` fails loudly instead of silently taking the branch); check `stream.events()` (`TimedBuffer`) instead. `TimedBuffer` keeps plain Python `list` operators and truthiness (`bool(buf)`) except when paired with a `Behavior` or lazy `EventStream`.
+
+### Removed
+
+- Remove the unused `retriever.flow.functional`, `retriever.ir.resources`,
+  and `retriever.ir.temporal` modules. Resource labels for placement are
+  planned again; see "Deferred features (TODO)" in `docs/architecture.md`.
+- Move `retriever.rt.backend.dora.benchmarks` out of the package to
+  `scripts/benchmarks/dora_benchmarks.py`.
 
 ## [0.1.0] — 2026-12-06
 

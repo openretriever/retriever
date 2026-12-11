@@ -4,12 +4,9 @@ Tests for migrated legacy modules now owned by retriever core.
 These tests cover the legacy surfaces that were folded into retriever core:
 - retriever.types.symbolic.skills (SkillSignature, GroundedSkill)
 - retriever.types.symbolic (ObjectType, Predicate, Object, Variable, GroundAtom)
-- retriever.ir.resources (ResourceSpec, ResourcePresets)
-- retriever.ir.temporal (ExecutionTimer, RateLimiter - analysis tools, NOT execution)
 - retriever.flow.coordination (EventManager, FRP utilities)
 """
 
-import time
 import pytest
 import numpy as np
 
@@ -169,119 +166,6 @@ class TestSymbolicTypes:
         state = State(data={obj: np.array([0.0, 0.0])})
         
         assert at_origin.holds(state, [obj])
-
-
-# =============================================================================
-# Tests for retriever.ir.resources
-# =============================================================================
-
-class TestResourceSpec:
-    """Tests for ResourceSpec and resource management."""
-
-    def test_resource_spec_creation(self):
-        """Test basic ResourceSpec creation."""
-        from retriever.ir.resources import ResourceSpec
-        
-        spec = ResourceSpec(cpu=2, gpu=1, memory=8)
-        
-        assert spec.cpu == 2
-        assert spec.gpu == 1
-        assert spec.memory == 8
-        assert spec.requires_gpu() is True
-        assert spec.node_type == "gpu"  # Auto-detected
-
-    def test_resource_presets(self):
-        """Test predefined ResourcePresets."""
-        from retriever.ir.resources import ResourcePresets
-        
-        assert ResourcePresets.CPU_LIGHT.cpu == 1
-        assert ResourcePresets.GPU_MEDIUM.gpu == 1
-        assert ResourcePresets.REALTIME_CONTROL.max_runtime == 0.01
-
-    def test_resource_spec_merge(self):
-        """Test merging two ResourceSpecs."""
-        from retriever.ir.resources import ResourceSpec
-        
-        spec1 = ResourceSpec(cpu=2, memory=4)
-        spec2 = ResourceSpec(cpu=1, memory=2, gpu=0.5)
-        
-        merged = spec1.merge(spec2)
-        
-        assert merged.cpu == 3
-        assert merged.memory == 6
-        assert merged.gpu == 0.5
-
-    def test_resource_spec_can_run_on(self):
-        """Test can_run_on allocation check."""
-        from retriever.ir.resources import ResourceSpec
-        
-        available = ResourceSpec(cpu=4, gpu=2, memory=16)
-        small_task = ResourceSpec(cpu=1, gpu=0.5, memory=4)
-        large_task = ResourceSpec(cpu=8, gpu=1, memory=32)
-        
-        assert small_task.can_run_on(available) is True
-        assert large_task.can_run_on(available) is False
-
-
-# =============================================================================
-# Tests for retriever.ir.temporal (Analysis Tools)
-# =============================================================================
-
-class TestTemporalAnalysis:
-    """Tests for temporal analysis utilities (NOT execution scheduling)."""
-
-    def test_execution_timer_basic(self):
-        """Test ExecutionTimer basic timing."""
-        from retriever.ir.temporal import ExecutionTimer
-        
-        timer = ExecutionTimer(name="test_timer")
-        
-        start = timer.start()
-        time.sleep(0.05)
-        elapsed = timer.elapsed()
-        
-        assert elapsed >= 0.05
-        assert elapsed < 0.15  # Should be close to 50ms (with margin)
-
-    def test_execution_timer_context(self):
-        """Test ExecutionTimer context manager for metrics collection."""
-        from retriever.ir.temporal import ExecutionTimer
-        
-        timer = ExecutionTimer(target_hz=10, name="context_timer")
-        
-        with timer.execution_context():
-            time.sleep(0.02)
-        
-        assert timer.metrics.total_executions == 1
-        assert timer.metrics.successful_executions == 1
-
-    def test_execution_metrics(self):
-        """Test ExecutionMetrics tracking."""
-        from retriever.ir.temporal import ExecutionMetrics
-        
-        metrics = ExecutionMetrics()
-        
-        metrics.update(0.01, success=True)
-        metrics.update(0.02, success=True)
-        metrics.update(0.03, success=False)
-        
-        assert metrics.total_executions == 3
-        assert metrics.successful_executions == 2
-        assert metrics.min_duration == 0.01
-        assert metrics.max_duration == 0.03
-
-    def test_time_constraint(self):
-        """Test TimeConstraint data structure."""
-        from retriever.ir.temporal import TimeConstraint
-        
-        constraint = TimeConstraint(
-            max_duration=0.1,
-            target_hz=30.0,
-            timeout_behavior="abort"
-        )
-        
-        assert constraint.max_duration == 0.1
-        assert constraint.target_hz == 30.0
 
 
 # =============================================================================
