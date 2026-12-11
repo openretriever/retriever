@@ -7,9 +7,9 @@ _UNSET = object()
 _SESSION_RECORDING_FORMATS = {"mcap", "rrd", "recorded-run"}
 
 
-def _is_recorded_run_target(path: Path) -> bool:
-    return not path.is_symlink() and (
-        not path.exists() or (path.is_dir() and next(path.iterdir(), None) is None))
+def _validate_recorded_run_target(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and (not path.is_dir() or next(path.iterdir(), None) is not None)):
+        raise ValueError(f"RowRecorder: destination must be a new path or an empty directory: {path}")
 
 
 def _detect_session_recording_format(path: Path) -> Literal["mcap", "rrd", "recorded-run"] | None:
@@ -18,7 +18,7 @@ def _detect_session_recording_format(path: Path) -> Literal["mcap", "rrd", "reco
         return "mcap"
     if suffix == ".rrd":
         return "rrd"
-    if suffix == ".recorded-run" and _is_recorded_run_target(path):
+    if suffix == ".recorded-run":
         return "recorded-run"
     return None
 
@@ -30,6 +30,8 @@ def _validate_session_recording_path(path: Path) -> str:
             f"Unsupported persisted recording path: {path}. "
             "Use a .mcap or .rrd path, or a .recorded-run directory, for session recording."
         )
+    if fmt == "recorded-run":
+        _validate_recorded_run_target(path)
     return fmt
 
 
@@ -67,6 +69,10 @@ class RecordConfig:
                     f"Unsupported RecordConfig.format={self.format!r}. "
                     "Use 'mcap', 'rrd', or 'recorded-run' for persisted session recording."
                 )
+            if _detect_session_recording_format(self.path) == "recorded-run" and self.format != "recorded-run":
+                raise ValueError("RecordConfig: a .recorded-run path requires the recorded-run format")
+            if self.format == "recorded-run":
+                _validate_recorded_run_target(self.path)
         for mirror in self.mirrors:
             _validate_session_recording_path(mirror)
 

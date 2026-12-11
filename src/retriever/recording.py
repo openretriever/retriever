@@ -142,8 +142,9 @@ class _RecordedRunSink:
         from retriever.storage import RowRecorder, arrow_module
 
         if self._writer is None:
+            writer = RowRecorder(self._path)
             arrow_module()
-            self._writer = RowRecorder(self._path)
+            self._writer = writer
             self._held.clear()
             self._epoch = None
             self._time_offset = 0.

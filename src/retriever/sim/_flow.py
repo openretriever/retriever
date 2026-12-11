@@ -9,7 +9,7 @@ from typing import Generic, TypeVar
 from retriever.flow.base import Flow
 from retriever.flow.step_flow import StepInput, StepOutput
 from retriever.rt.step import IOView, StepInputError, StepProgram
-from retriever.rt.stepper import current_step_time
+from retriever.rt.stepper import _current_logical_step_time
 from retriever.sim.source import SimAdapter, SimEffects, SimSample
 
 V = TypeVar("V")
@@ -20,8 +20,8 @@ class SimFlow(Flow[StepOutput | None, StepInput], Generic[V, E]):
     """Sample on the first tick, then apply effects, advance and sample.
 
     On later ticks, ``act(previous_sample, command)`` receives the held
-    StepOutput or None. A scheduled step checks that the adapter and
-    scheduler advanced by the same interval.
+    StepOutput or None. Logical steps check that the adapter and scheduler
+    advanced by the same interval. Wall-clock steps use the sample clock.
     """
 
     def __init__(self, adapter: SimAdapter[V, E],
@@ -56,7 +56,7 @@ class SimFlow(Flow[StepOutput | None, StepInput], Generic[V, E]):
 
     def step(self, cmd: StepOutput | None) -> StepInput:
         last = self._last_sample
-        scheduler_time = current_step_time()
+        scheduler_time = _current_logical_step_time()
         effects = None
         if last is not None:
             if self._act is not None:
@@ -78,7 +78,12 @@ class SimFlow(Flow[StepOutput | None, StepInput], Generic[V, E]):
         elif scheduler_time is not None and self._last_scheduler_time is not None:
             sample_interval = sample.time - last.time
             scheduler_interval = scheduler_time - self._last_scheduler_time
-            if not math.isclose(sample_interval, scheduler_interval, rel_tol=1e-9, abs_tol=1e-12):
+            # Either clock may use epoch timestamps, so allow subtraction
+            # error at the scale of the original readings.
+            sample_ulp = math.ulp(max(abs(last.time), abs(sample.time)))
+            scheduler_ulp = math.ulp(max(abs(self._last_scheduler_time), abs(scheduler_time)))
+            abs_tol = 1e-12 + 8 * max(sample_ulp, scheduler_ulp)
+            if not math.isclose(sample_interval, scheduler_interval, rel_tol=1e-9, abs_tol=abs_tol):
                 raise ValueError(
                     f"SimFlow: sample interval {sample_interval!r} s differs from "
                     f"scheduler interval {scheduler_interval!r} s at tick {sample.tick}")

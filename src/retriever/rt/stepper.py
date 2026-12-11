@@ -43,6 +43,11 @@ _CURRENT_STEP_TIME: ContextVar[Optional[float]] = ContextVar(
 )
 
 
+_CURRENT_LOGICAL_CLOCK: ContextVar[bool | None] = ContextVar(
+    "retriever_current_logical_clock", default=None,
+)
+
+
 _CURRENT_HONOR_RATES: ContextVar[bool] = ContextVar(
     "retriever_current_honor_rates", default=False,
 )
@@ -59,6 +64,11 @@ def _periodic_tick_due(clock: Rate | Hybrid, previous: float | None, now: float)
 def current_step_time() -> Optional[float]:
     """Return the logical time of the active in-process step, if any."""
     return _CURRENT_STEP_TIME.get()
+
+
+def _current_logical_step_time() -> float | None:
+    """Return the active step time when its outermost caller supplied a clock."""
+    return current_step_time() if _CURRENT_LOGICAL_CLOCK.get() else None
 
 
 @dataclass(frozen=True)
@@ -587,6 +597,10 @@ class PipelineStepper:
         for channel in self._delayed:
             channel.advance(step_now)
         step_token = _CURRENT_STEP_TIME.set(step_now)
+        logical = _CURRENT_LOGICAL_CLOCK.get()
+        if logical is None:
+            logical = now is not None or dt is not None
+        logical_token = _CURRENT_LOGICAL_CLOCK.set(logical)
         honor_rates = honor_rates or _CURRENT_HONOR_RATES.get()
         rate_token = _CURRENT_HONOR_RATES.set(honor_rates)
         previous = self._prev_rate_now
@@ -678,6 +692,7 @@ class PipelineStepper:
             )
         finally:
             _CURRENT_HONOR_RATES.reset(rate_token)
+            _CURRENT_LOGICAL_CLOCK.reset(logical_token)
             _CURRENT_STEP_TIME.reset(step_token)
 
     @staticmethod

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
 from retriever._internal.optional import arrow_module, np_module
-from retriever.config import _is_recorded_run_target
+from retriever.config import _validate_recorded_run_target
 from retriever.storage._arrow import numpy_to_column
 from retriever.storage._core import ROWS_FILE, Storage
 from retriever.storage._format import RECORDED_EVENTS_FORMAT, recorded_run_metadata
@@ -52,7 +52,7 @@ class RowRecorder:
         if keep_last_s is not None and (not math.isfinite(keep_last_s) or keep_last_s < 0.):
             raise ValueError("RowRecorder: keep_last_s must be finite and nonnegative")
         self._path = Path(dir)
-        self._check_destination()
+        _validate_recorded_run_target(self._path)
         self._time = time
         self._keep_last_s = keep_last_s
         self._compression = compression
@@ -70,10 +70,6 @@ class RowRecorder:
     def _require_open(self) -> None:
         if self._receipt is not None:
             raise ValueError("RowRecorder: recording is closed")
-
-    def _check_destination(self) -> None:
-        if not _is_recorded_run_target(self._path):
-            raise ValueError(f"RowRecorder: destination must be a new path or an empty directory: {self._path}")
 
     def append(self, row: Mapping[str, Any]) -> None:
         """Append a row with a finite, nondecreasing time."""
@@ -132,11 +128,11 @@ class RowRecorder:
                 events = pa.Table.from_arrays([indices, times, values], schema=schema)
                 sidecar = Storage.from_arrow(events, backend="arrow")
                 sidecar.save(staging / "events.arrow", compression=self._compression)
-            self._check_destination()
+            _validate_recorded_run_target(self._path)
             try:
                 staging.rename(self._path)
             except OSError:
-                self._check_destination()
+                _validate_recorded_run_target(self._path)
                 raise
         self._rows.clear()
         self._receipt = RecordReceipt(self._path, len(rows), len(items))

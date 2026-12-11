@@ -61,7 +61,7 @@ def test_row_recorder_rejects_existing_destination_on_construction(tmp_path, exi
         (path / "rows.arrow").write_text("keep me")
     with pytest.raises(ValueError, match="new path or an empty directory"):
         RowRecorder(path)
-    assert detect_recording_format(path) is None
+    assert detect_recording_format(path) == "recorded-run"
 
 
 def test_row_recorder_rechecks_destination_before_publishing(tmp_path):

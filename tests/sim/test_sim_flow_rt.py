@@ -104,6 +104,22 @@ def test_sim_flow_compares_adapter_and_scheduler_intervals(rate):
         pipe.close_stepper()
 
 
+@pytest.mark.parametrize("dt", [None, .01], ids=["wall-clock", "epoch-based-dt"])
+def test_sim_flow_manual_steps_use_adapter_clock(monkeypatch, dt):
+    from types import SimpleNamespace
+
+    from retriever.rt import stepper
+
+    wall_times = iter([1_800_000_000., 1_800_000_000.0103, 1_800_000_000.021])
+    monkeypatch.setattr(stepper, "time", SimpleNamespace(time=lambda: next(wall_times)))
+    pipe, _ = connect_box()
+    try:
+        results = [pipe.step(dt=dt) for _ in range(3)]
+    finally:
+        pipe.close_stepper()
+    assert [r.outputs["plant"].t for r in results] == [0., .01, .02]
+
+
 def test_held_commands_keep_their_observation_times():
     from retriever.sim import SimEffects
 
@@ -240,7 +256,7 @@ def test_recorded_run_round_trip_and_multirate_rules_replay(tmp_path, runner):
                 sink.write_step(result, i)
         finally:
             sink.close()
-    assert detect_recording_format(path) is None
+    assert detect_recording_format(path) == ("recorded-run" if path.suffix else None)
     trace = open_arrow_trace(path)
     store = Storage.open(path)
     assert trace.rows.names == store.names
@@ -269,6 +285,40 @@ def test_recorded_run_round_trip_and_multirate_rules_replay(tmp_path, runner):
                 mismatches[name] = mismatches.get(name, 0) + 1
     parity = StepParity("mismatch" if mismatches else "match", len(times), compared, mismatches, {}, None)
     assert (parity.status, parity.compared, parity.mismatches) == ("match", 6, {})
+
+
+@pytest.mark.parametrize("occupied", ["file", "directory"])
+@pytest.mark.parametrize("entry", ["handle", "path", "logical", "config", "explicit"])
+def test_recorded_run_refuses_occupied_path_before_first_step(tmp_path, occupied, entry):
+    from retriever.config import RecordConfig
+
+    path = tmp_path / "occupied.recorded-run"
+    sentinel = path
+    if occupied == "directory":
+        path.mkdir()
+        sentinel = path / "sentinel"
+    sentinel.write_bytes(b"original contents")
+
+    pipe, box = connect_box()
+    plant = pipe.get_handle_for_node("plant")
+    try:
+        with pytest.raises(ValueError, match="destination must be a new path or an empty directory"):
+            if entry == "handle":
+                pipe.record(plant, path, steps=1)
+            elif entry == "path":
+                pipe.record(path, steps=1)
+            elif entry == "logical":
+                pipe.run_logical(.02, record=path)
+            elif entry == "config":
+                pipe.record(RecordConfig(path), steps=1)
+            else:
+                pipe.record(RecordConfig(path, format="recorded-run"), steps=1)
+        assert box.calls == []
+    finally:
+        pipe.close_stepper()
+    assert sentinel.read_bytes() == b"original contents"
+    if occupied == "directory":
+        assert list(path.iterdir()) == [sentinel]
 
 
 def test_recorded_run_captures_injected_step_inputs(tmp_path):

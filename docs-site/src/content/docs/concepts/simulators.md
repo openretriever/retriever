@@ -99,9 +99,11 @@ Notes for live loops:
 Put the simulator and controller in a strict Pipeline. Use `Latest()` to
 read the current sample and `Prev()` to apply a controller command from the
 next tick onward. The adapter can advance several physics substeps in one
-interval. Set `Rate` to the reciprocal of the full adapter interval. Starting
-with its second scheduled step, `SimFlow` checks that the sample and
-scheduler times advance by the same amount. Call the simulator's reset before
+interval. Set `Rate` to the reciprocal of the full adapter interval. During
+`run_logical()` and manual steps with `dt=` or `now=`, `SimFlow` checks that
+the sample and scheduler advance by the same interval on consecutive logical
+steps. Wall-clock `pipe.step()` uses the sample clock and skips this interval
+check. Call the simulator's reset before
 the run. `SimFlow.reset()` clears its own clock history.
 
 This example runs a 100 Hz plant and a 10 Hz controller. It saves one Arrow
