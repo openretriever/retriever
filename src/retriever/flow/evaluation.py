@@ -3,13 +3,69 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from math import isnan
 from typing import Any, NamedTuple
 
-from retriever.flow._behavior_values import EventTimes, FixedTimes, SampleTimes
+from retriever._internal.optional import np_or_none
+from retriever.flow._behavior_values import EventTimes, FixedTimes, SampleTimes, StreamExpr
+from retriever.flow._op_kinds import _HOMOGENEOUS, _OpKind, _is_source_leaf, _op_kind
 from retriever.flow._stream_walk import stream_children, walk_streams
 from retriever.flow.types import Behavior, Stream
 
 __all__ = ["StreamEdge", "StreamGraph", "StreamNode", "evaluate", "graph"]
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _NodeParams(Mapping[str, Any]):
+    _data: dict[str, Any]
+
+    def __init__(self, items: Iterable[tuple[str, Any]]):
+        object.__setattr__(self, "_data", dict(items))
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return repr(self._data)
+
+    def __reduce__(self):
+        return type(self), (tuple(self._data.items()),)
+
+    def __hash__(self) -> int:
+        # Parameter values are shared and can be mutable or unhashable.
+        return hash(tuple(sorted(self)))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        if self.keys() != other.keys():
+            return False
+        np = np_or_none()
+        for key in self:
+            left, right = self[key], other[key]
+            if left is right:
+                continue
+            try:
+                if np is not None and (isinstance(left, np.ndarray) or isinstance(right, np.ndarray)):
+                    equal = (isinstance(left, np.ndarray) and isinstance(right, np.ndarray)
+                             and left.dtype == right.dtype and left.shape == right.shape
+                             and np.array_equal(left, right, equal_nan=left.dtype.kind == "f"))
+                elif isinstance(left, float) and isinstance(right, float) and isnan(left):
+                    equal = isnan(right)
+                else:
+                    equal = bool(left == right)
+            except Exception:
+                return False
+            if not equal:
+                return False
+        return True
 
 
 class StreamNode(NamedTuple):
@@ -19,18 +75,50 @@ class StreamNode(NamedTuple):
     shape: tuple[int, ...] | None
     source: str | None
     opaque: bool
+    kind: _OpKind
+    params: Mapping[str, Any] = _NodeParams(())
 
 
 class StreamEdge(NamedTuple):
     operand_id: int
     consumer_id: int
     slot: int | str
+    role: str
 
 
 class StreamGraph(NamedTuple):
     roots: Mapping[str, int]
     nodes: tuple[StreamNode, ...]
     edges: tuple[StreamEdge, ...]
+
+
+_NAMED_OPERANDS = {
+    "latch": ("value", "reset"),
+    "accumulated_when": ("value", "reset"),
+    "default": ("value", "fill"),
+    "last_when": ("value", "gate"),
+    "select": ("control", "true", "false"),
+}
+
+
+def _edge_role(expr: StreamExpr | None, slot: int | str, child: Stream[Any]) -> str:
+    if isinstance(slot, str):
+        return slot
+    assert expr is not None  # Integer slots are expression operands.
+    op = expr.op
+    if op in ("between", "clip"):
+        roles = ("value", *(bound for bound in ("lo", "hi") if expr.params.get(f"has_{bound}")))
+    elif op == "getitem":
+        if slot == 0:
+            return "value"
+        if child.dtype is None:
+            return "key"
+        return "mask" if child.dtype == bool else "index"
+    else:
+        roles = _NAMED_OPERANDS.get(op, ())
+    if slot < len(roles):
+        return roles[slot]
+    return "value" if slot == 0 and op not in _HOMOGENEOUS else "operand"
 
 
 def evaluate(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /) -> Iterator[tuple[float, dict[str, Any]]]:
@@ -43,9 +131,11 @@ def evaluate(outputs: Mapping[str, Behavior[Any]], times: Iterable[float], /) ->
 def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
     """Export recorded stream dependencies in first-visit order, with integer IDs local to this graph.
 
-    Slots are operand indices or parameter names. Opaque nodes include
-    streams without a recorded expression and operations with host functions
-    or schedules whose dependencies are only partially known.
+    Slots are operand indices or parameter names. Roles name how each
+    dependency is used. The kind describes the operation, and the opaque flag
+    identifies streams whose dependencies are only partially known.
+    Node params are a read-only mapping of non-edge parameters whose values
+    are shared with the expression.
     """
     streams = tuple(walk_streams(outputs.values()))
     ids = {id(stream): i for i, stream in enumerate(streams)}
@@ -57,11 +147,16 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
         shape = getattr(stream, "shape", None)
         params = {} if expr is None else expr.params
         source = params.get("source")
+        op = "opaque" if expr is None else expr.op
+        kind = "source" if _is_source_leaf(stream) else _op_kind(op)
         schedule = getattr(stream, "schedule", None)
         host_schedule = callable(schedule) and not isinstance(schedule, (EventTimes, FixedTimes, SampleTimes))
-        nodes.append(StreamNode(i, expr.op if expr is not None else "opaque",
-                                None if dtype is None else str(dtype), shape,
+        children = tuple(stream_children(stream))
+        edge_params = {slot for slot, _ in children if isinstance(slot, str)}
+        node_params = _NodeParams((key, value) for key, value in params.items() if key not in edge_params)
+        nodes.append(StreamNode(i, op, None if dtype is None else str(dtype), shape,
                                 source if isinstance(source, str) else None,
-                                expr is None or callable(params.get("fn")) or host_schedule))
-        edges.extend(StreamEdge(ids[id(child)], i, slot) for slot, child in stream_children(stream))
+                                expr is None or callable(params.get("fn")) or host_schedule, kind, node_params))
+        edges.extend(StreamEdge(ids[id(child)], i, slot, _edge_role(expr, slot, child))
+                     for slot, child in children)
     return StreamGraph({name: ids[id(stream)] for name, stream in outputs.items()}, tuple(nodes), tuple(edges))

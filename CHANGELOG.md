@@ -7,6 +7,7 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
+- Include operation parameters in `StreamNode.params` when exporting a stream graph.
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:
@@ -26,7 +27,7 @@ under "Changed" or "Breaking changes".
   - `retriever.sim.clock`: `Reference`, `rate_ticks(*, period=...)`, `elapsed(..., *, hz=...)`, `reference(..., *, after=..., hz=...)`, `previous_sample`, `frozen_after_reset(..., *, hz=...)`, and `Binding.clock(*, period=...)` using explicit keyword-only `period=` (seconds) and `hz=` (ticks/s).
   - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
   - `Binding.from_storage()` accepts `paths=` to select and rename columns, `extra_series=` to add series, and `sep=` to set the path separator.
-- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode`, `StreamEdge`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
+- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode` with `kind`, and `StreamEdge` with `role`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
   With `inputs=None`, `step_program()` also infers sparse and unavailable
   Binding inputs. Reading an unavailable leaf still raises `InputNotAvailable`.
 

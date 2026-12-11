@@ -633,6 +633,22 @@ Compile a NumPy or Torch program with `schedule="tick"` and `record_first=True` 
 
 Records follow `state.row_ids`. NumPy returns arrays, and Torch keeps its tensors on the state's device. A refilled row starts with a new record. `prog.node_keys()` lists the recorded nodes and their other routes. Name a check as its own output to give it a stable key.
 
+### Inspecting a stream graph
+
+Call `graph({"inside": position.between(hi=limit)})` from
+`retriever.flow.evaluation` to inspect the recorded dependencies without sampling.
+Each node has a `kind` of `source`, `constant`, `pointwise`, `memory`, `frozen`,
+or `opaque`. The `opaque` flag indicates that dependencies may be incomplete,
+even for a known operation such as `apply`.
+The node's `params` is a read-only mapping whose values are shared with the expression.
+
+Each edge keeps its operand index or parameter name in `slot` and describes
+its use in `role`. The upper bound above has role `hi` at slot 1. The latch
+reset has role `reset`, and named parameter edges keep their parameter name.
+Indexing labels the indexed stream `value` at slot 0. A dynamic key has role
+`mask` for a declared boolean dtype, `key` for an undeclared dtype, or `index`
+for other declared dtypes.
+
 ### Columnar storage (`retriever.storage`)
 
 `retriever.storage` provides shared immutable columns indexed by one sorted time axis, with zero-copy row/time/column views (`select()`, `between()`, `rows()`, `Column[...]`) and `Behavior` / `EventTable` projections:

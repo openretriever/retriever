@@ -714,6 +714,22 @@ first_failure = program.first_ticks(state)["warm"].first_false
 
 Use `record_first=True` for every row-scalar node. Use `.all()` or `.any()` to turn a boolean array into one check per row. `program.node_keys()` lists recorded nodes and their other routes through the outputs. Positional route segments can shift when a sibling is inserted before a node. Make a check its own output to give it a stable key.
 
+### Inspecting a stream graph
+
+Call `graph({"inside": position.between(hi=limit)})` from
+`retriever.flow.evaluation` to inspect the recorded dependencies without sampling.
+Each node has a `kind`: `source`, `constant`, `pointwise`, `memory`, `frozen`, or
+`opaque`. The existing `opaque` flag also marks known operations whose host
+functions or schedules may have dependencies outside the graph.
+The node's `params` is a read-only mapping whose values are shared with the expression.
+
+Each edge has a `role` alongside its positional or named `slot`. The upper
+limit above has role `hi` even when it occupies operand slot 1. Named parameter
+edges keep their parameter name, such as `stream` on `hold()` or `schedule` on
+`on()`. Indexing labels the indexed stream `value` at slot 0. A dynamic key
+has role `mask` for a declared boolean dtype, `key` for an undeclared dtype,
+or `index` for other declared dtypes.
+
 ### Columnar storage (`retriever.storage`)
 
 `retriever.storage` provides shared immutable columns indexed by one sorted time axis, with zero-copy row/time/column views (`select()`, `between()`, `rows()`, `Column[...]`) and `Behavior` / `EventTable` projections:

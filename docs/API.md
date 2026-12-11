@@ -352,7 +352,10 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph: ...
 ```
 
 - `evaluate()` yields `(time, samples)` pairs in the supplied time order. Each sample dictionary maps output names to values from `Behavior.at(time)`.
-- `graph()` reads recorded dependencies without sampling. `StreamGraph(roots, nodes, edges)` maps output names to node IDs in `roots`. Each `StreamNode(id, op, dtype, shape, source, opaque)` describes a stream. `opaque` flags dependencies the graph cannot fully describe. Each `StreamEdge(operand_id, consumer_id, slot)` identifies a dependency by operand index, parameter name, or the `"schedule"` slot.
+- `graph()` reads recorded dependencies without sampling. `StreamGraph(roots, nodes, edges)` maps output names to node IDs in `roots`. Each `StreamNode(id, op, dtype, shape, source, opaque, kind, params)` describes a stream and its operation category. `params` is a read-only mapping of non-edge parameters whose values are shared with the expression. `opaque` flags dependencies the graph cannot fully describe. Each `StreamEdge(operand_id, consumer_id, slot, role)` identifies a dependency by operand index or parameter name in `slot` and describes its use in `role`.
+  Operand roles are `value`, `operand`, `lo`, `hi`, `reset`, `fill`, `gate`,
+  `control`, `true`, `false`, `mask`, `index`, and `key`. Stream-valued
+  parameter edges use their parameter names as roles.
 
 Use [step_parity()](#8-per-step-stream-evaluation-retrieverrtstep) from `retriever.rt.step` to compare compiled results with eager samples.
 
