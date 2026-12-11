@@ -34,7 +34,7 @@ Because `retriever-core` depends on neither a physics engine nor a simulator run
 To run Retriever rules inside any step-based physics loop without importing simulator packages into `retriever-core`:
 
 1. Build the rule graph once using a schema `Binding` (for example, a 1-row `Binding.from_series(...)` declaring the paths your simulator publishes).
-2. Compile the outputs with `step_program(..., inputs=..., schedule="tick")`. Use `schedule="tick"` because a live rollout's future timestamps are not known ahead of time; every memory node updates on each step.
+2. Compile the outputs with `step_program(..., inputs=..., schedule="tick")`. Every step is a tick of every clock. To step a slower named clock live, pass `fires=` to `program.step()`.
 3. On each physics step, extract plain NumPy/Python values from your simulator (`mjData`, Isaac tensor views, Gymnasium `obs`/`info`, or your custom loop) and pass them into `prog.step(state, sim_time, columns)`.
 
 The rotation example below requires SciPy in addition to NumPy.
@@ -160,6 +160,7 @@ Use `sim.device(name).events(kind)` or `sim.events()` for the reserved events ki
 - `sim.reference(value, *, after, eps=0.0, clock=None)` / `reference(value, ticks, *, after, origin=0.0, eps=0.0, hz=None)`: returns `Reference(value, ready)` captured at the first tick whose elapsed time is at least `after - eps`.
 - `sim.previous_sample(value, *, clock=None)` / `previous_sample(value, ticks)`: returns `Reference(value, ready)` holding the prior distinct tick (`ready` is `False` until the second distinct tick).
 - `sim.frozen_after_reset(value, seconds, *, clock=None)` / `frozen_after_reset(value, seconds, *, origin=0.0, ticks=None, kept=None, hz=None)`: freezes `value` at `seconds` after reset (`ready` tracks whether the cutoff tick holds data for every read sparse leaf).
+  With `hz=`, a gap-free tick grid supports live freezing. Use the `kept=` and `hz=` combination or a recorded clock with gaps for offline evaluation.
 
 ---
 
