@@ -692,26 +692,25 @@ Torch division by zero marks each affected element unknown. NumPy `step()` raise
 
 #### Finding when a check first failed
 
-Enable first-tick records for a Torch batch and name the check as an output.
+Enable first-tick records for a NumPy or Torch tick program and name the check as an output.
 
 ```python
-import torch
 from retriever import Behavior
 from retriever.rt.step import step_program
 
 temperature = Behavior.sampled([0.0], [0.0])
 program = step_program(
     {"warm": temperature > 20}, inputs={"temperature": temperature},
-    schedule="tick", backend="torch", record_first=["warm"],
+    schedule="tick", record_first=["warm"],
 )
 state, _ = program.step_batch(
-    None, 0.25, {"temperature": torch.tensor([22.0, 18.0])}, row_ids=[10, 11],
+    None, 0.25, {"temperature": [22.0, 18.0]}, row_ids=[10, 11],
 )
 first_failure = program.first_ticks(state)["warm"].first_false
 # Row 10: NaN. Row 11: 0.25.
 ```
 
-`first_false` and `first_unknown` hold the first matching step time `t` for each row, with NaN for “never.” `known_now` is False where the check was unknown at the tick that produced the state. Records follow `state.row_ids`. A refilled row starts a new record, and reading the tensors keeps them on the state's device.
+`first_false` and `first_unknown` hold the first matching step time `t` for each row, with NaN for “never.” `known_now` is False where the check was unknown at the tick that produced the state. Records follow `state.row_ids`. A refilled row starts a new record. NumPy returns arrays, and Torch keeps the tensors on the state's device.
 
 Use `record_first=True` for every row-scalar node. Use `.all()` or `.any()` to turn a boolean array into one check per row. `program.node_keys()` lists recorded nodes and their other routes through the outputs. Positional route segments can shift when a sibling is inserted before a node. Make a check its own output to give it a stable key.
 

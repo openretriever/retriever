@@ -121,7 +121,7 @@ from retriever.rt._step._numpy import (
     _public,
     _public_out,
 )
-from retriever.rt._step._types import BatchState, FirstTicks, Masked, StepCompileError, StepState
+from retriever.rt._step._types import BatchState, FirstTicks, Masked, StepCompileError, StepState, _row_id_tuple
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -246,8 +246,8 @@ class StepProgram:
     def __init__(self, outputs: Any, inputs: Any = None, *, schedule: str = "own",
                  backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None,
                  record_first: bool | Collection[str] = False):
-        if record_first is not False and (backend != "torch" or schedule != "tick"):
-            raise StepCompileError('step_program: record_first requires backend="torch" and schedule="tick"')
+        if record_first is not False and schedule != "tick":
+            raise StepCompileError('step_program: record_first requires schedule="tick"')
         if schedule not in ("own", "tick"):
             raise ValueError(f'step_program: schedule must be "own" or "tick" (got {schedule!r})')
         self._torch: TorchKernels | None = None
@@ -349,7 +349,8 @@ class StepProgram:
             if i not in selected:
                 continue
             node = self._nodes[i]
-            if shapes[i] != ():
+            dynamic_selection = self._torch is None and i in explicit and shapes[i] is None
+            if shapes[i] != () and not dynamic_selection:
                 if shapes[i] and i in explicit:
                     if node.op == "fold":
                         raise StepCompileError(
@@ -358,6 +359,9 @@ class StepProgram:
                         raise StepCompileError(
                             f"step_program: record_first at {node.path} requires a scalar boolean sample; "
                             "add .all() or .any() to reduce its sample axes")
+                    if self._torch is None:
+                        raise StepCompileError(
+                            f"step_program: record_first at {node.path} requires a scalar sample")
                 continue
             records[node.path] = _FirstRecord(i, self._n_slots + len(records),
                                                tuple(key for key in keys if key != node.path))
@@ -372,8 +376,10 @@ class StepProgram:
             args = [shapes[i] for i in node.args]
             if node.index in self._consts:
                 shape = self._consts[node.index].d.shape
-            elif node.op == "getitem":
+            elif node.op == "getitem" and self._torch is not None:
                 shape = node.run[1].shape
+            elif node.op in ("getitem", "apply"):
+                pass  # The result shape can differ from the operands' shapes.
             elif node.op == "fold":
                 event_shape = node.params["stream"].shape
                 initial = node.params["initial"]
@@ -687,8 +693,9 @@ class StepProgram:
             fn = _ARITH[op]
             bounds = _bv.int_result_bounds(op, s.dtype, s.shape)
             divide = op == "truediv"
-            node.run = lambda t, a, fn=fn, b=bounds, d=divide, op=op, dt=s.dtype: _k_binop(
-                fn, a[0], a[1], divide=d, bounds=b, op=op, dtype=dt)
+            node.run = lambda t, a, *, mask_zero_divisor=False: _k_binop(
+                fn, a[0], a[1], divide=divide, mask_zero_divisor=mask_zero_divisor,
+                bounds=bounds, op=op, dtype=s.dtype)
         elif op in _UNARY:
             fn = _UNARY[op]
             bounds = _bv.int_result_bounds(op, s.dtype, s.shape)
@@ -769,9 +776,9 @@ class StepProgram:
         return {key: record.aliases for key, record in self._first_records.items()}
 
     def first_ticks(self, state: BatchState) -> dict[str, FirstTicks]:
-        """Read the records from a batch state without moving tensors to the host.
+        """Read the records from a batch state as NumPy arrays or device tensors.
 
-        Treat the returned tensors as immutable, like the state's row IDs.
+        Treat the returned arrays as immutable, like the state's row IDs.
         """
         if not isinstance(state, BatchState):
             raise TypeError("first_ticks(): state must be a BatchState")
@@ -800,15 +807,17 @@ class StepProgram:
 
     def step_batch(self, state: BatchState | None, t: float, columns: Mapping[str, Any], *,
                    row_ids: Sequence[int | str] | ndarray | TorchTensor) -> tuple[BatchState, Any]:
-        """Step a live Torch batch on one shared tick; pass ``state=None`` on the first tick.
+        """Step a live batch on one shared tick; pass ``state=None`` on the first tick.
 
         Each column and output has a leading row axis. Sample shape, broadcasting, and
         reduction axes exclude this axis. Use ``None`` for a column missing in every row, or
         ``Masked`` for missing elements. State follows the IDs present on consecutive ticks,
         not their positions. IDs absent for a tick lose their state, including on an empty tick.
-        IDs are integers or strings. A one-dimensional NumPy array or Torch tensor can
-        supply them. CUDA ID tensors stay on device, with host synchronization for exact
-        ID comparisons and duplicate validation.
+        IDs are integers or strings. A one-dimensional NumPy array can supply them.
+        Torch also accepts tensor IDs. CUDA ID tensors stay on device, with host
+        synchronization for exact ID comparisons and duplicate validation.
+        Outputs are ``Masked`` and each output must have a common sample shape across rows.
+        NumPy evaluates rows one at a time for reference use and small batches.
 
         A ``captured_at`` slot keeps the dtype and shape of its first capture and casts
         later captures to that dtype. Use a consistent sample shape across ticks.
@@ -817,10 +826,12 @@ class StepProgram:
         across wholly masked ticks because the masks are evaluated on device.
         """
         tensor = self._torch
-        if tensor is None or self._schedule_mode != "tick":
-            raise ValueError('step_batch requires backend="torch" and schedule="tick"')
+        if self._schedule_mode != "tick":
+            raise ValueError('step_batch requires schedule="tick"')
         if state is not None and not isinstance(state, BatchState):
             raise TypeError("step_batch(): state must be a BatchState or None")
+        if tensor is None:
+            return self._step_numpy_batch(state, t, columns, row_ids)
         previous = self.init() if state is None else state.step
         state_device = next((slot[0].device for slot in previous.slots if slot is not _START), None)
         ids, indices = tensor.batch_rows(row_ids, None if state is None else state.row_ids, state_device)
@@ -837,8 +848,62 @@ class StepProgram:
         next_step, out = self._step(previous, t, columns, None, batch_size=len(ids))
         return BatchState(next_step, ids), out
 
-    def _step(self, state: StepState, t: float, columns: Mapping[str, Any],
-              fires: Optional[Mapping[int, bool]], batch_size: int | None = None) -> Tuple[StepState, Any]:
+    def _step_numpy_batch(self, state: BatchState | None, t: float,
+                          columns: Mapping[str, Any], row_ids: Any) -> tuple[BatchState, Any]:
+        np = _np()
+        if isinstance(row_ids, np.ndarray):
+            if row_ids.ndim != 1:
+                raise ValueError("step_batch: row IDs must be one-dimensional")
+            row_ids = row_ids.tolist()
+        ids = _row_id_tuple(row_ids)
+        if len(set(ids)) != len(ids):
+            raise ValueError("step_batch: duplicate row ID")
+        previous = self.init() if state is None else state.step
+        t = self._step_time(previous, t)
+        positions = {} if state is None else {row: i for i, row in enumerate(state.row_ids)}
+        inputs = {}
+        for name, value in self._step_inputs(t, columns).items():
+            if value is None:
+                continue
+            if isinstance(value, Masked):
+                data = np.asarray(value.data)
+                value = np.ma.array(data, mask=~np.broadcast_to(np.asarray(value.known, dtype=bool), data.shape))
+            value = np.asanyarray(value)
+            if not value.ndim or len(value) != len(ids):
+                raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {len(ids)}")
+            inputs[name] = value
+
+        record_start = self._n_slots - len(self._first_records)
+        rows, outputs = [], []
+        for i, row in enumerate(ids):
+            pos = positions.get(row)
+            row_slots = [_START] * self._n_slots
+            if pos is not None:
+                for j, slot in enumerate(previous.slots):
+                    if slot is _START:
+                        continue
+                    if j < record_start:
+                        row_slots[j] = slot[pos]
+                    else:
+                        unknown, known, false = slot
+                        row_slots[j] = (unknown[pos], known[pos], None if false is None else false[pos])
+            row_columns = {name: inputs[name][i] if name in inputs else None for name in self._input_nodes
+                           if self._input_nodes[name] >= 0}
+            next_row, out = self._step(StepState(previous.t, tuple(row_slots)), t, row_columns, None, numpy_row=True)
+            rows.append(next_row.slots)
+            outputs.append(out)
+
+        slots = [tuple(row[j] for row in rows) for j in range(record_start)]
+        for record in self._first_records.values():
+            samples = [row[record.slot] for row in rows]
+            dtype = self._nodes[record.node].stream.dtype
+            slots.append(_numpy._batch_first_ticks(samples, dtype))
+        out = [_numpy._batch_output([row[i] for row in outputs], self._nodes[index].stream)
+               for i, index in enumerate(self._out_index)]
+        return BatchState(StepState(t, tuple(slots)), ids), self._format_outputs(out)
+
+    @staticmethod
+    def _step_time(state: StepState, t: float) -> float:
         t = float(t)
         if not math.isfinite(t):
             raise ValueError(f"step_program: t must be a finite number (got {t!r})")
@@ -847,6 +912,9 @@ class StepProgram:
                 f"step_program: times must increase strictly; got {t!r} after {state.t!r}. "
                 "Replay collapses repeated times, keeping the last row (StepProgram.replay)."
             )
+        return t
+
+    def _step_inputs(self, t: float, columns: Mapping[str, Any]) -> dict[str, Any]:
         inputs = {}
         for name, idx in self._input_nodes.items():
             if idx < 0:
@@ -854,6 +922,13 @@ class StepProgram:
             if name not in columns:
                 raise KeyError(f"step_program: no column for input {name!r} at t={t!r}")
             inputs[name] = columns[name]
+        return inputs
+
+    def _step(self, state: StepState, t: float, columns: Mapping[str, Any],
+              fires: Optional[Mapping[int, bool]], batch_size: int | None = None, *,
+              numpy_row: bool = False) -> Tuple[StepState, Any]:
+        t = self._step_time(state, t)
+        inputs = self._step_inputs(t, columns)
         values: List[Any] = [None] * len(self._nodes)
         tensor = self._torch
         device = None
@@ -933,7 +1008,9 @@ class StepProgram:
                         constant = tensor.constant(node.args[position], Masked(float(literal), True), device)
                         args[position] = constant if batch_size is None else tensor.repeat_rows(constant, batch_size)
                 if tensor is None:
-                    values[i] = _nan_rule(node.run(t, args))
+                    result = (node.run(t, args, mask_zero_divisor=True)
+                              if numpy_row and op == "truediv" else node.run(t, args))
+                    values[i] = _nan_rule(result)
                     continue
                 batched = batch_size is not None
                 missing = id(args[0]) in missing_columns
@@ -1076,14 +1153,22 @@ class StepProgram:
                     if type(values[i]) is int:
                         raise OverflowError(f"Python integer {values[i]} exceeds Torch's integer range")
             out = [Masked(values[i].data.clone(), values[i].known.clone()) for i in self._out_index]
+        elif numpy_row:
+            for path, record in self._first_records.items():
+                value = values[record.node]
+                dtype = self._nodes[record.node].stream.dtype
+                slots[record.slot] = _numpy._record_first(value, t, slots[record.slot], dtype, path)
+            return StepState(t, tuple(slots)), [values[i] for i in self._out_index]
         else:
             out = [_public_out(values[i]) for i in self._out_index]
-        new_state = StepState(t, tuple(slots))
+        return StepState(t, tuple(slots)), self._format_outputs(out)
+
+    def _format_outputs(self, out: list[Any]) -> Any:
         if self._out_kind == "single":
-            return new_state, out[0]
+            return out[0]
         if self._out_kind == "sequence":
-            return new_state, out
-        return new_state, dict(zip(self._out_names, out))
+            return out
+        return dict(zip(self._out_names, out))
 
     def _step_logged_fold(self, node: _Node, slot: Any, t: float, device: TorchDevice | None) -> tuple:
         initial = node.params["initial"]
@@ -1264,18 +1349,21 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     cast safely to the sample dtype, or compilation raises
     :class:`StepCompileError`.
 
-    Torch division by zero marks the affected elements unknown. NumPy ``step()``
-    raises ``ZeroDivisionError`` for zero divisors in scalar pairs. A weak Python int
+    Torch evaluation and NumPy ``step_batch()`` mark elements with zero divisors
+    unknown. NumPy ``step()`` raises ``ZeroDivisionError`` for zero divisors in
+    scalar pairs. A weak Python int
     constant outside the range of an integer array operand raises ``OverflowError``.
     Integer overflow in runtime tensor arithmetic wraps. Complex arithmetic on CPU
     and CUDA, and integer scalar division on CUDA, can differ from NumPy by a few
     units in the last place. For finite, well-scaled results, use a relative
     tolerance of four machine epsilons at the result precision.
 
-    ``record_first=True`` records every row-scalar node in a Torch tick
+    ``record_first=True`` records every row-scalar node in a NumPy or Torch tick
     program. A collection of output names or node keys selects their
     subtrees. Reduce an explicitly selected boolean array with ``.all()``
-    or ``.any()``. Use :meth:`StepProgram.node_keys` to find aliases and
+    or ``.any()``. NumPy checks the sample shape of explicitly selected nodes with
+    unknown shapes at runtime and raises ``ValueError`` for a non-scalar sample.
+    Use :meth:`StepProgram.node_keys` to find aliases and
     :meth:`StepProgram.first_ticks` to read a batch state's records.
     A node key starts at its output name and adds ``/op.i`` per dependency,
     where ``i`` is its position, including schedule and stream dependencies.

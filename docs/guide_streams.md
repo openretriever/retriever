@@ -605,7 +605,7 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 ### Per-step evaluation (`step_program`)
 
-`step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. The [step-program API](API.md#8-per-step-stream-evaluation-retrieverrtstep) lists the exports from `retriever.rt.step` and the row-ID rules for live Torch batches.
+`step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. The [step-program API](API.md#8-per-step-stream-evaluation-retrieverrtstep) lists the exports from `retriever.rt.step` and the row-ID rules for live batches.
 
 ```python
 from retriever.rt.step import step_program
@@ -629,9 +629,9 @@ Torch supports `between`, `default`, `norm`, fixed-shape indexing and `prev`, so
 
 #### Finding when a check first failed
 
-Compile a Torch tick program with `record_first=True` for every row-scalar node, or `record_first=["warm"]` for a named output and its subtree. After `step_batch()`, `prog.first_ticks(state)["warm"].first_false` gives the first known false step time for each row. `first_unknown` gives the first unknown step time. Both use NaN for “never,” and `known_now` is False where the node was unknown at the producing tick.
+Compile a NumPy or Torch program with `schedule="tick"` and `record_first=True` for every row-scalar node, or `record_first=["warm"]` for a named output and its subtree. After `step_batch()`, `prog.first_ticks(state)["warm"].first_false` gives the first known false step time for each row. `first_unknown` gives the first unknown step time. Both use NaN for “never,” and `known_now` is False where the node was unknown at the producing tick.
 
-The tensors stay on the state's device and follow `state.row_ids`. A refilled row starts with a new record. `prog.node_keys()` lists the recorded nodes and their other routes. Name a check as its own output to give it a stable key.
+Records follow `state.row_ids`. NumPy returns arrays, and Torch keeps its tensors on the state's device. A refilled row starts with a new record. `prog.node_keys()` lists the recorded nodes and their other routes. Name a check as its own output to give it a stable key.
 
 ### Columnar storage (`retriever.storage`)
 

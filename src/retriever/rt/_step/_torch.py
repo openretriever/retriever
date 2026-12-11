@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
-from retriever.rt._step._types import Masked, StepCompileError
+from retriever.rt._step._types import Masked, StepCompileError, _row_id_tuple
 
 if TYPE_CHECKING:
     import torch
@@ -165,17 +165,7 @@ class TorchKernels:
                         array = array.copy()
                     return torch.from_numpy(array)
             row_ids = row_ids.tolist()
-        if isinstance(row_ids, (str, bytes)):
-            raise TypeError("step_batch: row IDs must be a sequence of integer or string values")
-        ids: list[int | str] = []
-        for row in row_ids:
-            if isinstance(row, str):
-                ids.append(str(row))
-            elif isinstance(row, Integral) and not isinstance(row, bool):
-                ids.append(int(row))
-            else:
-                raise TypeError("step_batch: each row ID must be an integer or string")
-        return tuple(ids)
+        return _row_id_tuple(row_ids)
 
     def batch_rows(self, row_ids: Any, previous: tuple[int | str, ...] | torch.Tensor | None,
                    state_device: torch.device | None) -> tuple[tuple[int | str, ...] | torch.Tensor,
