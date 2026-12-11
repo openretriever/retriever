@@ -56,10 +56,12 @@ class StepInputError(KeyError, ValueError):
     def __init__(self, missing: Iterable[str], t: float):
         self.missing = tuple(missing)
         self._t = t
-        first, *rest = self.missing
-        message = f"step_program: no column for input {first!r} at t={t!r}"
-        if rest:
-            message += "; also missing " + ", ".join(map(repr, rest))
+        message = f"step_program: missing inputs at t={t!r}"
+        if self.missing:
+            first, *rest = self.missing
+            message = f"step_program: no column for input {first!r} at t={t!r}"
+            if rest:
+                message += "; also missing " + ", ".join(map(repr, rest))
         super().__init__(message)
 
     def __reduce__(self):

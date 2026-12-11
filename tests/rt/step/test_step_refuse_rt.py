@@ -219,3 +219,16 @@ def test_batch_steps_allow_observers_but_refuse_disallows_batch_state():
     assert _scalar(out) is True
     with pytest.raises(TypeError, match="BatchState"):
         prog.refuse(state, 1., {"x": [False]})
+
+
+@pytest.mark.parametrize("schedule", ["own", "tick"])
+def test_refuse_requires_observers(schedule):
+    program = step_program(Behavior.constant(1), schedule=schedule)
+    with pytest.raises(ValueError, match=r"refuse\(\) needs refusal_observers"):
+        program.refuse(program.init(), 1., {})
+
+
+def test_step_input_error_with_no_missing_names():
+    error = StepInputError((), t=0.)
+    assert error.missing == ()
+    assert error.args == ("step_program: missing inputs at t=0.0",)
