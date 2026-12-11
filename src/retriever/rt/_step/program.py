@@ -90,7 +90,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever.flow import _behavior_values as _bv
-from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE
+from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE, _built_events, _is_source_leaf
 from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
 from retriever.rt._step import _numpy
 from retriever.rt._step._numpy import (
@@ -211,16 +211,6 @@ class _Schedule:
             return None
         tk = float(times[k])
         return tk if (tk < hi or (closed and tk == hi)) else None
-
-
-def _built_events(stream: Any) -> bool:
-    """True for an event stream made by a built-in operation (``Behavior.rising``, ...).
-
-    False for a data event stream: one with no ``expr``, or a leaf that only
-    names its source (``StreamExpr("events", (), {"source": ...})``, as
-    ``Storage.events`` records it). A data event stream is an input."""
-    e = getattr(stream, "expr", None)
-    return e is not None and not (e.op == "events" and not e.operands)
 
 
 def _describe(stream: Any) -> str:
@@ -440,14 +430,7 @@ class StepProgram:
         return deps
 
     def _is_auto_input(self, s: Any) -> bool:
-        if not self._auto_inputs or not isinstance(s, Behavior) or s.expr is None:
-            return False
-        e = s.expr
-        if e.op == "sampled":
-            return True
-        if not e.operands and e.op != "constant" and isinstance(e.params.get("source"), str):
-            return True
-        return e.op == "hold" and not _built_events(e.params.get("stream"))
+        return self._auto_inputs and isinstance(s, Behavior) and _is_source_leaf(s)
 
     def _add(self, s: Any, path: str) -> None:
         idx = len(self._nodes)

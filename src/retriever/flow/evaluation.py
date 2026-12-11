@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from retriever.flow._behavior_values import EventTimes, FixedTimes, SampleTimes, StreamExpr
-from retriever.flow._op_kinds import _HOMOGENEOUS, _OpKind, _op_kind
+from retriever.flow._op_kinds import _HOMOGENEOUS, _OpKind, _is_source_leaf, _op_kind
 from retriever.flow._stream_walk import stream_children, walk_streams
 from retriever.flow.types import Behavior, Stream
 
@@ -55,9 +55,11 @@ def _edge_role(expr: StreamExpr | None, slot: int | str, child: Stream[Any]) -> 
     if op in ("between", "clip"):
         roles = ("value", *(bound for bound in ("lo", "hi") if expr.params.get(f"has_{bound}")))
     elif op == "getitem":
-        if "key" in expr.params:
-            return "index"
-        return "value" if slot == 0 else "mask" if child.dtype == bool else "index"
+        if slot == 0:
+            return "value"
+        if child.dtype is None:
+            return "key"
+        return "mask" if child.dtype == bool else "index"
     else:
         roles = _NAMED_OPERANDS.get(op, ())
     if slot < len(roles):
@@ -91,9 +93,7 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
         params = {} if expr is None else expr.params
         source = params.get("source")
         op = "opaque" if expr is None else expr.op
-        kind = _op_kind(op)
-        if kind == "opaque" and expr is not None and not expr.operands and isinstance(source, str):
-            kind = "source"
+        kind = "source" if _is_source_leaf(stream) else _op_kind(op)
         schedule = getattr(stream, "schedule", None)
         host_schedule = callable(schedule) and not isinstance(schedule, (EventTimes, FixedTimes, SampleTimes))
         children = tuple(stream_children(stream))

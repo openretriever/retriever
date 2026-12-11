@@ -28,7 +28,7 @@ under "Changed" or "Breaking changes".
   - `retriever.sim.clock`: `Reference`, `rate_ticks(*, period=...)`, `elapsed(..., *, hz=...)`, `reference(..., *, after=..., hz=...)`, `previous_sample`, `frozen_after_reset(..., *, hz=...)`, and `Binding.clock(*, period=...)` using explicit keyword-only `period=` (seconds) and `hz=` (ticks/s).
   - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
   - `Binding.from_storage()` accepts `paths=` to select and rename columns, `extra_series=` to add series, and `sep=` to set the path separator.
-- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode`, `StreamEdge`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
+- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode` with `kind`, and `StreamEdge` with `role`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
   With `inputs=None`, `step_program()` also infers sparse and unavailable
   Binding inputs. Reading an unavailable leaf still raises `InputNotAvailable`.
 
@@ -70,9 +70,6 @@ under "Changed" or "Breaking changes".
 - Runtime transforms cache the optional tracing provider lookup.
 
 ### Breaking changes
-
-- `StreamNode` appends `kind`, and `StreamEdge` appends `role`. Existing
-  positional unpacking must account for the new tuple lengths.
 
 - `Behavior.select()` now returns missing when the control is missing.
   Previously, a missing control took the false branch. It now samples both

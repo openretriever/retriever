@@ -726,8 +726,9 @@ functions or schedules may have dependencies outside the graph.
 Each edge has a `role` alongside its positional or named `slot`. The upper
 limit above has role `hi` even when it occupies operand slot 1. Named parameter
 edges keep their parameter name, such as `stream` on `hold()` or `schedule` on
-`on()`. Static indexing labels its single dependency `index`. Dynamic indexing
-labels the indexed stream `value` and the key `mask` or `index`.
+`on()`. Indexing labels the indexed stream `value` at slot 0. A dynamic key
+has role `mask` for a declared boolean dtype, `key` for an undeclared dtype,
+or `index` for other declared dtypes.
 
 ### Columnar storage (`retriever.storage`)
 

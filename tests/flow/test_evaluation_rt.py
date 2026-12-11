@@ -130,7 +130,7 @@ def test_graph_edge_roles():
         "latch": [(0, "value"), (1, "reset")],
         "accumulated": [(0, "value"), (1, "reset")],
         "default": [(0, "value"), (1, "fill")],
-        "static_index": [(0, "index")],
+        "static_index": [(0, "value")],
         "dynamic_mask": [(0, "value"), (1, "mask")],
         "dynamic_index": [(0, "value"), (1, "index")],
         "last": [(0, "value"), (1, "gate")],
@@ -142,6 +142,34 @@ def test_graph_edge_roles():
         "stack": [(0, "operand"), (1, "operand")],
         "on": [(0, "value"), ("schedule", "schedule")],
     }
+
+
+def test_graph_uses_key_role_when_index_dtype_is_undeclared():
+    value = Behavior.sampled([0, 1], [[0, 1], [2, 3]])
+    key = Behavior(lambda t: np.array([False, True]))
+    assert key.dtype is None
+    indexed = value[key]
+    np.testing.assert_array_equal(indexed.at(0), [1])
+    result = graph({"indexed": indexed})
+    assert [(e.slot, e.role) for e in result.edges if e.consumer_id == result.roots["indexed"]] == [
+        (0, "value"), (1, "key"),
+    ]
+
+
+def test_graph_and_step_program_classify_held_data_events_as_a_source():
+    events = Storage.from_pylists([0, 1], {"reading": [2, 4]}).events("reading")
+    held = events.hold()
+    result = graph({"held": held, "events": events})
+    assert result.nodes[result.roots["held"]].kind == "source"
+    assert result.nodes[result.roots["events"]].kind == "source"
+    assert any(e.consumer_id == result.roots["held"] and e.operand_id == result.roots["events"]
+               and e.role == "stream" for e in result.edges)
+
+    program = step_program({"held": held}, schedule="tick")
+    assert program.inputs.keys() == {"reading"}
+    assert program.inputs["reading"] is held
+    _, out = program.step(program.init(), 0.0, {"reading": 9})
+    assert out == {"held": 9}
 
 
 def test_graph_params_keep_values_and_exclude_stream_edges():

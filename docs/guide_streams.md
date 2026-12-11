@@ -644,8 +644,9 @@ even for a known operation such as `apply`.
 Each edge keeps its operand index or parameter name in `slot` and describes
 its use in `role`. The upper bound above has role `hi` at slot 1. The latch
 reset has role `reset`, and named parameter edges keep their parameter name.
-Static indexing labels its single dependency `index`. Dynamic indexing
-labels the indexed stream `value` and the key `mask` or `index`.
+Indexing labels the indexed stream `value` at slot 0. A dynamic key has role
+`mask` for a declared boolean dtype, `key` for an undeclared dtype, or `index`
+for other declared dtypes.
 
 ### Columnar storage (`retriever.storage`)
 
