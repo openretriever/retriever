@@ -18,8 +18,13 @@ under "Changed" or "Breaking changes".
 - `Storage.from_records()` builds columns from parsed row mappings with
   flattened keys, first-seen column order, and masks for missing values.
 - Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for
-  updating selected observers on refused rows. `StepInputError` reports every
-  missing required key and can be caught as either `KeyError` or `ValueError`.
+  updating selected observers on refused rows. The rule was derived from one
+  benchmark corpus of 158 traces. Observers require `schedule="tick"` and
+  batch refusal is unsupported. Refusal times must increase strictly, and a
+  step can retry at the latest refusal time. Per-sample accumulators in a
+  declared observer count the retried row again. `StepInputError` reports
+  every missing required key and can be caught as either `KeyError` or
+  `ValueError`.
 
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.

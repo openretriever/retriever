@@ -179,20 +179,6 @@ class _FirstRecord(NamedTuple):
     aliases: tuple[str, ...]
 
 
-class _RefusedSlot(NamedTuple):
-    t: float
-    value: Any
-    previous: Any
-
-
-def _slot_at(slot: Any, t: float) -> Any:
-    while isinstance(slot, _RefusedSlot):
-        if slot.t <= t:
-            return slot.value
-        slot = slot.previous
-    return slot
-
-
 class _Schedule:
     """One sampling schedule of the memory nodes and how to tell whether ``t`` is one of its times."""
 
@@ -267,6 +253,9 @@ class StepProgram:
             raise StepCompileError('step_program: record_first requires backend="torch" and schedule="tick"')
         if schedule not in ("own", "tick"):
             raise ValueError(f'step_program: schedule must be "own" or "tick" (got {schedule!r})')
+        observers = tuple(refusal_observers)
+        if observers and schedule != "tick":
+            raise StepCompileError('step_program: refusal_observers requires schedule="tick"')
         self._torch: TorchKernels | None = None
         self._tensor_ops: frozenset[str] = frozenset()
         self._torch_binary_arithmetic: frozenset[str] = frozenset()
@@ -303,13 +292,14 @@ class StepProgram:
         for name, stream in zip(self._out_names, out_streams):
             output_keys.setdefault(id(stream), name)
         self._out_index = [self._compile(s, name, output_keys) for name, s in zip(self._out_names, out_streams)]
-        observers = tuple(refusal_observers)
-        self._has_refusal_observers = bool(observers)
         observer_roots = []
         for i, observer in enumerate(observers):
             if not isinstance(observer, Behavior):
                 raise TypeError("step_program: refusal_observers must contain Behaviors")
-            observer_roots.append(self._compile(observer, f"refusal_observers[{i}]", output_keys))
+            index = self._ids.get(id(observer))
+            if index is None:
+                raise StepCompileError(f"step_program: refusal_observers[{i}] is not reachable from the outputs")
+            observer_roots.append(index)
         if self._auto_inputs:
             nodes = [node for node in self._nodes if node.op == "input"]
             reserved = {node.run for node in nodes if node.run is not None}
@@ -356,13 +346,17 @@ class StepProgram:
             return seen
 
         nodes = {}
-        for index in subgraph(roots):
-            node = self._nodes[index]
-            if node.slot is not None:
-                dependencies = subgraph([index])
-                leaves = {i for i in dependencies if self._nodes[i].op == "input"}
-                if leaves:
-                    nodes[index] = dependencies, leaves
+        for ordinal, root in enumerate(roots):
+            reachable = subgraph([root])
+            for index in reachable:
+                if self._nodes[index].slot is not None and index not in nodes:
+                    dependencies = subgraph([index])
+                    leaves = {i for i in dependencies if self._nodes[i].op == "input"}
+                    if leaves:
+                        nodes[index] = dependencies, leaves
+            if reachable.isdisjoint(nodes):
+                raise StepCompileError(
+                    f"step_program: refusal_observers[{ordinal}] needs a memory node with an input leaf")
         return nodes
 
     def _compile_first_records(self, select: bool | Collection[str]) -> dict[str, _FirstRecord]:
@@ -861,12 +855,12 @@ class StepProgram:
         """Observe a refused row without publishing outputs or moving the admitted clock.
 
         Only declared memory nodes with at least one input leaf and with all of their input
-        values known can update. A corrected step at the same time uses the observer state
-        from the refused row as prior state. An earlier step uses observations through its
-        own time and discards later ones.
+        values known can update. Refusal times must strictly increase and follow the last
+        admitted time. A corrected step at the latest refusal time uses the observer state
+        from the refused row as prior state. Batch refusal is unsupported.
         """
         if isinstance(state, BatchState):
-            raise TypeError("refuse(): BatchState is not supported yet")
+            raise TypeError("refuse(): BatchState is not supported")
         try:
             t = float(t)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -892,8 +886,6 @@ class StepProgram:
         dtype or shape. For tensor-valued samples, keep the dtype and shape stable
         across wholly masked ticks because the masks are evaluated on device.
         """
-        if self._has_refusal_observers:
-            raise ValueError("step_batch: refusal_observers are not supported yet")
         tensor = self._torch
         if tensor is None or self._schedule_mode != "tick":
             raise ValueError('step_batch requires backend="torch" and schedule="tick"')
@@ -926,14 +918,22 @@ class StepProgram:
                 f"step_program: times must increase strictly; got {t!r} after {state.t!r}. "
                 "Replay collapses repeated times, keeping the last row (StepProgram.replay)."
             )
+        # Only refused states carry a trailing timestamp after the program's memory slots.
+        previous_slots = state.slots
+        if len(previous_slots) > self._n_slots:
+            latest_refused = previous_slots[-1]
+            if t < latest_refused or (refusing and t == latest_refused):
+                rule = "be later than" if refusing else "be at or after"
+                raise ValueError(f"step_program: t={t!r} must {rule} the latest refused time {latest_refused!r}")
+            previous_slots = previous_slots[:-1]
         missing = tuple(name for name in self._required_inputs if name not in columns)
         if missing:
             raise StepInputError(missing, t=t)
         if refusing and not self._refusal_nodes:
-            return StepState(state.t, state.slots), None
+            return StepState(state.t, (*previous_slots, t)), None
         input_names = self._refusal_inputs if refusing else self._required_inputs
         inputs = {name: columns[name] for name in input_names}
-        slots = ([_slot_at(slot, t) for slot in state.slots] if self._has_refusal_observers else list(state.slots))
+        slots = list(previous_slots)
         values: List[Any] = [None] * len(self._nodes)
         tensor = self._torch
         device = None
@@ -1173,16 +1173,11 @@ class StepProgram:
                 v, slots[node.slot] = _numpy._FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
             values[i] = v
         if refusing:
-            retained = list(state.slots)
+            retained = list(previous_slots)
             for index in observed:
                 slot_index = self._nodes[index].slot
-                previous = state.slots[slot_index]
-                while isinstance(previous, _RefusedSlot) and previous.t > t:
-                    previous = previous.previous
-                if slots[slot_index] is not _slot_at(previous, t):
-                    if isinstance(previous, _RefusedSlot) and previous.t == t:
-                        previous = previous.previous
-                    retained[slot_index] = _RefusedSlot(t, slots[slot_index], previous)
+                retained[slot_index] = slots[slot_index]
+            retained.append(t)
             return StepState(state.t, tuple(retained)), None
         if tensor is not None:
             if batch_size is not None and self._first_records:
@@ -1354,8 +1349,9 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     Binding leaves). Unavailable Binding leaves raise when ``read_inputs()`` samples them.
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
-    ``refusal_observers`` declares the Behavior subgraphs whose memory can advance on a
-    row passed to :meth:`StepProgram.refuse` with all of the node's input leaves known.
+    ``refusal_observers`` requires ``schedule="tick"`` and declares Behavior subgraphs used
+    by the outputs. Each must contain a memory node with an input leaf. The node can
+    advance on a row passed to :meth:`StepProgram.refuse` when all its input leaves are known.
 
     ``backend="torch"`` supports constants, time, addition, subtraction, multiplication,
     true division, negation, absolute value, comparisons (using PyTorch dtype promotion),

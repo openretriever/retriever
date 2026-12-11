@@ -16,7 +16,7 @@ class Masked(NamedTuple):
 
 
 class StepState(NamedTuple):
-    """The last step time (NaN before the first) and slots for memory nodes and optional records."""
+    """The last admitted time (NaN before the first) and the program's internal state slots."""
 
     t: float
     slots: Tuple[Any, ...]
@@ -53,8 +53,14 @@ class StepCompileError(TypeError):
 class StepInputError(KeyError, ValueError):
     """One or more required input names are absent from a row."""
 
-    def __init__(self, missing: Iterable[str], *, t: float):
+    def __init__(self, missing: Iterable[str], t: float):
         self.missing = tuple(missing)
-        names = ", ".join(map(repr, self.missing))
-        detail = f"no column for input {names}" if len(self.missing) == 1 else f"no columns for inputs {names}"
-        super().__init__(f"step_program: {detail} at t={t!r}")
+        self._t = t
+        first, *rest = self.missing
+        message = f"step_program: no column for input {first!r} at t={t!r}"
+        if rest:
+            message += "; also missing " + ", ".join(map(repr, rest))
+        super().__init__(message)
+
+    def __reduce__(self):
+        return type(self), (self.missing, self._t), self.__dict__
