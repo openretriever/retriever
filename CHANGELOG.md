@@ -7,6 +7,14 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
+- Add `SimAdapter` and `SimFlow` for closed simulator loops using existing
+  Pipeline clocks and feedback edges. `StepProgram.schedule_mode` reports
+  the compiled schedule, and live schema bindings in `StepFlow` require
+  `schedule="tick"`.
+- Record simulator and controller ticks as an Arrow recorded run with
+  `RowRecorder` or Pipeline `record=`. `Pipeline.run_logical(..., stop=...)`
+  can end the run after a result satisfies the stop condition.
+
 - `Storage.from_records()` builds columns from parsed row mappings with
   flattened keys, first-seen column order, and masks for missing values.
 - Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for

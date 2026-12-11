@@ -91,6 +91,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever.flow import _behavior_values as _bv
+from retriever.flow._stream_walk import walk_streams
 from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
 from retriever.rt._step import _numpy
 from retriever.rt._step._numpy import (
@@ -327,6 +328,10 @@ class StepProgram:
             if name not in self._input_nodes:
                 self._input_nodes[name] = -1            # declared but not used by any output
         self._required_inputs = tuple(name for name, index in self._input_nodes.items() if index >= 0)
+        self._uses_schema = schedule == "own" and any(
+            stream.expr is not None and stream.expr.params.get("_schema_placeholder", False)
+            for stream in walk_streams((*out_streams, *observers))
+        )
         self._refusal_nodes = self._compile_refusal_nodes(observer_roots)
         self._refusal_inputs = tuple(name for name in self._required_inputs if any(
             self._input_nodes[name] in leaves for _, leaves in self._refusal_nodes.values()))
@@ -808,6 +813,11 @@ class StepProgram:
     def init(self) -> StepState:
         """The state before the first step."""
         return StepState(math.nan, tuple(_START for _ in range(self._n_slots)))
+
+    @property
+    def schedule_mode(self) -> str:
+        """The schedule selected when this program was compiled."""
+        return self._schedule_mode
 
     def node_keys(self) -> dict[str, tuple[str, ...]]:
         """Map each recorded node's canonical key to every other route to it.

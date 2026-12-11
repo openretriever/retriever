@@ -47,5 +47,7 @@ class StepFlow(Flow[StepInput, StepOutput]):
         self.state = self.program.init()
 
     def step(self, input: StepInput) -> StepOutput:
+        if self.program._uses_schema:
+            raise ValueError("StepFlow: for a live schema Binding, compile with schedule='tick'")
         self.state, values = self.program.step(self.state, input.t, input.columns or {})
         return StepOutput(t=input.t, values=values)

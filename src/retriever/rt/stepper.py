@@ -20,7 +20,7 @@ import pickle
 import time
 import types
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
 
@@ -242,6 +242,7 @@ class StepResult:
     executed: List[str]
     inputs: Dict[str, Any]
     outputs: Dict[str, Any]
+    _flow_ids: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
 
 
 class PipelineStepper:
@@ -265,7 +266,7 @@ class PipelineStepper:
         self._outputs: Dict[str, Dict[str, List[InMemoryChannel]]] = {}
         self._adapters: Dict[str, Dict[str, Adapter]] = {}
 
-        self._node_order: List[str] = [nid for group in self._ir.topology.groups for nid in group]
+        self._node_order = tuple(nid for group in self._ir.topology.groups for nid in group)
         # Nested Pipeline-Flow wrappers stand for their inner flows. They run on every
         # step (their own attached clock is ignored, as it is when backends lower them),
         # and they learn which inputs are new so held values do not re-trigger inner flows.
@@ -650,6 +651,7 @@ class PipelineStepper:
                 executed=executed,
                 inputs=inputs_snapshot,
                 outputs=outputs_snapshot,
+                _flow_ids=self._node_order,
             )
         finally:
             _CURRENT_HONOR_RATES.reset(rate_token)

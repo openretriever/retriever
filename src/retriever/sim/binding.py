@@ -692,6 +692,7 @@ class Binding:
         self.tick_rate = None if tick_rate is None else _hz(tick_rate, "tick_rate")
         """Ticks per second for :meth:`reference`, or ``None`` (elapsed time is ``t - reset_time``)."""
         self._times = _readonly_times(self.rows)
+        self._schema_placeholder = False
         self._unavailable = self._kind_names(unavailable, "unavailable")
         self._keyless = self._kind_names(keyless, "keyless")
         if "events" in self._keyless:
@@ -793,7 +794,9 @@ class Binding:
         name may contain separators. A two-component path is keyless. For kinds
         declared in ``keyless=``, everything after the kind is the name.
         """
-        return cls(times, series, on, **options)
+        binding = cls(times, series, on, **options)
+        binding._schema_placeholder = len(binding.rows) <= 1
+        return binding
 
     @classmethod
     def from_storage(cls, store: Storage, on: Any = "rows", *, frame_rows: Any = None,
@@ -1081,7 +1084,12 @@ class Binding:
             value = entry.value if isinstance(entry, Constant) else entry
             return _sourced(retriever.stream(value, kind="behavior"), path)      # a constant: no schedule
         leaf = entry.behavior() if isinstance(entry, Column) else _column(self._times, path, _values(entry))
-        return _sourced(leaf.on(self._clock), path)
+        return self._sourced_input(leaf.on(self._clock), path)
+
+    def _sourced_input(self, leaf: Behavior, path: str, **params: Any) -> Behavior:
+        if self._schema_placeholder:
+            params["_schema_placeholder"] = True
+        return _sourced(leaf, path, **params)
 
     def _items(self, path: str, names: tuple, field: Optional[str], default: Any) -> Behavior:
         if self._split(path)[0] in self._unavailable:  # as a direct read: raises InputNotAvailable when sampled
@@ -1103,7 +1111,8 @@ class Binding:
         values = _item_array(rows)
         if constant:
             return _sourced(retriever.stream(values[0], kind="behavior"), path, items=len(names), field=field)
-        return _sourced(_column(self._times, path, values).on(self._clock), path, items=len(names), field=field)
+        return self._sourced_input(_column(self._times, path, values).on(self._clock),
+                                   path, items=len(names), field=field)
 
     def _at_rows_of(self, entry: Sparse, path: str) -> Behavior:
         """The entry of the last row at or before ``t`` when that row has one, else missing.
@@ -1135,7 +1144,7 @@ class Binding:
                      **extra: Any) -> Behavior:
         raw = Behavior(raw.sample, schedule=_bv.FixedTimes(self.rows))
         source = _sourced(raw, path, sparse=True, **extra)
-        leaf = _sourced(source.on(self._clock), path, sparse=True, **extra)
+        leaf = self._sourced_input(source.on(self._clock), path, sparse=True, **extra)
         self._sparse_leaves[id(leaf)] = leaf
         self._sparse_rows[id(leaf)] = np.empty(0, dtype=np.int64) if rows is None else rows
         return leaf
