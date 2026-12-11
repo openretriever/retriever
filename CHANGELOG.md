@@ -34,6 +34,13 @@ under "Changed" or "Breaking changes".
   `honor_rates=False`. Set it to `True` to run periodic flows only when
   their own clocks tick.
 
+### Fixed
+
+- Simulator `reference()` and `previous_sample()` track live ticks even when
+  the binding contains only schema rows. With a gap-free tick grid,
+  `frozen_after_reset(..., hz=...)` freezes at the last eligible live tick.
+  The combination `kept=...` and `hz=...` is offline-only.
+
 ### Changed
 
 - `EventStream.fold(initial, fn)` raises `ValueError` when sampling reaches a decreasing event timestamp. Earlier samples fold only the leading events with `ts <= t`. Unknown (missing) event sequences now raise `ValueError` (previously `TypeError`). During forward sampling of a growing log, `fold` calls `fn(acc, value)` exactly once per event. It records a `"fold"` stream expression that the NumPy backend of `step_program()` can compile. The six numeric reducers supported by the Torch backend use `fold`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`.

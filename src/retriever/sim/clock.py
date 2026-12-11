@@ -533,9 +533,29 @@ def reference(value: Behavior, ticks: Any, *, after: float, origin: float = 0.0,
     ticks = _ticks(ticks)
     after = _real_scalar("after", after)
     eps = _real_scalar("eps", eps, nonnegative=True)
-    k = int(elapsed(ticks, origin, hz=hz).searchsorted(after - eps, side="left"))
-    tick = float(ticks[k]) if k < len(ticks) else float("inf")
-    return Reference(value.on(ticks).captured_at(0.0, origin=tick), Behavior.time() >= tick)
+    origin = _real_scalar("origin", origin)
+    cutoff = after - eps
+    if hz is None:
+        # Preserve the recorded comparison when adding origin rounds across a tick.
+        k = int(elapsed(ticks, origin).searchsorted(cutoff))
+        boundary = origin + cutoff
+        if k > 0 and ticks[k - 1] >= boundary:
+            cutoff, origin = math.nextafter(float(ticks[k - 1]), math.inf), 0.0
+        elif k < len(ticks) and ticks[k] < boundary:
+            cutoff, origin = float(ticks[k]), 0.0
+    else:
+        hz = _hz(hz)
+        elapsed(ticks, origin, hz=hz)              # validate the tick grid
+        scaled = cutoff * hz
+        if math.isfinite(scaled):
+            n = math.ceil(scaled)
+            if (n - 1) / hz >= cutoff:
+                n -= 1
+            elif n / hz < cutoff:
+                n += 1
+            cutoff = (n - 0.5) / hz               # between the two eligible grid intervals
+    return Reference(value.on(ticks).captured_at(cutoff, origin=origin),
+                     Behavior.constant(True).on(ticks).captured_at(cutoff, origin=origin).default(False))
 
 
 def previous_sample(value: Behavior, ticks: Any) -> Reference:
@@ -548,8 +568,8 @@ def previous_sample(value: Behavior, ticks: Any) -> Reference:
     time.
     """
     ticks = np.unique(_ticks(ticks))
-    second = float(ticks[1]) if len(ticks) > 1 else float("inf")
-    return Reference(value.on(ticks).prev(), Behavior.time() >= second)
+    return Reference(value.on(ticks).prev(),
+                     Behavior.constant(True).on(ticks).prev(initial=False).default(False))
 
 
 def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, ticks: Any = None,
@@ -557,11 +577,13 @@ def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, 
     """``value`` frozen ``seconds`` after ``origin`` (``Behavior.frozen_after``), and whether it was recorded there.
 
     Without ``hz`` the cutoff is the time ``origin + seconds``. With ``hz``
-    (ticks per second) the cutoff is the last of ``ticks`` whose
-    :func:`elapsed` time ``n / hz`` is at most ``seconds``, so a tick at an
-    exact boundary counts as a tick counter counts it; when no tick is that
-    early, the cutoff is ``origin + seconds``. ``hz`` needs ``ticks`` or
-    ``kept``.
+    (ticks per second), the last tick whose :func:`elapsed` time ``n / hz``
+    is at most ``seconds`` defines the boundary. On a gap-free grid without
+    ``kept``, the cutoff is half a tick after that grid time, so live inputs
+    freeze at the last eligible tick. With gaps or with ``kept``, the cutoff
+    is the last eligible recorded tick. If the recording starts after the
+    boundary, the cutoff is ``origin + seconds``. ``hz`` needs ``ticks`` or
+    ``kept``. The combination ``kept=...`` and ``hz=...`` is offline-only.
 
     ``ready`` tells whether the last tick at or before the cutoff is one of the
     ``kept`` times (the times that hold ``value``). Frozen the same way, it is
@@ -579,8 +601,13 @@ def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, 
     if hz is not None:
         if ticks is None:
             raise ValueError("frozen_after_reset: hz needs ticks or kept")
-        k = int(elapsed(ticks, origin, hz=hz).searchsorted(seconds, side="right")) - 1
-        if k >= 0:
+        grid = elapsed(ticks, origin, hz=hz)
+        k = int(grid.searchsorted(seconds, side="right")) - 1
+        scaled = seconds * hz
+        if (kept_times is None and (k >= 0 or not len(ticks)) and math.isfinite(scaled)
+                and np.all(np.diff(np.rint(grid * hz)) == 1)):
+            after = (math.floor(scaled + 1e-9) + 0.5) / hz
+        elif k >= 0:
             after, at = 0.0, float(ticks[k])          # frozen at that tick's own time
     frozen = value.frozen_after(after, origin=at)
     if kept_times is None:

@@ -10,10 +10,78 @@ import pytest
 np = pytest.importorskip("numpy")
 
 from retriever import Behavior  # noqa: E402
+from retriever.rt.step import step_program  # noqa: E402
 from retriever.sim import Binding, InputNotAvailable, Sparse, UnknownName  # noqa: E402
 from retriever.sim.clock import elapsed, frozen_after_reset, previous_sample, rate_ticks, reference  # noqa: E402
 
 ROWS = np.round(np.arange(0.0, 0.2001, 0.01), 10)          # 21 rows, 0.01 s apart
+
+
+@pytest.mark.parametrize("row_count", [0, 1])
+@pytest.mark.parametrize("hz", [None, 20.0])
+def test_clock_helpers_follow_live_steps_with_a_schema_binding(row_count, hz):
+    rows = [0.0][:row_count]
+    sim = Binding.from_series(rows, {"joint/arm/q": np.zeros(row_count)}, tick_rate=hz)
+    q = sim.joint("arm").q
+    ref = sim.reference(q, after=0.1)
+    prev = sim.previous_sample(q)
+    frozen = sim.frozen_after_reset(q, 0.1)
+    outputs = {"ref": ref.value, "ready": ref.ready, "prev": prev.value,
+               "prev_ready": prev.ready, "frozen": frozen.value}
+    program = step_program(outputs, inputs={"q": q}, schedule="tick")
+    state = program.init()
+    actual = []
+    for i, t in enumerate([0.0, 0.05, 0.1, 0.15, 0.2]):
+        state, out = program.step(state, t, {"q": float(i)})
+        actual.append(out)
+
+    assert [out["ref"] for out in actual] == [None, None, 2.0, 2.0, 2.0]
+    assert [out["ready"] for out in actual] == [False, False, True, True, True]
+    assert [out["prev"] for out in actual] == [None, 0.0, 1.0, 2.0, 3.0]
+    assert [out["prev_ready"] for out in actual] == [False, True, True, True, True]
+    assert [out["frozen"] for out in actual] == [0.0, 1.0, 2.0, 2.0, 2.0]
+
+
+@pytest.mark.parametrize("hz", [None, 100.0])
+@pytest.mark.parametrize("stride", [1, 3])
+def test_recorded_clock_helpers_match_previous_cutoffs_and_own_schedule_replay(hz, stride):
+    rows = np.round(np.arange(50) / 100, 10)
+    values = np.sin(np.arange(len(rows)))
+    values[17] = np.nan
+    sim = Binding.from_series(rows, {"joint/arm/q": values}, tick_rate=hz)
+    q = sim.joint("arm").q
+    ticks = rows[::stride]
+    queries = np.unique(np.r_[rows, rows + 0.005, -0.1, 0.6])
+    since_reset = elapsed(ticks, hz=hz)
+    second = ticks[1]
+    prev = previous_sample(q, ticks)
+    np.testing.assert_equal([prev.value.at(t) for t in queries],
+                            [q.at(ticks[i - 2]) if (i := ticks.searchsorted(t, side="right")) >= 2
+                             else None for t in queries])
+    assert [prev.ready.at(t) for t in queries] == [bool(t >= second) for t in queries]
+
+    for after, eps in [(0.1, 0), (0.17, 0), (0.095, 0), (0.12, 0.004), (0, 0), (0.7, 0)]:
+        ref = reference(q, ticks, after=after, eps=eps, hz=hz)
+        index = since_reset.searchsorted(after - eps)
+        capture = ticks[index] if index < len(ticks) else np.inf
+        np.testing.assert_equal([ref.value.at(t) for t in queries],
+                                [q.at(capture) if t >= capture else None for t in queries])
+        assert [ref.ready.at(t) for t in queries] == [bool(t >= capture) for t in queries]
+
+    frozen = frozen_after_reset(q, 0.17, ticks=ticks, hz=hz)
+    cutoff = ticks[since_reset.searchsorted(0.17, side="right") - 1] if hz else 0.17
+    np.testing.assert_equal([frozen.value.at(t) for t in queries], [q.at(min(t, cutoff)) for t in queries])
+
+    ref = reference(q, ticks, after=0.1, hz=hz)
+    outputs = {"ref": ref.value, "ready": ref.ready, "prev": prev.value,
+               "prev_ready": prev.ready, "frozen": frozen.value}
+    _, actual = step_program(outputs, schedule="own").replay(rows)
+    for name, output in outputs.items():
+        # Compiled inputs normalize NaN to missing.
+        expected = [output.at(t) for t in rows]
+        assert [out[name] for out in actual] == [
+            None if isinstance(v, float) and math.isnan(v) else v for v in expected
+        ]
 
 
 def test_rate_ticks_keeps_a_time_once_period_seconds_passed():
