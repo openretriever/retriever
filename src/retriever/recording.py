@@ -19,6 +19,7 @@ import io
 import json
 import zlib
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, fields, is_dataclass
 from importlib import import_module
 from pathlib import Path
@@ -33,7 +34,7 @@ import numpy as np
 
 from retriever.types.schema import ClockDomain, SchemaRef, StreamId
 from retriever.registry.types import resolve_schema_ref
-from retriever.config import _detect_session_recording_format
+from retriever.config import _detect_session_recording_format, _validate_recorded_run_target
 
 RecordingFormat = Literal["mcap", "rrd", "recorded-run"]
 _RRD_REPLAY_CODEC = "retriever.json-zlib-v1"
@@ -132,7 +133,7 @@ class _RecordedRunSink:
     """Translate step results into rows for the Arrow recorder."""
 
     def __init__(self, path: Path):
-        self._path = path
+        self.path = path
         self._writer = None
         self._held: dict[str, Any] = {}
         self._epoch: int | None = None
@@ -142,7 +143,7 @@ class _RecordedRunSink:
         from retriever.storage import RowRecorder, arrow_module
 
         if self._writer is None:
-            writer = RowRecorder(self._path)
+            writer = RowRecorder(self.path)
             arrow_module()
             self._writer = writer
             self._held.clear()
@@ -245,7 +246,13 @@ class CompositeRecordingSink:
         if self._opened:
             return
         for sink in self._sinks:
-            sink.open()
+            if isinstance(sink, _RecordedRunSink):
+                _validate_recorded_run_target(sink.path)
+        with ExitStack() as opened:
+            for sink in self._sinks:
+                sink.open()
+                opened.callback(sink.close)
+            opened.pop_all()
         self._opened = True
 
     def write_step(self, result: Any, step_idx: int) -> None:
@@ -563,6 +570,8 @@ def build_recording_sink(record_config: Any, *, app_id: str) -> CompositeRecordi
     """Create persisted recording sinks from a RecordConfig-like object."""
     sinks: list[RecordingSink] = []
     for artifact in build_recording_artifacts(record_config):
+        if detect_recording_format(artifact.path) == "recorded-run" and artifact.format != "recorded-run":
+            raise ValueError("RecordConfig: a .recorded-run path requires the recorded-run format")
         if artifact.format == "mcap":
             sinks.append(McapRecordingSink(
                 artifact.path, lossless=bool(getattr(record_config, "mcap_lossless", False))

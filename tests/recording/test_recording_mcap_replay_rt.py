@@ -7,7 +7,7 @@ import pytest
 
 from retriever.config import RecordConfig
 from retriever.lib.mcap import MCAPWriter
-from retriever.recording import build_recording_sink, open_recording_reader
+from retriever.recording import CompositeRecordingSink, build_recording_sink, open_recording_reader
 from retriever.rt.stepper import StepResult
 
 
@@ -53,3 +53,42 @@ def test_typed_mcap_replay_preserves_legacy_markers(tmp_path, preserve_step_time
     assert reader.read_node_stream(
         "Source", output_type=dict[str, Any], preserve_step_time=preserve_step_time
     ) == [(0.1, {"payload": b"abc"})]
+
+
+@pytest.mark.parametrize("occupied", ["primary", "mirror"])
+def test_recording_preflights_occupied_destinations(tmp_path, monkeypatch, occupied):
+    from retriever import Pipeline
+
+    recorded_run = tmp_path / "run.recorded-run"
+    mcap = tmp_path / "session.mcap"
+    if occupied == "mirror":
+        mcap.write_bytes(b"original mcap")
+        config = RecordConfig(mcap, mirrors=(recorded_run,))
+    else:
+        config = RecordConfig(recorded_run, mirrors=(mcap,))
+    recorded_run.write_bytes(b"existing trace")
+
+    pipe = Pipeline()
+    monkeypatch.setattr(pipe, "step", lambda **kwargs: pytest.fail("recording reached the first step"))
+    with pytest.raises(ValueError, match="destination must be a new path"):
+        pipe.record(config, steps=1)
+
+    assert recorded_run.read_bytes() == b"existing trace"
+    if occupied == "mirror":
+        assert mcap.read_bytes() == b"original mcap"
+    else:
+        assert not mcap.exists()
+
+
+def test_composite_recording_closes_opened_sinks_on_open_failure():
+    from unittest.mock import Mock
+
+    first, second = Mock(), Mock()
+    second.open.side_effect = OSError("could not open mirror")
+    sink = CompositeRecordingSink([first, second])
+
+    with pytest.raises(OSError, match="could not open mirror"):
+        sink.open()
+
+    first.open.assert_called_once_with()
+    first.close.assert_called_once_with()
