@@ -350,6 +350,7 @@ class CompositeRecordingSink:
         new_sinks: list[RecordingSink] = []
         existing_sinks: list[RecordingSink] = []
         seen: dict[Path, type] = {}
+        seen_files: dict[tuple[int, int], type] = {}
         for sink in self._sinks:
             if not isinstance(sink, (_RecordedRunSink, McapRecordingSink, RrdRecordingSink)):
                 new_sinks.append(sink)
@@ -360,14 +361,35 @@ class CompositeRecordingSink:
                 if seen[sink.path] is not type(sink):
                     raise ValueError(f"recording: conflicting formats for destination {sink.path}")
                 continue
+            if not recorded_run:
+                try:
+                    stat = sink.path.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                else:
+                    identity = stat.st_dev, stat.st_ino
+                    if identity in seen_files:
+                        if seen_files[identity] is not type(sink):
+                            raise ValueError(f"recording: conflicting formats for destination {sink.path}")
+                        continue
+                    seen_files[identity] = type(sink)
+                    seen[sink.path] = type(sink)
+                    existing_sinks.append(sink)
+                    continue
             seen[sink.path] = type(sink)
-            if not recorded_run and sink.path.exists():
-                existing_sinks.append(sink)
-            else:
-                new_sinks.append(sink)
+            new_sinks.append(sink)
         sinks = new_sinks + existing_sinks
         if sum(isinstance(sink, RrdRecordingSink) for sink in sinks) > 1:
             raise ValueError("RecordConfig: at most one .rrd destination per recording")
+        recorded_runs = [path for path, sink_type in seen.items() if issubclass(sink_type, _RecordedRunSink)]
+        for path, sink_type in seen.items():
+            if issubclass(sink_type, _RecordedRunSink):
+                continue
+            for directory in recorded_runs:
+                if path.is_relative_to(directory):
+                    raise ValueError(
+                        f"recording: file destination {path} is inside recorded-run destination {directory}"
+                    )
         for path in seen:
             _prepare_recording_target(path)
         with ExitStack() as opened:
@@ -721,12 +743,10 @@ def _rrd_chunk_times(batch: Any) -> list[Any]:
 
 def build_recording_artifacts(record_config: Any) -> tuple[RecordingArtifactSpec, ...]:
     """Resolve persisted artifacts from a RecordConfig-like object."""
-    seen: set[Path] = set()
+    seen: set[RecordingArtifactSpec] = set()
     artifacts: list[RecordingArtifactSpec] = []
     for i, path in enumerate(record_config.artifact_paths()):
         resolved = Path(path)
-        if resolved in seen:
-            continue
         fmt = getattr(record_config, "format", None) if i == 0 else None
         fmt = fmt or detect_recording_format(resolved)
         if fmt is None:
@@ -734,8 +754,10 @@ def build_recording_artifacts(record_config: Any) -> tuple[RecordingArtifactSpec
                 f"Unsupported recording artifact path: {resolved}. "
                 "Supported persisted formats are .mcap, .rrd, and .recorded-run."
             )
-        artifacts.append(RecordingArtifactSpec(path=resolved, format=fmt))
-        seen.add(resolved)
+        artifact = RecordingArtifactSpec(path=resolved, format=fmt)
+        if artifact not in seen:
+            artifacts.append(artifact)
+            seen.add(artifact)
     return tuple(artifacts)
 
 

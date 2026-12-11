@@ -93,7 +93,9 @@ class RowRecorder:
                     expired = row_t != t
                 else:
                     tol = 4 * math.ulp(max(abs(t), abs(row_t), keep))
-                    expired = (t - row_t) - keep > tol
+                    elapsed = t - row_t
+                    excess = (t - keep) - row_t if math.isinf(elapsed) else elapsed - keep
+                    expired = excess > tol
                 if not expired:
                     break
                 self._rows.popleft()

@@ -78,7 +78,7 @@ def _param_equal(left: Any, right: Any, np: Any) -> bool:
             return False
         if isinstance(left, OrderedDict):
             return len(left) == len(right) and all(
-                key_a == key_b and _param_equal(value_a, value_b, np)
+                (key_a is key_b or key_a == key_b) and _param_equal(value_a, value_b, np)
                 for (key_a, value_a), (key_b, value_b) in zip(left.items(), right.items())
             )
         if isinstance(left, dict):

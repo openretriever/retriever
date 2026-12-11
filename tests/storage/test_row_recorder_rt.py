@@ -1,4 +1,5 @@
 import math
+from sys import float_info
 
 import numpy as np
 import pytest
@@ -137,13 +138,16 @@ def test_row_recorder_zero_window_keeps_only_latest_timestamp(tmp_path):
     assert Storage.open(path).times.tolist() == [latest, latest]
 
 
-def test_finite_retention_window_expires_overflowing_elapsed_time(tmp_path):
-    import sys
-
+@pytest.mark.parametrize(("latest", "rows"), [
+    (1e308, 1),
+    (math.nextafter(float_info.max / 2, math.inf), 2),
+], ids=["outside", "within-tolerance"])
+def test_finite_retention_window_handles_overflowing_elapsed_time(tmp_path, latest, rows):
     pytest.importorskip("pyarrow")
     from retriever.storage import RowRecorder
 
-    writer = RowRecorder(tmp_path / "max-window.recorded-run", keep_last_s=sys.float_info.max)
-    for t in (-1e308, 1e308):
+    writer = RowRecorder(tmp_path / "max-window.recorded-run", keep_last_s=float_info.max)
+    assert math.isinf(latest - (-latest))
+    for t in (-latest, latest):
         writer.append({"time_s": t})
-    assert writer.close().rows == 1
+    assert writer.close().rows == rows

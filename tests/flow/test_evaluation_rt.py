@@ -360,3 +360,15 @@ def test_graph_ordered_mapping_round_trips_and_container_types():
     assert (a == b, b == c, a == c) == (False, False, False)
     assert constant(dict(b=2, a=1)) == b
     assert constant([1]) != constant((1,))
+
+
+def test_graph_ordered_mapping_with_shared_nan_key_matches_deepcopy():
+    from collections import OrderedDict
+    from copy import deepcopy
+
+    value = OrderedDict([(float("nan"), 1)])
+    cloned = deepcopy(value)
+    assert next(iter(value)) is next(iter(cloned))
+    original_graph = graph({"g": Behavior.constant(value)})
+    assert original_graph == graph({"g": Behavior.constant(cloned)})
+    assert original_graph.nodes[0] == deepcopy(original_graph.nodes[0])

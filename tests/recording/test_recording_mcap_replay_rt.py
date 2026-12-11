@@ -325,6 +325,59 @@ def test_recording_refuses_two_rrd_destinations_before_open(tmp_path, monkeypatc
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("hard_link", [True, False], ids=["hard-link", "same-path"])
+def test_recording_refuses_conflicting_formats_for_same_file(tmp_path, monkeypatch, hard_link):
+    mirror = tmp_path / "mirror.rrd"
+    primary = tmp_path / "primary.mcap" if hard_link else mirror
+    primary.write_bytes(b"original")
+    if hard_link:
+        os.link(primary, mirror)
+
+    def unexpected_open(sink):
+        pytest.fail(f"opened {sink.path} before checking file identity")
+
+    monkeypatch.setattr(McapRecordingSink, "open", unexpected_open)
+    monkeypatch.setattr(RrdRecordingSink, "open", unexpected_open)
+    with pytest.raises(ValueError, match="conflicting formats for destination"):
+        Pipeline().record(RecordConfig(primary, format="mcap", mirrors=(mirror,)), steps=1, dt=.1)
+    assert os.path.samefile(primary, mirror)
+    assert primary.read_bytes() == mirror.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("suffix", [".mcap", ".rrd"])
+def test_recording_deduplicates_same_format_hard_links(tmp_path, monkeypatch, suffix):
+    if suffix == ".rrd":
+        pytest.importorskip("rerun")
+    primary = tmp_path / f"primary{suffix}"
+    mirror = tmp_path / f"mirror{suffix}"
+    primary.touch()
+    os.link(primary, mirror)
+    sink_type = McapRecordingSink if suffix == ".mcap" else RrdRecordingSink
+    open_sink = sink_type.open
+    opened = []
+
+    def track_open(sink):
+        opened.append(sink.path)
+        return open_sink(sink)
+
+    monkeypatch.setattr(sink_type, "open", track_open)
+    Pipeline().record(RecordConfig(primary, mirrors=(mirror,)), steps=1, dt=.1)
+    assert opened == [primary]
+    assert os.path.samefile(primary, mirror)
+    assert primary.stat().st_size > 0
+
+
+@pytest.mark.parametrize("run_is_primary", [True, False])
+def test_recording_refuses_file_inside_recorded_run_before_creating_parents(tmp_path, run_is_primary):
+    pytest.importorskip("pyarrow")
+    run = tmp_path / "new" / "run.recorded-run"
+    nested = run / "subdir" / "mirror.mcap"
+    primary, mirror = (run, nested) if run_is_primary else (nested, run)
+    with pytest.raises(ValueError, match="file destination .* is inside recorded-run destination"):
+        Pipeline().record(RecordConfig(primary, mirrors=(mirror,)), steps=1, dt=.1)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_in_process_viewer_start_failure_rolls_back_recording(tmp_path, monkeypatch):
     rerun = pytest.importorskip("rerun")
     pytest.importorskip("pyarrow")

@@ -357,7 +357,7 @@ class Pipeline:
         For full execution on backends, use `run(...)`.
 
         Args:
-            now: Optional wall-clock timestamp to associate with this step.
+            now: Logical time for this step when supplied. Recording also treats it as logical time.
             dt: Optional logical time delta (seconds) to advance an internal clock.
             honor_rates: A manual step that crosses one or more ticks of a periodic
                 flow runs that flow once at the supplied time. Use `run_logical()`
