@@ -639,6 +639,8 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 ### Per-step evaluation (`step_program`)
 
+For runnable examples of eager sampling, live stepping, and replay, see the [Stream Programs tutorials](https://github.com/openretriever/retriever/tree/main/examples/tutorial/i_stream_programs).
+
 `step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. Import the compiler, its state types, and `step_parity()` from `retriever.rt.step`.
 
 ```python
