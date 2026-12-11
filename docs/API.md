@@ -116,6 +116,9 @@ Preferred entry points:
 - `Pipeline.run_logical(until, *, start=0.0, stop=None, record=None) -> list[StepResult]` runs on the combined Rate clock in `[start, until)`. It returns all results through the first tick for which `stop(result)` is true, inclusive.
 - `Pipeline.record(arg1, arg2=None, *, steps, dt=None, sleep_s=0.0, name="stream", visualize=False)` records manual steps. Pass a session path or a `RecordConfig` as `arg1`. For a legacy pickle stream, pass a handle followed by the output path.
 - `RecordConfig(path, mirrors=(), visualize=False, format=None, auto_open=False, mcap_lossless=False)` infers the primary format from its suffix when `format=None`. A `.recorded-run` destination must be a new path or an empty directory. Recorded runs store tick-aligned simulator and controller rows.
+  An existing MCAP or RRD destination is replaced when its writer opens. It stays
+  replaced if startup or a later step fails. A failed startup removes any new
+  recording file it created.
 - `detect_recording_format(path)` from `retriever.recording` recognizes `.mcap`, `.rrd`, and `.recorded-run` suffixes regardless of whether the target exists.
 - `PipelineStepper.step(*, now=None, dt=None, honor_rates=False) -> StepResult` exposes the same clock scheduling in the underlying in-process stepper.
 - `Pipeline.reset_stepper()` / `Pipeline.close_stepper()` reset or close the interactive stepper. `Pipeline.replay(...)` replays a recorded stream.

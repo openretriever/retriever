@@ -90,12 +90,17 @@ class InProcessEngine(ExecutionEngine):
         For in-process, this signals readiness. 
         Actual loop happens in wait() to block main thread.
         """
+        if self._record_config:
+            try:
+                self._init_recording()
+            except BaseException:
+                if self._recording_sink is not None:
+                    recording_sink, self._recording_sink = self._recording_sink, None
+                    recording_sink._discard()
+                raise
+
         self._running = True
         logger.info("In-process engine ready. Call wait() to execute.")
-        
-        # Initialize recording if configured
-        if self._record_config:
-            self._init_recording()
 
     def _init_recording(self):
         path = self._record_config.path
@@ -154,6 +159,8 @@ class InProcessEngine(ExecutionEngine):
                         break
                 
                 # Execute step
+                if self._recording_sink:
+                    self._recording_sink._check_step_clock(lambda: self.ir)
                 result = self._pipeline.step()
                 
                 # Record

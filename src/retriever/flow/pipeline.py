@@ -374,7 +374,9 @@ class Pipeline:
             self._stepper = PipelineStepper(self)
 
         if record is not None:
-            self._open_step_recording(record)
+            self._open_step_recording(record, now=now, dt=dt)
+        elif self._step_recording is not None:
+            self._step_recording[1]._check_step_clock(self._build_ir, now=now, dt=dt)
         if honor_rates:
             result = self._stepper.step(now=now, dt=dt, honor_rates=True)
         else:
@@ -384,7 +386,9 @@ class Pipeline:
             self._recorded_steps += 1
         return result
 
-    def _open_step_recording(self, record: str | Path | RecordConfig) -> bool:
+    def _open_step_recording(
+        self, record: str | Path | RecordConfig, *, now: float | None = None, dt: float | None = None
+    ) -> bool:
         from retriever.config import RecordConfig
         from retriever.recording import build_recording_sink
 
@@ -392,8 +396,10 @@ class Pipeline:
         if self._step_recording is not None:
             if config != self._step_recording[0]:
                 raise ValueError("Pipeline: close_stepper() before changing the recording configuration")
+            self._step_recording[1]._check_step_clock(self._build_ir, now=now, dt=dt)
             return False
         sink = build_recording_sink(config, app_id=self._name)
+        sink._check_step_clock(self._build_ir, now=now, dt=dt)
         sink.open()
         self._step_recording = (config, sink)
         self._recorded_steps = 0
@@ -447,7 +453,7 @@ class Pipeline:
         if self._stepper is None:
             self._stepper = PipelineStepper(self)
         self._stepper.restart_rate_cursor()
-        started_recording = record is not None and self._open_step_recording(record)
+        started_recording = record is not None and self._open_step_recording(record, now=start)
         results = []
         try:
             for t in cover.ticks(start, until):
@@ -690,6 +696,8 @@ class Pipeline:
         if use_session_recording:
             record_cfg = record_cfg or RecordConfig(path=path)
             recording_sink = build_recording_sink(record_cfg, app_id=self._name)
+            if steps > 0:
+                recording_sink._check_step_clock(self._build_ir, dt=dt)
             recording_sink.open()
 
         # Run steps and record

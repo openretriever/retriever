@@ -1,3 +1,4 @@
+import os
 import sys
 from dataclasses import dataclass
 from typing import Any
@@ -171,7 +172,6 @@ def test_mcap_sink_closes_file_when_writer_start_fails(tmp_path, monkeypatch, ex
     first, second = [McapRecordingSink(tmp_path / f"{index}.mcap") for index in range(2)]
     if existing_primary:
         first.path.write_bytes(b"original")
-        primary_inode = first.path.stat().st_ino
     start = Writer.start
     enter = MCAPWriter.__enter__
     writers = []
@@ -181,7 +181,7 @@ def test_mcap_sink_closes_file_when_writer_start_fails(tmp_path, monkeypatch, ex
         return enter(writer)
 
     def fail_second_start(writer, *args, **kwargs):
-        if len(writers) == 2:
+        if writers[-1].path == second.path:
             raise OSError("start failed")
         return start(writer, *args, **kwargs)
 
@@ -190,11 +190,11 @@ def test_mcap_sink_closes_file_when_writer_start_fails(tmp_path, monkeypatch, ex
     try:
         with pytest.raises(OSError, match="start failed"):
             CompositeRecordingSink([first, second]).open()
-        assert writers[1]._file.closed
+        assert all(writer._file.closed for writer in writers)
         assert first._writer is second._writer is None
         assert set(tmp_path.iterdir()) == ({first.path} if existing_primary else set())
         if existing_primary:
-            assert first.path.stat().st_ino == primary_inode
+            assert first.path.read_bytes() == b"original"
     finally:
         for writer in writers:
             if not writer._file.closed:
@@ -233,3 +233,107 @@ def test_recording_keeps_partial_mcap_when_flow_raises(tmp_path):
     assert value.value == 1
     assert entries_after_first_step == {path}
     assert set(tmp_path.iterdir()) == {path}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write through permission bits")
+@pytest.mark.parametrize(("suffix", "destination"), [
+    (".mcap", "parent"), (".rrd", "parent"), (".recorded-run", "parent"),
+    (".mcap", "file"), (".rrd", "file"),
+])
+def test_recording_checks_permissions_before_opening_primary(tmp_path, suffix, destination):
+    primary = tmp_path / "primary.mcap"
+    primary.write_bytes(b"original")
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    mirror = parent / f"mirror{suffix}"
+    if destination == "file":
+        mirror.write_bytes(b"mirror")
+        unwritable = mirror
+    else:
+        unwritable = parent
+    unwritable.chmod(0o555)
+    try:
+        with pytest.raises(PermissionError):
+            Pipeline().record(RecordConfig(primary, mirrors=(mirror,)), steps=1)
+        assert primary.read_bytes() == b"original"
+        if destination == "file":
+            assert mirror.read_bytes() == b"mirror"
+        else:
+            assert not mirror.exists()
+    finally:
+        unwritable.chmod(0o755)
+
+
+def test_failed_start_removes_dangling_symlink_target(tmp_path, monkeypatch):
+    from mcap.writer import Writer
+
+    target = tmp_path / "actual.mcap"
+    link = tmp_path / "link.mcap"
+    link.symlink_to(target)
+
+    def fail_start(*args, **kwargs):
+        raise OSError("start failed")
+
+    monkeypatch.setattr(Writer, "start", fail_start)
+    with pytest.raises(OSError, match="start failed"):
+        Pipeline().record(RecordConfig(link), steps=1)
+    assert link.is_symlink()
+    assert not target.exists()
+
+
+def test_recording_to_parent_alias_publishes_once(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import Storage
+
+    parent = tmp_path / "real"
+    parent.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(parent, target_is_directory=True)
+    first = parent / "run.recorded-run"
+    mirror = alias / first.name
+    Pipeline().record(RecordConfig(first, mirrors=(mirror,)), steps=1)
+    assert Storage.open(first)["run.tick"].tolist() == [0]
+
+
+def test_in_process_viewer_start_failure_rolls_back_recording(tmp_path, monkeypatch):
+    rerun = pytest.importorskip("rerun")
+    pytest.importorskip("pyarrow")
+    from retriever.lib.rerun import RerunManager
+    from retriever.rt.logging.config import LogConfig
+
+    class Tick(Flow[None, None]):
+        def step(self, _):
+            pytest.fail("startup failure reached the first flow")
+
+    with Pipeline() as pipe:
+        (Tick() @ Rate(10)).named("tick")
+    path = tmp_path / "fresh.mcap"
+    mirror = tmp_path / "fresh.recorded-run"
+    enter = MCAPWriter.__enter__
+    handles = []
+
+    def capture(writer):
+        entered = enter(writer)
+        handles.append(entered._file)
+        return entered
+
+    def fail_viewer(self):
+        raise OSError("viewer start failed")
+
+    for name in ("RERUN_CONNECT_ADDR", "RERUN_APP_ID", "RERUN_RECORDING_ID"):
+        monkeypatch.setenv(name, os.environ.get(name, ""))
+    monkeypatch.setattr(rerun, "spawn", lambda *args, **kwargs: None)
+    monkeypatch.setattr(MCAPWriter, "__enter__", capture)
+    monkeypatch.setattr(RerunManager, "init", fail_viewer)
+    try:
+        with pytest.raises(OSError, match="viewer start failed"):
+            pipe.run(backend="in-process", blocking=True, duration=.01,
+                     record=RecordConfig(path, mirrors=(mirror,)),
+                     log_config=LogConfig(log_dir=str(tmp_path / "logs")),
+                     backend_config={"rerun_config": {"mode": "spawn"}})
+        assert len(handles) == 1 and handles[0].closed
+        assert not path.exists()
+        assert not mirror.exists()
+    finally:
+        for handle in handles:
+            handle.close()

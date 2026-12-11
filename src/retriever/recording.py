@@ -20,7 +20,7 @@ import io
 import json
 import os
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, fields, is_dataclass
 from importlib import import_module
@@ -36,7 +36,12 @@ import numpy as np
 
 from retriever.types.schema import ClockDomain, SchemaRef, StreamId
 from retriever.registry.types import resolve_schema_ref
-from retriever.config import _detect_session_recording_format, _validate_recorded_run_target
+from retriever.config import (
+    _detect_session_recording_format,
+    _reject_recorded_run_suffix,
+    _validate_recorded_run_target,
+)
+from retriever.ir.core import IR
 
 RecordingFormat = Literal["mcap", "rrd", "recorded-run"]
 _RRD_REPLAY_CODEC = "retriever.json-zlib-v1"
@@ -140,6 +145,9 @@ class _RecordedRunSink:
         self._held: dict[str, Any] = {}
         self._epoch: int | None = None
         self._time_offset = 0.
+        self._row_time: float | None = None
+        self._sample_time: float | None = None
+        self._sample_sim_flows: set[str] = set()
 
     def open(self) -> None:
         from retriever.storage import RowRecorder, arrow_module
@@ -151,6 +159,9 @@ class _RecordedRunSink:
             self._held.clear()
             self._epoch = None
             self._time_offset = 0.
+            self._row_time = None
+            self._sample_time = None
+            self._sample_sim_flows.clear()
 
     def write_step(self, result: Any, step_idx: int) -> None:
         from retriever.flow.step_flow import StepInput, StepOutput
@@ -168,24 +179,28 @@ class _RecordedRunSink:
             row[path] = value
 
         sample_time = None
-        samples = [output for name, output in result.outputs.items()
-                   if name in executed and isinstance(output, StepInput)]
+        epoch = self._epoch
+        sim_flows: set[str] = set()
+        samples = {name: output for name, output in result.outputs.items()
+                   if name in executed and isinstance(output, StepInput)}
         if not samples:
             # A controller may get its row directly through Pipeline.inject_inputs().
-            injected = (result.inputs[node] for node in getattr(result, "_injected_nodes", ()))
-            inputs = (getattr(value, "StepInput", None) if isinstance(value, IOView) else value
-                      for value in injected)
-            samples = list({id(value.columns): value for value in inputs
-                            if isinstance(value, StepInput) and value.columns is not None}.values())
-        for sample in samples:
+            injected = ((node, result.inputs[node]) for node in getattr(result, "_injected_nodes", ()))
+            inputs = ((node, getattr(value, "StepInput", None) if isinstance(value, IOView) else value)
+                      for node, value in injected)
+            unique = {id(value.columns): (node, value) for node, value in inputs
+                      if isinstance(value, StepInput) and value.columns is not None}
+            samples = dict(unique.values())
+        for flow, sample in samples.items():
             if sample_time is not None and sample_time != sample.t:
                 raise ValueError(f"recorded-run: sample clocks disagree at tick {step_idx}")
             sample_time = sample.t
-            epoch = getattr(sample, "_sim_epoch", None)
-            if epoch is not None:
-                if self._epoch is not None and epoch != self._epoch:
+            sample_epoch = getattr(sample, "_sim_epoch", None)
+            if sample_epoch is not None:
+                if epoch is not None and sample_epoch != epoch:
                     raise ValueError(f"recorded-run: simulator epoch changed at tick {step_idx}")
-                self._epoch = epoch
+                epoch = sample_epoch
+                sim_flows.add(flow)
             for name, value in (sample.columns or {}).items():
                 path = name.replace("/", ".")
                 put(path if "." in path else f"input.{path}", _recorded_run_value(value))
@@ -206,15 +221,44 @@ class _RecordedRunSink:
                     path = str(name).replace("/", ".")
                     held[f"{flow}.{path}"] = _recorded_run_value(value)
 
+        offset = self._time_offset
         if sample_time is not None:
-            self._time_offset = sample_time - result.now
-        put("time_s", sample_time if sample_time is not None else result.now + self._time_offset)
-        if self._epoch is not None:
-            put("run.epoch", self._epoch)
+            if self._row_time is not None and sample_time < self._row_time:
+                self._raise_sample_clock_error(sample_time, self._row_time, ", ".join(samples), sim_flows, epoch, step_idx)
+            offset = sample_time - result.now
+        row_time = sample_time if sample_time is not None else result.now + offset
+        put("time_s", row_time)
+        if epoch is not None:
+            put("run.epoch", epoch)
         for path, value in held.items():
             put(path, value)
         self._writer.append(row)
         self._held = held
+        self._epoch = epoch
+        self._time_offset = offset
+        self._row_time = row_time
+        if sample_time is not None:
+            self._sample_time = sample_time
+            self._sample_sim_flows = sim_flows
+
+    def _raise_sample_clock_error(
+        self, time: float, previous_row_time: float, flows: str, sim_flows: set[str], epoch: int | None, tick: int
+    ) -> None:
+        if self._sample_time is not None and time < self._sample_time:
+            if sim_flows & self._sample_sim_flows:
+                raise ValueError(
+                    f"recorded-run: simulator time went backward within epoch {epoch} at tick {tick} "
+                    f"(t={time} after t={self._sample_time}); a reset must start a new epoch"
+                )
+        elif self._sample_time is not None:
+            raise ValueError(
+                f"recorded-run: {flows} sample clock fell behind the scheduler clock at tick {tick} "
+                f"(t={time} after t={previous_row_time})"
+            )
+        raise ValueError(
+            f"recorded-run: input samples from {flows} (t={time}) are behind the recording's time axis "
+            f"(t={previous_row_time}); one recorded run holds one sample clock"
+        )
 
     def close(self) -> None:
         if self._writer is not None:
@@ -241,12 +285,19 @@ def _recorded_run_value(value: Any) -> Any:
     return value
 
 
-def _preflight_recording_target(path: Path, *, recorded_run: bool = False) -> None:
+def _preflight_recording_target(path: Path, *, recorded_run: bool = False) -> Path:
     if recorded_run:
         _validate_recorded_run_target(path)
-    elif path.is_dir():
-        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
-    path.resolve().parent.mkdir(parents=True, exist_ok=True)
+    path = path.resolve()
+    if not recorded_run:
+        if path.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+        _reject_recorded_run_suffix(path, writer="recording")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for target in (path.parent, path):
+        if target.exists() and not os.access(target, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
+    return path
 
 
 def _create_recording_file(path: Path) -> os.stat_result | None:
@@ -272,36 +323,77 @@ class CompositeRecordingSink:
 
     def __init__(self, sinks: Sequence[RecordingSink]):
         self._sinks = list(sinks)
-        self._opened = False
+        self._active_sinks: list[RecordingSink] | None = None
+        self._wall_clock_supported: bool | None = None
+
+    def _check_step_clock(
+        self, build_ir: Callable[[], IR], *, now: float | None = None, dt: float | None = None
+    ) -> None:
+        from retriever.ir.clock_algebra import _clock_of, _rate_hz, _trigger_fields
+        from retriever.rt.stepper import _step_uses_logical_time
+
+        if _step_uses_logical_time(now, dt) or not any(isinstance(s, _RecordedRunSink) for s in self._sinks):
+            return
+        if self._wall_clock_supported is None:
+            clocks = [_clock_of(node) for node in build_ir().nodes]
+            rates = {hz for clock in clocks if (hz := _rate_hz(*clock)) is not None}
+            self._wall_clock_supported = len(rates) <= 1 and not any(_trigger_fields(*clock) for clock in clocks)
+        if not self._wall_clock_supported:
+            raise ValueError(
+                "recorded-run: flows at different rates need logical time; use run_logical() or step(dt=...)"
+            )
 
     def open(self) -> None:
-        if self._opened:
+        if self._active_sinks is not None:
             return
+        new_sinks: list[RecordingSink] = []
+        existing_sinks: list[RecordingSink] = []
+        seen: dict[Path, type] = {}
         for sink in self._sinks:
-            if isinstance(sink, _RecordedRunSink):
-                _preflight_recording_target(sink.path, recorded_run=True)
-            elif isinstance(sink, (McapRecordingSink, RrdRecordingSink)):
-                _preflight_recording_target(sink.path)
+            if not isinstance(sink, (_RecordedRunSink, McapRecordingSink, RrdRecordingSink)):
+                new_sinks.append(sink)
+                continue
+            recorded_run = isinstance(sink, _RecordedRunSink)
+            sink.path = _preflight_recording_target(sink.path, recorded_run=recorded_run)
+            if sink.path in seen:
+                if seen[sink.path] is not type(sink):
+                    raise ValueError(f"recording: conflicting formats for destination {sink.path}")
+                continue
+            seen[sink.path] = type(sink)
+            if not recorded_run and sink.path.exists():
+                existing_sinks.append(sink)
+            else:
+                new_sinks.append(sink)
+        sinks = new_sinks + existing_sinks
         with ExitStack() as opened:
-            for sink in self._sinks:
+            for sink in sinks:
                 sink.open()
                 opened.callback(getattr(sink, "_discard", sink.close))
             opened.pop_all()
-        self._opened = True
+        self._active_sinks = sinks
 
     def write_step(self, result: Any, step_idx: int) -> None:
-        for sink in self._sinks:
+        if self._active_sinks is None:
+            raise RuntimeError("recording sinks must be open")
+        for sink in self._active_sinks:
             sink.write_step(result, step_idx)
 
     def close(self) -> None:
+        self._close(discard=False)
+
+    def _discard(self) -> None:
+        self._close(discard=True)
+
+    def _close(self, *, discard: bool) -> None:
+        sinks, self._active_sinks = self._active_sinks, None
         first_error: Optional[BaseException] = None
-        for sink in reversed(self._sinks):
+        for sink in reversed(sinks or ()):
             try:
-                sink.close()
+                cleanup = getattr(sink, "_discard", sink.close) if discard else sink.close
+                cleanup()
             except BaseException as exc:  # noqa: BLE001 - close every sink first
                 if first_error is None:
                     first_error = exc
-        self._opened = False
         if first_error is not None:
             raise first_error
 
@@ -321,7 +413,7 @@ class McapRecordingSink:
 
         if self._writer is not None:
             return
-        _preflight_recording_target(self.path)
+        self.path = _preflight_recording_target(self.path)
         writer = MCAPWriter(self.path, lossless=self.lossless)
         self._created_file = _create_recording_file(self.path)
         try:
@@ -382,7 +474,7 @@ class RrdRecordingSink:
 
         if self._manager is not None:
             return
-        _preflight_recording_target(self.path)
+        self.path = _preflight_recording_target(self.path)
         cfg = RerunConfig(
             mode="record",
             recording_path=str(self.path),

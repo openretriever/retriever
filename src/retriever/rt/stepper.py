@@ -72,6 +72,11 @@ def _current_logical_step_time() -> float | None:
     return current_step_time() if _CURRENT_LOGICAL_CLOCK.get() else None
 
 
+def _step_uses_logical_time(now: float | None, dt: float | None) -> bool:
+    logical = _CURRENT_LOGICAL_CLOCK.get()
+    return (now is not None or dt is not None) if logical is None else logical
+
+
 @dataclass(frozen=True)
 class _WrapperInput:
     adapter: Adapter | None
@@ -598,10 +603,7 @@ class PipelineStepper:
         for channel in self._delayed:
             channel.advance(step_now)
         step_token = _CURRENT_STEP_TIME.set(step_now)
-        logical = _CURRENT_LOGICAL_CLOCK.get()
-        if logical is None:
-            logical = now is not None or dt is not None
-        logical_token = _CURRENT_LOGICAL_CLOCK.set(logical)
+        logical_token = _CURRENT_LOGICAL_CLOCK.set(_step_uses_logical_time(now, dt))
         honor_rates = honor_rates or _CURRENT_HONOR_RATES.get()
         rate_token = _CURRENT_HONOR_RATES.set(honor_rates)
         previous = self._prev_rate_now

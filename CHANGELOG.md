@@ -132,6 +132,14 @@ under "Changed" or "Breaking changes".
   The combination `kept=...` and `hz=...` is offline-only.
 - SimFlow accepts manual wall-clock stepping and accounts for epoch-scale
   floating-point precision when comparing logical intervals.
+- Recorded-run rows use the current input sample's time, and follow the
+  scheduler clock between samples using the last sample's offset. A recorded
+  run holds one sample clock and ends at a simulator epoch change. Wall-clock
+  recorded runs refuse pipelines with different rates or triggered flows.
+  Use `run_logical()` or pass `dt=` or `now=` when stepping.
+- Opening an MCAP or RRD writer replaces an existing destination, even if a
+  later startup action or step fails. Failed startup removes new recording
+  files. Recorded-run destinations must be new paths or empty directories.
 - Reject occupied `.recorded-run` targets before stepping and preserve their
   contents.
 - Refusing a row requires declared observers. `StepInputError` accepts an
