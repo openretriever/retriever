@@ -851,6 +851,8 @@ class StepProgram:
         """
         if isinstance(state, BatchState):
             raise TypeError("refuse(): BatchState is not supported")
+        if not self._refusal_nodes:
+            raise ValueError("refuse() needs refusal_observers")
         try:
             t = float(t)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -919,8 +921,6 @@ class StepProgram:
         missing = tuple(name for name in self._required_inputs if name not in columns)
         if missing:
             raise StepInputError(missing, t=t)
-        if refusing and not self._refusal_nodes:
-            return StepState(state.t, (*previous_slots, t)), None
         input_names = self._refusal_inputs if refusing else self._required_inputs
         inputs = {name: columns[name] for name in input_names}
         slots = list(previous_slots)
