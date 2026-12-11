@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
+from math import isnan
 from typing import Any, NamedTuple
 
 from retriever._internal.optional import np_or_none
@@ -18,10 +18,10 @@ __all__ = ["StreamEdge", "StreamGraph", "StreamNode", "evaluate", "graph"]
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _NodeParams(Mapping[str, Any]):
-    _data: Mapping[str, Any]
+    _data: dict[str, Any]
 
     def __init__(self, items: Iterable[tuple[str, Any]]):
-        object.__setattr__(self, "_data", MappingProxyType(dict(items)))
+        object.__setattr__(self, "_data", dict(items))
 
     def __getitem__(self, key: str) -> Any:
         return self._data[key]
@@ -35,6 +35,9 @@ class _NodeParams(Mapping[str, Any]):
     def __repr__(self) -> str:
         return repr(self._data)
 
+    def __reduce__(self):
+        return type(self), (tuple(self._data.items()),)
+
     def __hash__(self) -> int:
         # Parameter values are shared and can be mutable or unhashable.
         return hash(tuple(sorted(self)))
@@ -47,15 +50,19 @@ class _NodeParams(Mapping[str, Any]):
         np = np_or_none()
         for key in self:
             left, right = self[key], other[key]
+            if left is right:
+                continue
             try:
                 if np is not None and (isinstance(left, np.ndarray) or isinstance(right, np.ndarray)):
                     equal = (isinstance(left, np.ndarray) and isinstance(right, np.ndarray)
                              and left.dtype == right.dtype and left.shape == right.shape
-                             and np.array_equal(left, right))
+                             and np.array_equal(left, right, equal_nan=left.dtype.kind == "f"))
+                elif isinstance(left, float) and isinstance(right, float) and isnan(left):
+                    equal = isnan(right)
                 else:
                     equal = bool(left == right)
             except Exception:
-                equal = left is right
+                return False
             if not equal:
                 return False
         return True

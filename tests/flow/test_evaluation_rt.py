@@ -224,6 +224,25 @@ def test_rebuilt_graph_with_array_params_compares_by_value_dtype_and_shape():
     assert result != graph(outputs(value.reshape(1, 2)))
 
 
+def test_graph_params_compare_scalar_and_array_nans():
+    for value in (float("nan"), np.array([1., np.nan])):
+        stream = Behavior.constant(value)
+        result = graph({"out": stream})
+        assert result == graph({"out": stream})
+        independent = np.array(value) if isinstance(value, np.ndarray) else float("nan")
+        assert result == graph({"out": Behavior.constant(independent)})
+
+
+def test_graph_node_params_survive_pickle_and_deepcopy():
+    import copy
+    import pickle
+
+    node = graph({"out": Behavior.constant(np.array([1., np.nan]))}).nodes[0]
+    for cloned in (pickle.loads(pickle.dumps(node)), copy.deepcopy(node)):
+        assert cloned == node
+        assert cloned.params["value"] is not node.params["value"]
+
+
 def test_graph_parameter_equality_falls_back_to_identity():
     from retriever.flow._behavior_values import StreamExpr
 
