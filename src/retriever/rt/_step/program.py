@@ -786,6 +786,27 @@ class StepProgram:
         """The state before the first step."""
         return StepState(math.nan, tuple(_START for _ in range(self._n_slots)))
 
+    @property
+    def schedule_mode(self) -> str:
+        """The schedule selected when this program was compiled."""
+        return self._schedule_mode
+
+    def _check_live_schedule(self, t: float) -> None:
+        if self._schedule_mode != "own":
+            return
+        t = float(t)
+        if not math.isfinite(t):
+            return
+        for index, group in enumerate(self._groups):
+            # Only explicit time sequences have a known end. Event and callable
+            # schedules may still acquire more times.
+            if isinstance(group.schedule, (_bv.FixedTimes, _bv.SampleTimes)):
+                times = group._times()
+                if len(times) == 0 or t > times[-1]:
+                    raise ValueError(
+                        f"StepFlow: memory schedule {index} is exhausted at t={t!r}. "
+                        "For a live loop, compile with schedule='tick'")
+
     def node_keys(self) -> dict[str, tuple[str, ...]]:
         """Map each recorded node's canonical key to every other route to it.
 

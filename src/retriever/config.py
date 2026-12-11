@@ -1,18 +1,25 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 
 
 _UNSET = object()
-_SESSION_RECORDING_FORMATS = {"mcap", "rrd"}
+_SESSION_RECORDING_FORMATS = {"mcap", "rrd", "recorded-run"}
 
 
-def _detect_session_recording_format(path: Path) -> Optional[str]:
+def _validate_recorded_run_target(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and (not path.is_dir() or next(path.iterdir(), None) is not None)):
+        raise ValueError(f"RowRecorder: destination must be a new path or an empty directory: {path}")
+
+
+def _detect_session_recording_format(path: Path) -> Literal["mcap", "rrd", "recorded-run"] | None:
     suffix = path.suffix.lower()
     if suffix == ".mcap":
         return "mcap"
     if suffix == ".rrd":
         return "rrd"
+    if suffix == ".recorded-run":
+        return "recorded-run"
     return None
 
 
@@ -21,8 +28,10 @@ def _validate_session_recording_path(path: Path) -> str:
     if fmt is None:
         raise ValueError(
             f"Unsupported persisted recording path: {path}. "
-            "Use a .mcap or .rrd path for RecordConfig/session recording."
+            "Use a .mcap or .rrd path, or a .recorded-run directory, for session recording."
         )
+    if fmt == "recorded-run":
+        _validate_recorded_run_target(path)
     return fmt
 
 
@@ -35,7 +44,7 @@ class RecordConfig:
         path: Primary output path for the recording (e.g. "session.mcap")
         mirrors: Additional persisted artifacts to write from the same run.
         visualize: Whether to stream to Rerun live during recording (default False)
-        format: Primary persisted recording format ("mcap" or "rrd").
+        format: Primary persisted recording format ("mcap", "rrd", or "recorded-run").
                 Auto-detected from the primary path if None.
         auto_open: Whether a `.rrd` recording should auto-open in Rerun on cleanup.
         mcap_lossless: Opt into versioned lossless MCAP outputs (default False).
@@ -58,8 +67,12 @@ class RecordConfig:
             if self.format not in _SESSION_RECORDING_FORMATS:
                 raise ValueError(
                     f"Unsupported RecordConfig.format={self.format!r}. "
-                    "Use 'mcap' or 'rrd' for persisted session recording."
+                    "Use 'mcap', 'rrd', or 'recorded-run' for persisted session recording."
                 )
+            if _detect_session_recording_format(self.path) == "recorded-run" and self.format != "recorded-run":
+                raise ValueError("RecordConfig: a .recorded-run path requires the recorded-run format")
+            if self.format == "recorded-run":
+                _validate_recorded_run_target(self.path)
         for mirror in self.mirrors:
             _validate_session_recording_path(mirror)
 

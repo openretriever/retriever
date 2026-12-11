@@ -47,5 +47,6 @@ class StepFlow(Flow[StepInput, StepOutput]):
         self.state = self.program.init()
 
     def step(self, input: StepInput) -> StepOutput:
+        self.program._check_live_schedule(input.t)
         self.state, values = self.program.step(self.state, input.t, input.columns or {})
         return StepOutput(t=input.t, values=values)

@@ -18,6 +18,7 @@ import base64
 import io
 import json
 import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from importlib import import_module
 from pathlib import Path
@@ -32,19 +33,16 @@ import numpy as np
 
 from retriever.types.schema import ClockDomain, SchemaRef, StreamId
 from retriever.registry.types import resolve_schema_ref
+from retriever.config import _detect_session_recording_format
 
-RecordingFormat = Literal["mcap", "rrd"]
+RecordingFormat = Literal["mcap", "rrd", "recorded-run"]
 _RRD_REPLAY_CODEC = "retriever.json-zlib-v1"
 _RRD_REPLAY_ROOT = "retriever_recording"
 
 
 def detect_recording_format(path: str | Path) -> Optional[RecordingFormat]:
-    suffix = Path(path).suffix.lower()
-    if suffix == ".mcap":
-        return "mcap"
-    if suffix == ".rrd":
-        return "rrd"
-    return None
+    """Infer the format for a recording target from its path."""
+    return _detect_session_recording_format(Path(path))
 
 
 @dataclass(frozen=True)
@@ -128,6 +126,112 @@ class RecordingReader(Protocol):
 
     def get_stream_spec(self, node_id: str) -> Optional["RecordingStreamSpec"]:
         ...
+
+
+class _RecordedRunSink:
+    """Translate step results into rows for the Arrow recorder."""
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._writer = None
+        self._held: dict[str, Any] = {}
+        self._epoch: int | None = None
+        self._time_offset = 0.
+
+    def open(self) -> None:
+        from retriever.storage import RowRecorder, arrow_module
+
+        if self._writer is None:
+            writer = RowRecorder(self._path)
+            arrow_module()
+            self._writer = writer
+            self._held.clear()
+            self._epoch = None
+            self._time_offset = 0.
+
+    def write_step(self, result: Any, step_idx: int) -> None:
+        from retriever.flow.step_flow import StepInput, StepOutput
+        from retriever.rt.step import IOView
+
+        if self._writer is None:
+            raise RuntimeError("recorded-run sink must be open")
+        executed = set(result.executed)
+        flows = getattr(result, "_flow_ids", ()) or tuple(result.executed)
+        row = {"run.tick": step_idx, **{f"{name}.fired": name in executed for name in flows}}
+
+        def put(path: str, value: Any) -> None:
+            if path in row:
+                raise ValueError(f"recorded-run: duplicate column {path!r} at tick {step_idx}")
+            row[path] = value
+
+        sample_time = None
+        samples = [output for name, output in result.outputs.items()
+                   if name in executed and isinstance(output, StepInput)]
+        if not samples:
+            # A controller may get its row directly through Pipeline.inject_inputs().
+            injected = (result.inputs[node] for node in getattr(result, "_injected_nodes", ()))
+            inputs = (getattr(value, "StepInput", None) if isinstance(value, IOView) else value
+                      for value in injected)
+            samples = list({id(value.columns): value for value in inputs
+                            if isinstance(value, StepInput) and value.columns is not None}.values())
+        for sample in samples:
+            if sample_time is not None and sample_time != sample.t:
+                raise ValueError(f"recorded-run: sample clocks disagree at tick {step_idx}")
+            sample_time = sample.t
+            epoch = getattr(sample, "_sim_epoch", None)
+            if epoch is not None:
+                if self._epoch is not None and epoch != self._epoch:
+                    raise ValueError(f"recorded-run: simulator epoch changed at tick {step_idx}")
+                self._epoch = epoch
+            for name, value in (sample.columns or {}).items():
+                path = name.replace("/", ".")
+                put(path if "." in path else f"input.{path}", _recorded_run_value(value))
+            for name, value in dict(getattr(sample, "_sim_writes", ())).items():
+                put(f"effect.{name.replace('/', '.')}", _recorded_run_value(value))
+
+        held = self._held.copy()
+        for flow, output in result.outputs.items():
+            if isinstance(output, StepOutput):
+                values = output.values
+                if isinstance(values, Mapping):
+                    named = values.items()
+                elif isinstance(values, list):
+                    named = enumerate(values)
+                else:
+                    named = (("value", values),)
+                for name, value in named:
+                    path = str(name).replace("/", ".")
+                    held[f"{flow}.{path}"] = _recorded_run_value(value)
+
+        if sample_time is not None:
+            self._time_offset = sample_time - result.now
+        put("time_s", sample_time if sample_time is not None else result.now + self._time_offset)
+        if self._epoch is not None:
+            put("run.epoch", self._epoch)
+        for path, value in held.items():
+            put(path, value)
+        self._writer.append(row)
+        self._held = held
+
+    def close(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
+
+
+def _recorded_run_value(value: Any) -> Any:
+    from retriever.rt.step import Masked
+
+    if isinstance(value, Masked):
+        data, known = value
+        if hasattr(data, "detach"):
+            data = data.detach().cpu().tolist()
+        if hasattr(known, "detach"):
+            known = known.detach().cpu().tolist()
+        data = np.asarray(data)
+        mask = ~np.broadcast_to(np.asarray(known, dtype=bool), data.shape)
+        return np.ma.array(data, mask=mask)
+    return value
 
 
 class CompositeRecordingSink:
@@ -439,15 +543,16 @@ def build_recording_artifacts(record_config: Any) -> tuple[RecordingArtifactSpec
     """Resolve persisted artifacts from a RecordConfig-like object."""
     seen: set[Path] = set()
     artifacts: list[RecordingArtifactSpec] = []
-    for path in record_config.artifact_paths():
+    for i, path in enumerate(record_config.artifact_paths()):
         resolved = Path(path)
         if resolved in seen:
             continue
-        fmt = detect_recording_format(resolved)
+        fmt = getattr(record_config, "format", None) if i == 0 else None
+        fmt = fmt or detect_recording_format(resolved)
         if fmt is None:
             raise ValueError(
                 f"Unsupported recording artifact path: {resolved}. "
-                "Supported persisted formats are .mcap and .rrd."
+                "Supported persisted formats are .mcap, .rrd, and .recorded-run."
             )
         artifacts.append(RecordingArtifactSpec(path=resolved, format=fmt))
         seen.add(resolved)
@@ -470,6 +575,8 @@ def build_recording_sink(record_config: Any, *, app_id: str) -> CompositeRecordi
                     auto_open=bool(getattr(record_config, "auto_open", False)),
                 )
             )
+        elif artifact.format == "recorded-run":
+            sinks.append(_RecordedRunSink(artifact.path))
     return CompositeRecordingSink(sinks)
 
 

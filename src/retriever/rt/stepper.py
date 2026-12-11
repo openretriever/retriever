@@ -20,7 +20,7 @@ import pickle
 import time
 import types
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
 
@@ -43,6 +43,11 @@ _CURRENT_STEP_TIME: ContextVar[Optional[float]] = ContextVar(
 )
 
 
+_CURRENT_LOGICAL_CLOCK: ContextVar[bool | None] = ContextVar(
+    "retriever_current_logical_clock", default=None,
+)
+
+
 _CURRENT_HONOR_RATES: ContextVar[bool] = ContextVar(
     "retriever_current_honor_rates", default=False,
 )
@@ -59,6 +64,11 @@ def _periodic_tick_due(clock: Rate | Hybrid, previous: float | None, now: float)
 def current_step_time() -> Optional[float]:
     """Return the logical time of the active in-process step, if any."""
     return _CURRENT_STEP_TIME.get()
+
+
+def _current_logical_step_time() -> float | None:
+    """Return the active step time when its outermost caller supplied a clock."""
+    return current_step_time() if _CURRENT_LOGICAL_CLOCK.get() else None
 
 
 @dataclass(frozen=True)
@@ -242,6 +252,8 @@ class StepResult:
     executed: List[str]
     inputs: Dict[str, Any]
     outputs: Dict[str, Any]
+    _flow_ids: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
+    _injected_nodes: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
 
 
 class PipelineStepper:
@@ -262,10 +274,11 @@ class PipelineStepper:
         self._delayed: list[_PreviousTickChannel] = []
         self._inputs: Dict[str, Dict[str, InMemoryChannel]] = {}
         self._sampled_inputs: dict[str, dict[str, _SampledInput]] = {}
+        self._pending_injections: dict[str, dict[str, tuple[float, Any]]] = {}
         self._outputs: Dict[str, Dict[str, List[InMemoryChannel]]] = {}
         self._adapters: Dict[str, Dict[str, Adapter]] = {}
 
-        self._node_order: List[str] = [nid for group in self._ir.topology.groups for nid in group]
+        self._node_order = tuple(nid for group in self._ir.topology.groups for nid in group)
         # Nested Pipeline-Flow wrappers stand for their inner flows. They run on every
         # step (their own attached clock is ignored, as it is when backends lower them),
         # and they learn which inputs are new so held values do not re-trigger inner flows.
@@ -298,6 +311,7 @@ class PipelineStepper:
 
     def reset_buffers(self) -> None:
         self._sampled_inputs.clear()
+        self._pending_injections.clear()
         seen: set[int] = set()
         for ch in self._channels.values():
             if id(ch) in seen:
@@ -444,6 +458,22 @@ class PipelineStepper:
             ts = time.time()
 
         self._inputs[node_id][logical_port].put_one(value, ts)
+        self._pending_injections.setdefault(node_id, {})[logical_port] = (ts, value)
+
+    def _sampled_injection(self, node_id: str, instance: Any, now: float) -> bool:
+        """Report an explicitly injected input sampled by this execution."""
+        pending = self._pending_injections.get(node_id)
+        if pending is None:
+            return False
+        sampled = False
+        for port, (timestamp, value) in tuple(pending.items()):
+            if timestamp <= now:
+                if value is not None and instance._get_signal(port) is value:
+                    sampled = True
+                del pending[port]
+        if not pending:
+            del self._pending_injections[node_id]
+        return sampled
 
     def inject_inputs(
         self,
@@ -567,6 +597,10 @@ class PipelineStepper:
         for channel in self._delayed:
             channel.advance(step_now)
         step_token = _CURRENT_STEP_TIME.set(step_now)
+        logical = _CURRENT_LOGICAL_CLOCK.get()
+        if logical is None:
+            logical = now is not None or dt is not None
+        logical_token = _CURRENT_LOGICAL_CLOCK.set(logical)
         honor_rates = honor_rates or _CURRENT_HONOR_RATES.get()
         rate_token = _CURRENT_HONOR_RATES.set(honor_rates)
         previous = self._prev_rate_now
@@ -575,6 +609,7 @@ class PipelineStepper:
 
         try:
             executed: List[str] = []
+            injected_nodes: list[str] = []
             inputs_snapshot: Dict[str, Any] = {}
             outputs_snapshot: Dict[str, Any] = {}
 
@@ -644,15 +679,20 @@ class PipelineStepper:
                 signal.publish(self._outputs[node_id])
 
                 executed.append(node_id)
+                if self._sampled_injection(node_id, inputs_snapshot[node_id], step_now):
+                    injected_nodes.append(node_id)
 
             return StepResult(
                 now=step_now,
                 executed=executed,
                 inputs=inputs_snapshot,
                 outputs=outputs_snapshot,
+                _flow_ids=self._node_order,
+                _injected_nodes=tuple(injected_nodes),
             )
         finally:
             _CURRENT_HONOR_RATES.reset(rate_token)
+            _CURRENT_LOGICAL_CLOCK.reset(logical_token)
             _CURRENT_STEP_TIME.reset(step_token)
 
     @staticmethod
