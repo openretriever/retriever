@@ -9,6 +9,9 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
+- Add `step_program(..., strict_inputs=True)` to check numeric input types and
+  sample shapes in NumPy and Torch. Known floating values must be finite.
+  `StepInputTypeError` reports all invalid columns before a tick advances.
 - Arrow storage supports native `list<string>` columns from one-dimensional
   object arrays of list, tuple, or one-dimensional NumPy rows with at least one
   string item. Empty lists, null rows, and null items are supported. Tuple rows

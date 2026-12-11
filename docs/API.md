@@ -217,6 +217,7 @@ from retriever.rt.step import (
     Masked,
     StepCompileError,
     StepInputError,
+    StepInputTypeError,
     StepParity,
     StepProgram,
     StepState,
@@ -225,17 +226,20 @@ from retriever.rt.step import (
 )
 ```
 
-- `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None, record_first=False, refusal_observers=()) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
+- `step_program(outputs, inputs=None, *, schedule="own", backend="numpy", device=None, record_first=False, refusal_observers=(), strict_inputs=False) -> StepProgram`: compiles a `Stream` expression graph into a pure causal state machine (`init()`, `step(state, t, columns, fires=None)`, `replay(times, state=None)`, `read_inputs(t)`). `device=` requires `backend="torch"`; otherwise the default uses NumPy.
 - `StepProgram.step_batch(state, t, columns, *, row_ids) -> tuple[BatchState, Any]`: advances a NumPy or Torch program compiled with `schedule="tick"`. Pass `state=None` on the first tick and the returned `BatchState` on subsequent ticks. Each input and output has a leading row axis. Pass a sequence of integer or string IDs or a one-dimensional integer NumPy array. Torch also accepts a one-dimensional integer tensor. Duplicate IDs raise `ValueError`. State follows the ID across moves or resizes. To refill a slot, pass a new ID and its input values in the same call. The new ID starts fresh. An ID absent for even one tick loses its state.
 - `StepProgram.refuse(state, t, columns) -> StepState` updates declared input-backed memory observers without advancing admitted time. Declare `refusal_observers` with `schedule="tick"`. A call with no observers raises `ValueError`.
 - `StepProgram.schedule_mode` is the read-only schedule selected at compile time.
 - `StepInputError(missing, t)` lists the absent column names in `missing`. Catch it as `KeyError` or `ValueError`.
+- `StepInputTypeError(invalid, t)` reports invalid columns from `step()` or `step_batch()` with `strict_inputs=True`. Catch it as `TypeError`. Its `invalid` dict maps each invalid column name to one reason. Missing required names raise `StepInputError` first.
 - `BatchState(step, row_ids)` stores batch step state in the producing tick's row-ID order.
 - `StepCompileError` (subclass of `TypeError`): raised when a node cannot be compiled (for example an opaque node not in `inputs=`, missing schedule on a memory node, non-constant `default` fill, `frozen_after` depending on `Behavior.time()`, or an expression-graph cycle).
 - `StepFlow`: `Flow[StepInput, StepOutput]` wrapper over a `StepProgram` (`reset()` / `step()`). It raises if an own schedule with finite memory ticks is exhausted.
 - `Masked(data, known)`: explicit mask for `step()` or `step_batch()`. The batch API returns each output as `Masked`, with NumPy arrays or Torch tensors on the selected device. Torch also uses `Masked` for single-step outputs and raises on unsupported expressions.
 - `step_parity(..., equal=..., backend="numpy", device=None) -> StepParity` compares a compiled program with eager samples once per distinct tick. Decreasing or nonfinite ticks are refused. Invalid compiler options raise `ValueError`. With `backend="torch"`, the equality callback receives a `Masked` tensor pair as the compiled sample.
 - `StepParity(status, ticks, compared, mismatches, first_mismatch, reason, refused)` reports completed ticks and output comparisons, mismatch counts by output name, and the first `(t, actual, expected)` for each mismatching output. `status` is `"match"`, `"mismatch"`, or `"incomplete"`. An incomplete result includes a reason. `refused` is `"compile"`, `"step"`, or `"ticks"` for a refusal and `None` otherwise.
+
+With `strict_inputs=True`, boolean leaves accept boolean values, integer leaves accept signed or unsigned integers, and floating leaves accept finite real integers and floats. These checks use the dtype for arrays and tensors. The sample shape must match exactly, with one leading row axis in a batch. `None` and explicitly masked elements still represent missing data. A known NaN or infinity is invalid for a floating leaf. Other leaf dtypes are unchecked. A rejected tick leaves the state available for retry or for `refuse()`. During `refuse()`, an invalid input is treated as missing for any observer that reads it.
 
 Torch `getitem` requires a result shape fixed at compile time. Keys can use constant integers, slices, `Ellipsis`, `None`, tuples of these indices, and constant integer index arrays. Boolean masks, Behavior-valued keys and other keys with data-dependent result shapes raise `StepCompileError` with the node key. The NumPy backend supports these forms. Both indexing and `norm(axis)` address the axes within each row's sample.
 

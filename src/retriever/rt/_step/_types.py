@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from numbers import Integral
-from typing import TYPE_CHECKING, Any, Iterable, NamedTuple, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, NamedTuple, Tuple
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -69,6 +69,19 @@ class StepInputError(KeyError, ValueError):
 
     def __reduce__(self):
         return type(self), (self.missing, self._t), self.__dict__
+
+
+class StepInputTypeError(TypeError):
+    """Required input columns that failed strict admission, with one reason per column."""
+
+    def __init__(self, invalid: Mapping[str, str], t: float):
+        self.invalid = dict(invalid)
+        self._t = t
+        details = ", ".join(f"{name!r}: {reason}" for name, reason in self.invalid.items())
+        super().__init__(f"step_program: invalid inputs at t={t!r}: {details}")
+
+    def __reduce__(self):
+        return type(self), (self.invalid, self._t), self.__dict__
 
 
 def _row_id_tuple(row_ids: Any) -> tuple[int | str, ...]:

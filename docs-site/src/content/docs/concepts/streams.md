@@ -664,6 +664,29 @@ assert out == {"warm": True, "steady": False}
 - `Behavior.select(control, a, b)` compiles on the NumPy and Torch backends. Torch requires numeric or boolean branches. A missing control gives a missing result.
 - `StepFlow(prog)` from `retriever.flow` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
 
+#### Strict input admission
+
+Set `strict_inputs=True` to check boolean, integer, and floating input columns against the leaf's type and sample shape before advancing a tick. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` or use `Masked(data, known)` for missing values. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time.
+
+```python
+from retriever import Behavior
+from retriever.rt.step import StepInputTypeError, step_program
+
+door = Behavior.sampled([0.0], [False])
+program = step_program(door, inputs={"door": door}, schedule="tick", strict_inputs=True)
+state = program.init()
+
+try:
+    program.step(state, 1.0, {"door": "0"})
+except StepInputTypeError as error:
+    assert error.invalid == {"door": "expected bool, got str '0'"}
+else:
+    raise AssertionError("expected the string to be rejected")
+
+state, is_open = program.step(state, 1.0, {"door": False})
+assert is_open is False
+```
+
 #### Live Torch batches
 
 With PyTorch installed, use `backend="torch"` for supported predicates and timed holds. Unsupported expressions raise `StepCompileError`. Use `schedule="tick"` to share a tick across all rows. Pass `None` to `StepProgram.step_batch()` on the first tick and pass its returned `BatchState` on each following tick.

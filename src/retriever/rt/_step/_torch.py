@@ -57,6 +57,13 @@ class TorchKernels:
             return self.torch.from_dlpack(value)
         return value
 
+    def input_kind(self, value: torch.Tensor) -> str:
+        if value.dtype == self.torch.bool:
+            return "b"
+        if value.dtype in self._integer_dtypes:
+            return "i"
+        return "f" if value.is_floating_point() else "?"
+
     def prepare(self, columns: dict[str, Any], previous: torch.device | None) -> tuple[dict[str, Any], torch.device]:
         def convert(v: Any) -> Any:
             if isinstance(v, Masked):

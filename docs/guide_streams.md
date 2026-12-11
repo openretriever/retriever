@@ -632,6 +632,29 @@ Torch division by zero marks each affected element unknown. NumPy `step()` raise
 
 Torch supports `between`, `default`, `norm`, fixed-shape indexing and `prev`, so `sequence(...)` also works in a live batch. Indexing and norm axes refer to each row's sample. Use the NumPy backend for boolean masks and Behavior-valued keys. A nonmissing `prev(initial)` must match the sample shape and safely cast to the sample dtype.
 
+#### Strict input admission
+
+Set `strict_inputs=True` to check boolean, integer, and floating input columns against the leaf's type and sample shape before advancing a tick. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` or use `Masked(data, known)` for missing values. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time.
+
+```python
+from retriever import Behavior
+from retriever.rt.step import StepInputTypeError, step_program
+
+door = Behavior.sampled([0.0], [False])
+program = step_program(door, inputs={"door": door}, schedule="tick", strict_inputs=True)
+state = program.init()
+
+try:
+    program.step(state, 1.0, {"door": "0"})
+except StepInputTypeError as error:
+    assert error.invalid == {"door": "expected bool, got str '0'"}
+else:
+    raise AssertionError("expected the string to be rejected")
+
+state, is_open = program.step(state, 1.0, {"door": False})
+assert is_open is False
+```
+
 #### Finding when a check first failed
 
 Compile a NumPy or Torch program with `schedule="tick"` and `record_first=True` for every row-scalar node, or `record_first=["warm"]` for a named output and its subtree. After `step_batch()`, `prog.first_ticks(state)["warm"].first_false` gives the first known false step time for each row. `first_unknown` gives the first unknown step time. Both use NaN for “never,” and `known_now` is False where the node was unknown at the producing tick.

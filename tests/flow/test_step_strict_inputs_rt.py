@@ -1,0 +1,164 @@
+import pickle
+
+import numpy as np
+import pytest
+
+from retriever import Behavior
+from retriever.rt import step
+from retriever.rt.step import Masked, StepInputError, step_program
+
+
+def _program(*, remember=False, **options):
+    door = Behavior.sampled([0.0], [False])
+    temp = Behavior.sampled([0.0], [0.0])
+    warm = temp > 20.0
+    outputs = {"open": door, "warm": warm, "both": door & warm}
+    if remember:
+        outputs["previous"] = door.prev()
+    return step_program(outputs,
+                        inputs={"door": door, "temp": temp}, schedule="tick", **options)
+
+
+@pytest.mark.parametrize(("column", "value", "reason"), [
+    ("door", "0", "expected bool, got str '0'"),
+    ("door", 0, "expected bool"),
+    ("door", 1, "expected bool"),
+    ("door", "false", "expected bool"),
+    ("door", float("nan"), "expected bool"),
+    ("door", [False], "expected sample shape ()"),
+    ("temp", float("inf"), "expected finite"),
+    ("temp", float("-inf"), "expected finite"),
+    ("temp", float("nan"), "expected finite"),
+    ("temp", [21.0], "expected sample shape ()"),
+    ("temp", "21", "expected real integer or float"),
+    ("temp", True, "expected real integer or float"),
+])
+def test_check_input_before_evaluation(column, value, reason):
+    program = _program(strict_inputs=True)
+    row = {"door": True, "temp": 21.0, column: value}
+    with pytest.raises(step.StepInputTypeError) as error:
+        program.step(program.init(), 0.0, row)
+    assert list(error.value.invalid) == [column]
+    assert reason in error.value.invalid[column]
+    assert column in str(error.value)
+
+
+@pytest.mark.parametrize("missing", [None, Masked(float("nan"), known=False)])
+def test_explicit_missing_keeps_its_meaning(missing):
+    row = {"door": missing, "temp": missing}
+    for strict in (False, True):
+        program = _program(strict_inputs=strict)
+        _, out = program.step(program.init(), 0.0, row)
+        assert out == {"open": None, "warm": None, "both": None}
+
+
+def test_reports_all_violations_and_checks_missing_names_first():
+    program = _program(strict_inputs=True)
+    with pytest.raises(StepInputError) as missing:
+        program.step(program.init(), 2.0, {"door": "0"})
+    assert missing.value.missing == ("temp",)
+
+    with pytest.raises(step.StepInputTypeError) as invalid:
+        program.step(program.init(), 2.0, {"door": "0\n1", "temp": np.inf})
+    assert set(invalid.value.invalid) == {"door", "temp"}
+    assert all(len(reason.splitlines()) == 1 for reason in invalid.value.invalid.values())
+    restored = pickle.loads(pickle.dumps(invalid.value))
+    assert restored.invalid == invalid.value.invalid
+    assert str(restored) == str(invalid.value)
+    assert "t=2.0" in str(restored)
+
+
+def test_integer_and_array_sample_types():
+    count = Behavior.sampled([0.0], [0])
+    vector = Behavior.sampled([0.0], [[True, False]])
+    program = step_program({"count": count, "all": vector.all()},
+                           inputs={"count": count, "vector": vector}, strict_inputs=True)
+    for value in (4, np.int32(-1), np.uint16(3), 2**80):
+        _, out = program.step(program.init(), 0.0, {"count": value, "vector": np.ones(2, dtype=bool)})
+        assert out == {"count": value, "all": True}
+    for value in (True, np.bool_(True), 1.0):
+        with pytest.raises(step.StepInputTypeError) as error:
+            program.step(program.init(), 0.0, {"count": value, "vector": np.ones(2, dtype=int)})
+        assert set(error.value.invalid) == {"count", "vector"}
+
+
+def test_rejected_step_leaves_state_and_valid_observers_can_consume_the_refusal():
+    door = Behavior.sampled([0.0], [False])
+    temp = Behavior.sampled([0.0], [0.0])
+    edge = door & ~door.prev(False)
+    program = step_program({"edge": edge, "previous": temp.prev()}, inputs={"door": door, "temp": temp},
+                           schedule="tick", strict_inputs=True, refusal_observers=[edge])
+    start = {"door": False, "temp": 10.0}
+    before, _ = program.step(program.init(), 0.0, start)
+    bad = {"door": True, "temp": np.inf}
+    with pytest.raises(step.StepInputTypeError):
+        program.step(before, 1.0, bad)
+
+    corrected = {"door": True, "temp": 21.0}
+    fresh, _ = program.step(program.init(), 0.0, start)
+    _, out = program.step(before, 1.0, corrected)
+    assert out == program.step(fresh, 1.0, corrected)[1] == {"edge": True, "previous": 10.0}
+
+    refused = program.refuse(before, 1.0, bad)
+    assert refused.t == before.t == 0.0
+    _, out = program.step(refused, 1.0, corrected)
+    assert out == {"edge": False, "previous": 10.0}
+
+    refused = program.refuse(before, 1.0, {"door": "false", "temp": 21.0})
+    assert program.step(refused, 1.0, corrected)[1] == {"edge": True, "previous": 10.0}
+
+
+@pytest.fixture(params=["numpy", "cpu", "cuda"])
+def batch_backend(request):
+    if request.param == "numpy":
+        return {"backend": "numpy"}, np.array
+    torch = pytest.importorskip("torch")
+    device = request.param
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    return {"backend": "torch", "device": device}, lambda values: torch.tensor(values, device=device)
+
+
+def test_batch_admission_and_state(batch_backend):
+    options, array = batch_backend
+    strict, loose = (_program(remember=True, strict_inputs=flag, **options) for flag in (True, False))
+    ids = [10, 20]
+    good = {"door": array([True, False]), "temp": Masked(array([21.0, -np.inf]), array([True, False]))}
+    state, _ = strict.step_batch(None, 0.0, good, row_ids=ids)
+    fresh, _ = loose.step_batch(None, 0.0, good, row_ids=ids)
+
+    with pytest.raises(StepInputError) as missing:
+        strict.step_batch(state, 1.0, {"door": array([0, 1])}, row_ids=ids)
+    assert missing.value.missing == ("temp",)
+
+    for row in (
+        {"door": array([1, 0]), "temp": array([np.nan, 21.0])},
+        {"door": array([[True], [False]]), "temp": array([21.0])},
+        {"door": array([np.nan, 0.0]), "temp": array([True, False])},
+    ):
+        with pytest.raises(step.StepInputTypeError) as error:
+            strict.step_batch(state, 1.0, row, row_ids=ids[::-1])
+        assert set(error.value.invalid) == {"door", "temp"}
+
+    _, actual = strict.step_batch(state, 1.0, good, row_ids=ids[::-1])
+    _, expected = loose.step_batch(fresh, 1.0, good, row_ids=ids[::-1])
+    assert actual["previous"].data.tolist() == [False, True]
+    for name in actual:
+        assert actual[name].known.tolist() == expected[name].known.tolist() == (
+            [True, False] if name == "warm" else [True, True])
+        known = actual[name].known
+        assert actual[name].data[known].tolist() == expected[name].data[known].tolist()
+
+
+def test_random_admitted_values_match_default_program():
+    strict, loose = _program(strict_inputs=True), _program()
+    strict_state, loose_state = strict.init(), loose.init()
+    rng = np.random.default_rng(763)
+    for t in range(128):
+        door = bool(rng.integers(2))
+        temp = rng.uniform(-35.0, 55.0)
+        row = {"door": (door, np.bool_(door), None)[t % 3],
+               "temp": (temp, np.float32(temp), int(temp), np.int64(temp), None)[t % 5]}
+        strict_state, actual = strict.step(strict_state, t, row)
+        loose_state, expected = loose.step(loose_state, t, row)
+        assert actual == expected, (t, row)

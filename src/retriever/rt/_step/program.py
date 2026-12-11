@@ -16,8 +16,8 @@ reductions run on the step's values; memory methods (``held_for``, ``latch``, ..
 state in the program state, so a step costs the same at every tick, however long the run is.
 
 Values. Inside the program a value is a pair of arrays, ``data`` and ``known`` (bool, same
-shape), the form a device backend uses; a missing scalar has ``known == False``. NaN is missing:
-a NaN input element is read as ``known == False``, and so is a NaN that an operation computes.
+shape), the form a device backend uses; a missing scalar has ``known == False``. By default a NaN
+input element is read as ``known == False``, and so is a NaN that an operation computes.
 Outputs are returned in the public form of ``Behavior.at(t)`` (``None``, a Python scalar, a
 ``numpy`` array, or a ``numpy.ma.MaskedArray``) by default, so ``out[name]`` equals ``output.at(t)`` of
 the offline graph at every step time (the parity tests check this), except that a computed NaN
@@ -94,6 +94,7 @@ from retriever.flow import _behavior_values as _bv
 from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE, _built_events, _is_source_leaf
 from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
 from retriever.rt._step import _numpy
+from retriever.rt._step._inputs import input_error
 from retriever.rt._step._numpy import (
     _START,
     _V,
@@ -124,7 +125,7 @@ from retriever.rt._step._numpy import (
     _public_out,
 )
 from retriever.rt._step._types import (
-    BatchState, FirstTicks, Masked, StepCompileError, StepInputError, StepState, _row_id_tuple,
+    BatchState, FirstTicks, Masked, StepCompileError, StepInputError, StepInputTypeError, StepState, _row_id_tuple,
 )
 
 if TYPE_CHECKING:
@@ -230,7 +231,7 @@ class StepProgram:
     def __init__(self, outputs: Any, inputs: Any = None, *, schedule: str = "own",
                  backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None,
                  record_first: bool | Collection[str] = False,
-                 refusal_observers: Iterable[Behavior] = ()):
+                 refusal_observers: Iterable[Behavior] = (), strict_inputs: bool = False):
         if record_first is not False and schedule != "tick":
             raise StepCompileError('step_program: record_first requires schedule="tick"')
         if schedule not in ("own", "tick"):
@@ -252,6 +253,7 @@ class StepProgram:
         elif device is not None:
             raise ValueError('step_program: device= requires backend="torch"')
         self._schedule_mode = schedule
+        self._strict_inputs = strict_inputs
         self._out_kind, self._out_names, out_streams = _outputs(outputs)
         if record_first is not False and any("/" in name or "." in name for name in self._out_names):
             raise ValueError("step_program: output names cannot contain '/' or '.' with record_first enabled")
@@ -850,7 +852,8 @@ class StepProgram:
 
         Declare at least one refusal observer when compiling the program.
         Only declared memory nodes with at least one input leaf and with all of their input
-        values known can update. Refusal times must strictly increase and follow the last
+        values known can update. Strict programs treat invalid observer inputs as missing.
+        Refusal times must strictly increase and follow the last
         admitted time. A corrected step at the latest refusal time uses the observer state
         from the refused row as prior state. Batch refusal is unsupported.
         """
@@ -921,8 +924,11 @@ class StepProgram:
         previous = self.init() if state is None else state.step
         t = self._step_time(previous, t)
         positions = {} if state is None else {row: i for i, row in enumerate(state.row_ids)}
+        columns = self._step_inputs(t, columns)
+        if self._strict_inputs:
+            self._check_input_types(t, columns, len(ids))
         inputs = {}
-        for name, value in self._step_inputs(t, columns).items():
+        for name, value in columns.items():
             if value is None:
                 continue
             if isinstance(value, Masked):
@@ -981,6 +987,19 @@ class StepProgram:
         names = self._refusal_inputs if refusing else self._required_inputs
         return {name: columns[name] for name in names}
 
+    def _check_input_types(self, t: float, inputs: dict[str, Any], batch_size: int | None,
+                           *, refusing: bool = False) -> None:
+        invalid = {}
+        for name, value in inputs.items():
+            stream = self._nodes[self._input_nodes[name]].stream
+            reason = input_error(value, stream.dtype, stream.shape, batch_size, self._torch)
+            if reason is not None:
+                invalid[name] = reason
+        if invalid:
+            if not refusing:
+                raise StepInputTypeError(invalid, t)
+            inputs.update(dict.fromkeys(invalid))
+
     def _step(self, state: StepState, t: float, columns: Mapping[str, Any],
               fires: Optional[Mapping[int, bool]], batch_size: int | None = None, *,
               numpy_row: bool = False, refusing: bool = False) -> Tuple[StepState, Any]:
@@ -994,15 +1013,18 @@ class StepProgram:
                 raise ValueError(f"step_program: t={t!r} must {rule} the latest refused time {latest_refused!r}")
             previous_slots = previous_slots[:-1]
         inputs = self._step_inputs(t, columns, refusing=refusing)
-        slots = list(previous_slots)
-        values: List[Any] = [None] * len(self._nodes)
         tensor = self._torch
         device = None
+        if tensor is not None:
+            previous = next((slot[0].device for slot in previous_slots if slot is not _START), None)
+            inputs, device = tensor.prepare(inputs, previous)
+        if self._strict_inputs and not numpy_row:
+            self._check_input_types(t, inputs, batch_size, refusing=refusing)
+        slots = list(previous_slots)
+        values: List[Any] = [None] * len(self._nodes)
         tick = None
         missing_columns: set[int] = set()
         if tensor is not None:
-            previous = next((slot[0].device for slot in slots if slot is not _START), None)
-            inputs, device = tensor.prepare(inputs, previous)
             # Oversized weak ints need the other operand's dtype before conversion.
             for idx, literal in self._large_int_constants.items():
                 values[idx] = literal
@@ -1411,7 +1433,7 @@ def _inputs(inputs: Any) -> Dict[str, Behavior]:
 def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
                  backend: Literal["numpy", "torch"] = "numpy", device: str | TorchDevice | None = None,
                  record_first: bool | Collection[str] = False,
-                 refusal_observers: Iterable[Behavior] = ()) -> StepProgram:
+                 refusal_observers: Iterable[Behavior] = (), strict_inputs: bool = False) -> StepProgram:
     """Compile a Stream graph into a pure per-step program (see the module text).
 
     ``outputs`` is a Behavior (or a ``rising()`` EventStream), a sequence or a mapping of them;
@@ -1420,6 +1442,9 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     Binding leaves). Unavailable Binding leaves raise when ``read_inputs()`` samples them.
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
+    ``strict_inputs=True`` checks boolean, integer, and floating input columns for dtype and
+    sample shape before evaluation. Known floating values must be finite. Invalid columns raise
+    :class:`StepInputTypeError` together after required input names have been checked.
     ``refusal_observers`` requires ``schedule="tick"`` and declares Behavior subgraphs used
     by the outputs. Each must contain a memory node with an input leaf. The node can
     advance on a row passed to :meth:`StepProgram.refuse` when all its input leaves are known.
@@ -1484,4 +1509,4 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     to give it a stable label. Output names cannot contain ``/`` or ``.``.
     """
     return StepProgram(outputs, inputs, schedule=schedule, backend=backend, device=device,
-                       record_first=record_first, refusal_observers=refusal_observers)
+                       record_first=record_first, refusal_observers=refusal_observers, strict_inputs=strict_inputs)
