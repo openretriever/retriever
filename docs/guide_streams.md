@@ -652,8 +652,8 @@ sources(rule)   # ("temp",): columns read through operators and apply()
 #### Build storage from records
 
 `Storage.from_records()` accepts an iterable of parsed rows, such as JSONL
-records. Each row must contain a top-level timestamp under `time`, which
-defaults to `"time_s"`.
+records. Each row is a mapping with string keys and a non-None timestamp
+under the top-level `time` key, which defaults to `"time_s"`.
 
 ```python
 from retriever.storage import Storage
@@ -668,7 +668,9 @@ assert store["sensor.temp"].tolist() == [18.0, None]
 
 Nested keys join with `sep="."` by default. Data columns follow first
 appearance, and lists stay as row values. A missing key or a `None` value
-uses the missing-value handling of `from_pylists()`. Distinct paths that
-produce the same name raise `ValueError`, as do empty inputs or missing times.
+uses the missing-value handling of `from_pylists()`. An empty mapping adds
+no column and leaves that row masked in any columns under the key. Distinct
+paths that produce the same name raise `ValueError`, as do empty inputs or
+missing times.
 
 For lineage (FRP behaviors and events, stepper semantics), see [Concepts and Lineage](concepts_lineage.md).

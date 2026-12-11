@@ -1,29 +1,30 @@
 import pytest
 
-np = pytest.importorskip("numpy")
-
 from retriever.storage import Storage
 
 
 @pytest.mark.parametrize("backend", ["python", "numpy", "arrow"])
 def test_from_records_flattens_in_first_seen_order_and_preserves_masks(backend):
-    if backend == "arrow":
+    if backend == "numpy":
+        pytest.importorskip("numpy")
+    elif backend == "arrow":
         pytest.importorskip("pyarrow")
     rows = iter([
         {"sensor": {"pose": {"x": 10}}, "stamp": 0, "tags": [1, 2]},
         {"stamp": 1.5, "quality": 1, "sensor": {"pose": {"x": None}}, "tags": [3]},
-        {"stamp": 3, "quality": None, "tags": []},
+        {"stamp": 3, "quality": None, "tags": [], "sensor": {}, "empty": {}},
     ])
     store = Storage.from_records(rows, time="stamp", metadata={"source": "rows"}, backend=backend)
     assert store.backend == backend and store.metadata["source"] == "rows"
     assert store.names == ("stamp", "sensor.pose.x", "tags", "quality")
-    np.testing.assert_array_equal(store.times, [0.0, 1.5, 3.0])
-    assert store["sensor.pose.x"].numpy().dtype == np.int64
+    assert list(store.times) == [0.0, 1.5, 3.0]
     assert store["sensor.pose.x"].tolist() == [10, None, None]
     assert store["quality"].tolist() == [None, 1, None]
-    np.testing.assert_array_equal(np.ma.getmaskarray(store["sensor.pose.x"].numpy()), [False, True, True])
-    np.testing.assert_array_equal(np.ma.getmaskarray(store["quality"].numpy()), [True, False, True])
     assert store["tags"].tolist() == [[1, 2], [3], []]
+    if backend != "python":
+        assert store["sensor.pose.x"].numpy().dtype.name == "int64"
+        assert store["sensor.pose.x"].row_mask().tolist() == [False, True, True]
+        assert store["quality"].row_mask().tolist() == [True, False, True]
 
 
 def test_from_records_custom_separator_and_lists_of_dicts():
@@ -50,3 +51,15 @@ def test_from_records_rejects_empty_input():
 def test_from_records_requires_a_time_in_every_row():
     with pytest.raises(ValueError, match="record 1.*stamp"):
         Storage.from_records([{"stamp": 0}, {"value": 1}], time="stamp")
+
+
+@pytest.mark.parametrize("row,match", [
+    (None, "record 1.*mapping"),
+    (["stamp"], "record 1.*mapping"),
+    ({"stamp": None}, "record 1.*stamp"),
+    ({"stamp": 1, 3: "value"}, "record 1.*string keys"),
+    ({"stamp": 1, "nested": {3: "value"}}, "record 1.*string keys"),
+])
+def test_from_records_rejects_invalid_rows(row, match):
+    with pytest.raises(ValueError, match=match):
+        Storage.from_records([{"stamp": 0}, row], time="stamp", backend="python")

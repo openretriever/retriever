@@ -548,18 +548,23 @@ class Storage:
                      metadata: Optional[Mapping[str, str]] = None, backend: Optional[str] = None) -> "Storage":
         """Build columns from row mappings and delegate conversion to :meth:`from_pylists`.
 
-        The top-level ``time`` key is required in every row. Nested mappings
-        flatten with ``sep``. Lists stay as values. Data columns follow first
-        appearance, and missing keys contribute ``None``. Distinct paths
+        Each row must be a mapping with string keys and a non-None value
+        for the top-level ``time`` key. Nested mappings flatten with ``sep``.
+        Lists stay as values. An empty mapping adds no column, and its
+        row is masked in any columns under that key. Data columns follow
+        first appearance, and missing keys contribute ``None``. Distinct paths
         that produce the same column name raise ``ValueError``.
         """
-        def leaves(row: Mapping[str, Any], prefix: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Any]]:
+        def leaves(row: Mapping[str, Any], index: int,
+                   prefix: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Any]]:
             for key, value in row.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"Storage.from_records: record {index} must have string keys")
                 if not prefix and key == time:
                     continue
                 path = (*prefix, key)
                 if isinstance(value, Mapping):
-                    yield from leaves(value, path)
+                    yield from leaves(value, index, path)
                 else:
                     yield path, value
 
@@ -567,12 +572,15 @@ class Storage:
         columns: dict[str, list[Any]] = {}
         paths = {time: (time,)}
         for i, row in enumerate(records):
-            if time not in row:
-                raise ValueError(f"Storage.from_records: record {i} is missing time key {time!r}")
-            times.append(row[time])
+            if not isinstance(row, Mapping):
+                raise ValueError(f"Storage.from_records: record {i} must be a mapping")
+            timestamp = row[time] if time in row else None
+            if timestamp is None:
+                raise ValueError(f"Storage.from_records: record {i} requires a non-None value for time key {time!r}")
+            times.append(timestamp)
             for column in columns.values():
                 column.append(None)
-            for path, value in leaves(row):
+            for path, value in leaves(row, i):
                 name = sep.join(path)
                 if paths.setdefault(name, path) != path:
                     raise ValueError(f"Storage.from_records: column name collision for {name!r}")
