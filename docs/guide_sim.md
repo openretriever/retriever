@@ -197,8 +197,9 @@ explicit `dt=` steps and a tick-scheduled controller.
 The recording holds each controller output between firings. It also stores
 each flow's `.fired` flag, the base tick index in `run.tick`, the simulator
 epoch in `run.epoch`, and the current tick's applied writes in `effect.*`.
-Rows use the scheduler clock, aligned to simulator time if the first row has a simulator sample. `run.sim_time_s` holds the simulator's own time on rows with a sample.
-Slashes in input paths and output names become dots. Bare input names are stored as `input.<name>`.
+The `time_s` column uses the latest simulator sample time. Rows between
+simulator ticks repeat that time. Slashes in input paths and output names
+become dots. Bare input names are stored as `input.<name>`.
 
 For a manual loop, pass `record=path` on the first `pipe.step()` call and
 call `pipe.close_stepper()` to save the recording. The destination must be a

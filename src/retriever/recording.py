@@ -139,7 +139,8 @@ class _RecordedRunSink:
         self._writer = None
         self._held: dict[str, Any] = {}
         self._epoch: int | None = None
-        self._time_offset: float | None = None
+        self._sim_time: float | None = None
+        self._time_offset = 0.
 
     def open(self) -> None:
         from retriever.storage import RowRecorder, arrow_module
@@ -150,7 +151,8 @@ class _RecordedRunSink:
             self._writer = writer
             self._held.clear()
             self._epoch = None
-            self._time_offset = None
+            self._sim_time = None
+            self._time_offset = 0.
 
     def write_step(self, result: Any, step_idx: int) -> None:
         from retriever.flow.step_flow import StepInput, StepOutput
@@ -167,7 +169,7 @@ class _RecordedRunSink:
                 raise ValueError(f"recorded-run: duplicate column {path!r} at tick {step_idx}")
             row[path] = value
 
-        sim_time = None
+        sample_time = None
         samples = [output for name, output in result.outputs.items()
                    if name in executed and isinstance(output, StepInput)]
         if not samples:
@@ -178,14 +180,15 @@ class _RecordedRunSink:
             samples = list({id(value.columns): value for value in inputs
                             if isinstance(value, StepInput) and value.columns is not None}.values())
         for sample in samples:
+            if sample_time is not None and sample_time != sample.t:
+                raise ValueError(f"recorded-run: sample clocks disagree at tick {step_idx}")
+            sample_time = sample.t
             epoch = getattr(sample, "_sim_epoch", None)
             if epoch is not None:
-                if sim_time is not None and sim_time != sample.t:
-                    raise ValueError(f"recorded-run: sample clocks disagree at tick {step_idx}")
                 if self._epoch is not None and epoch != self._epoch:
                     raise ValueError(f"recorded-run: simulator epoch changed at tick {step_idx}")
                 self._epoch = epoch
-                sim_time = sample.t
+                self._sim_time = sample.t
             for name, value in (sample.columns or {}).items():
                 path = name.replace("/", ".")
                 put(path if "." in path else f"input.{path}", _recorded_run_value(value))
@@ -206,18 +209,18 @@ class _RecordedRunSink:
                     path = str(name).replace("/", ".")
                     held[f"{flow}.{path}"] = _recorded_run_value(value)
 
-        offset = self._time_offset
-        if offset is None:
-            offset = 0. if sim_time is None else sim_time - result.now
-        put("time_s", result.now + offset)
+        if self._sim_time is not None:
+            put("time_s", self._sim_time)
+        elif sample_time is not None:
+            self._time_offset = sample_time - result.now
+            put("time_s", sample_time)
+        else:
+            put("time_s", result.now + self._time_offset)
         if self._epoch is not None:
             put("run.epoch", self._epoch)
-        if sim_time is not None:
-            put("run.sim_time_s", sim_time)
         for path, value in held.items():
             put(path, value)
         self._writer.append(row)
-        self._time_offset = offset
         self._held = held
 
     def close(self) -> None:
