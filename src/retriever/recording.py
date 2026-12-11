@@ -41,7 +41,6 @@ from retriever.config import (
     _reject_recorded_run_suffix,
     _validate_recorded_run_target,
 )
-from retriever.ir.core import IR
 
 RecordingFormat = Literal["mcap", "rrd", "recorded-run"]
 _RRD_REPLAY_CODEC = "retriever.json-zlib-v1"
@@ -324,21 +323,15 @@ class CompositeRecordingSink:
     def __init__(self, sinks: Sequence[RecordingSink]):
         self._sinks = list(sinks)
         self._active_sinks: list[RecordingSink] | None = None
-        self._wall_clock_supported: bool | None = None
 
     def _check_step_clock(
-        self, build_ir: Callable[[], IR], *, now: float | None = None, dt: float | None = None
+        self, supports_wall_time: Callable[[], bool], *, now: float | None = None, dt: float | None = None
     ) -> None:
-        from retriever.ir.clock_algebra import _clock_of, _rate_hz, _trigger_fields
         from retriever.rt.stepper import _step_uses_logical_time
 
         if _step_uses_logical_time(now, dt) or not any(isinstance(s, _RecordedRunSink) for s in self._sinks):
             return
-        if self._wall_clock_supported is None:
-            clocks = [_clock_of(node) for node in build_ir().nodes]
-            rates = {hz for clock in clocks if (hz := _rate_hz(*clock)) is not None}
-            self._wall_clock_supported = len(rates) <= 1 and not any(_trigger_fields(*clock) for clock in clocks)
-        if not self._wall_clock_supported:
+        if not supports_wall_time():
             raise ValueError(
                 "recorded-run: flows at different rates need logical time; use run_logical() or step(dt=...)"
             )

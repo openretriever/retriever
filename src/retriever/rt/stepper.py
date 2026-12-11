@@ -21,6 +21,7 @@ import time
 import types
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
 
@@ -302,6 +303,15 @@ class PipelineStepper:
     @property
     def ir(self) -> IR:
         return self._ir
+
+    @cached_property
+    def _supports_wall_clock_recording(self) -> bool:
+        from retriever.ir.clock_algebra import _clock_of, _rate_hz, _trigger_fields
+
+        ir = self._ctx.validate(lower_composite_flows=True) if self._composite_nodes else self._ir
+        clocks = [_clock_of(node) for node in ir.nodes]
+        rates = {hz for clock in clocks if (hz := _rate_hz(*clock)) is not None}
+        return len(rates) <= 1 and not any(_trigger_fields(*clock) for clock in clocks)
 
     def close(self) -> None:
         """Finalize all flows and clear buffers."""

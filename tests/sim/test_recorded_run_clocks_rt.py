@@ -243,3 +243,20 @@ def test_controller_can_use_sim_time_column_name(tmp_path):
     path = tmp_path / "column.recorded-run"
     pipe.run_logical(.11, record=path)
     assert Storage.open(path)["run.sim_time_s"].tolist() == [123, 123]
+
+
+def test_active_recording_rechecks_clocks_after_replacing_a_flow(tmp_path, monkeypatch):
+    box = Box()
+    with Pipeline() as pipe:
+        sim = (SimFlow(box) @ Rate(100)).named("sim")
+        reader = (Plain() @ Rate(100)).named("read")
+        sim.then(reader, sync=Latest())
+    monkeypatch.setattr(stepper, "time", SimpleNamespace(time=iter([0., .01]).__next__))
+    try:
+        pipe.step(record=tmp_path / "replace.recorded-run")
+        pipe.replace(reader, Plain() @ Rate(200))
+        with pytest.raises(ValueError, match="flows at different rates need logical time"):
+            pipe.step()
+        assert box.samples == [0]
+    finally:
+        pipe.close_stepper()

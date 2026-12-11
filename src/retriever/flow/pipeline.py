@@ -368,23 +368,30 @@ class Pipeline:
         Returns:
             `StepResult` (see `retriever.rt.stepper.StepResult`)
         """
-        from retriever.rt.stepper import PipelineStepper
-
-        if self._stepper is None:
-            self._stepper = PipelineStepper(self)
+        stepper = self._get_stepper()
 
         if record is not None:
             self._open_step_recording(record, now=now, dt=dt)
         elif self._step_recording is not None:
-            self._step_recording[1]._check_step_clock(self._build_ir, now=now, dt=dt)
+            self._step_recording[1]._check_step_clock(self._supports_wall_clock_recording, now=now, dt=dt)
         if honor_rates:
-            result = self._stepper.step(now=now, dt=dt, honor_rates=True)
+            result = stepper.step(now=now, dt=dt, honor_rates=True)
         else:
-            result = self._stepper.step(now=now, dt=dt)
+            result = stepper.step(now=now, dt=dt)
         if self._step_recording is not None:
             self._step_recording[1].write_step(result, self._recorded_steps)
             self._recorded_steps += 1
         return result
+
+    def _get_stepper(self):
+        from retriever.rt.stepper import PipelineStepper
+
+        if self._stepper is None:
+            self._stepper = PipelineStepper(self)
+        return self._stepper
+
+    def _supports_wall_clock_recording(self) -> bool:
+        return self._get_stepper()._supports_wall_clock_recording
 
     def _open_step_recording(
         self, record: str | Path | RecordConfig, *, now: float | None = None, dt: float | None = None
@@ -396,10 +403,10 @@ class Pipeline:
         if self._step_recording is not None:
             if config != self._step_recording[0]:
                 raise ValueError("Pipeline: close_stepper() before changing the recording configuration")
-            self._step_recording[1]._check_step_clock(self._build_ir, now=now, dt=dt)
+            self._step_recording[1]._check_step_clock(self._supports_wall_clock_recording, now=now, dt=dt)
             return False
         sink = build_recording_sink(config, app_id=self._name)
-        sink._check_step_clock(self._build_ir, now=now, dt=dt)
+        sink._check_step_clock(self._supports_wall_clock_recording, now=now, dt=dt)
         sink.open()
         self._step_recording = (config, sink)
         self._recorded_steps = 0
@@ -697,7 +704,7 @@ class Pipeline:
             record_cfg = record_cfg or RecordConfig(path=path)
             recording_sink = build_recording_sink(record_cfg, app_id=self._name)
             if steps > 0:
-                recording_sink._check_step_clock(self._build_ir, dt=dt)
+                recording_sink._check_step_clock(self._supports_wall_clock_recording, dt=dt)
             recording_sink.open()
 
         # Run steps and record
@@ -705,6 +712,8 @@ class Pipeline:
         rec = self._create_recorder(handle, name=name) if not use_session_recording else None
         try:
             for i in range(steps):
+                if i and recording_sink:
+                    recording_sink._check_step_clock(self._supports_wall_clock_recording, dt=dt)
                 result = self.step(dt=dt)
 
                 if recording_sink:
