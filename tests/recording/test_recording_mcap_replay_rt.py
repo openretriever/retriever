@@ -83,7 +83,9 @@ def test_recording_preflights_occupied_destinations(tmp_path, monkeypatch, occup
 def test_composite_recording_closes_opened_sinks_on_open_failure():
     from unittest.mock import Mock
 
-    first, second = Mock(), Mock()
+    from retriever.recording import RecordingSink
+
+    first, second = Mock(spec=RecordingSink), Mock(spec=RecordingSink)
     second.open.side_effect = OSError("could not open mirror")
     sink = CompositeRecordingSink([first, second])
 
@@ -92,3 +94,55 @@ def test_composite_recording_closes_opened_sinks_on_open_failure():
 
     first.open.assert_called_once_with()
     first.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("suffix", [".mcap", ".rrd"])
+def test_recording_directory_mirror_allows_retry_without_publishing(tmp_path, suffix):
+    from retriever import Pipeline
+
+    path = tmp_path / "first.recorded-run"
+    mirror = tmp_path / f"mirror{suffix}"
+    mirror.mkdir()
+    config = RecordConfig(path, mirrors=(mirror,))
+    failures = []
+    for _ in range(2):
+        with pytest.raises((OSError, ValueError)) as caught:
+            Pipeline().record(config, steps=1)
+        failures.append(type(caught.value))
+    assert failures == [IsADirectoryError, IsADirectoryError]
+    assert not path.exists()
+
+
+def test_recording_preflights_file_mirrors_before_truncating_mcap(tmp_path):
+    from retriever import Pipeline
+
+    primary = tmp_path / "primary.mcap"
+    primary.write_bytes(b"original")
+    mirror = tmp_path / "mirror.mcap"
+    mirror.mkdir()
+    with pytest.raises(IsADirectoryError):
+        Pipeline().record(RecordConfig(primary, mirrors=(mirror,)), steps=1)
+    assert primary.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("existing_directory", [False, True])
+def test_recording_rolls_back_opened_sinks_when_mirror_start_fails(tmp_path, existing_directory):
+    from unittest.mock import Mock
+
+    pytest.importorskip("pyarrow")
+    path = tmp_path / "first.recorded-run"
+    if existing_directory:
+        path.mkdir()
+    mcap = tmp_path / "existing.mcap"
+    mcap.write_bytes(b"original")
+    sink = build_recording_sink(RecordConfig(path, mirrors=(mcap,)), app_id="test")
+    broken = Mock()
+    broken.open.side_effect = OSError("could not start mirror")
+    composite = CompositeRecordingSink([*sink._sinks, broken])
+
+    with pytest.raises(OSError, match="could not start mirror"):
+        composite.open()
+    assert set(tmp_path.iterdir()) == ({path, mcap} if existing_directory else {mcap})
+    if existing_directory:
+        assert not list(path.iterdir())
+    assert mcap.read_bytes() == b"original"

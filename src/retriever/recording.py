@@ -15,14 +15,17 @@ artifact, and Retriever session recordings in either format can be replayed.
 from __future__ import annotations
 
 import base64
+import errno
 import io
 import json
+import os
 import zlib
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, fields, is_dataclass
 from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
 try:
     from types import UnionType
@@ -223,6 +226,10 @@ class _RecordedRunSink:
             self._writer.close()
             self._writer = None
 
+    def _discard(self) -> None:
+        # The row writer buffers in memory and creates its destination on close.
+        self._writer = None
+
 
 def _recorded_run_value(value: Any) -> Any:
     from retriever.rt.step import Masked
@@ -252,10 +259,12 @@ class CompositeRecordingSink:
         for sink in self._sinks:
             if isinstance(sink, _RecordedRunSink):
                 _validate_recorded_run_target(sink.path)
+            elif isinstance(sink, _FileRecordingSink):
+                sink._validate_target()
         with ExitStack() as opened:
             for sink in self._sinks:
                 sink.open()
-                opened.callback(sink.close)
+                opened.callback(getattr(sink, "_discard", sink.close))
             opened.pop_all()
         self._opened = True
 
@@ -276,21 +285,62 @@ class CompositeRecordingSink:
             raise first_error
 
 
-class McapRecordingSink:
+class _FileRecordingSink:
+    """Stage a file beside its destination until the writer is finalized."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._target = self.path
+        self._staging: TemporaryDirectory | None = None
+
+    def _validate_target(self) -> None:
+        if self.path.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), self.path)
+
+    def open(self) -> None:
+        if self._staging is not None:
+            return
+        self._validate_target()
+        target = self.path.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = TemporaryDirectory(prefix=".recording-", dir=target.parent)
+        try:
+            self._open_file(Path(staging.name) / target.name)
+        except BaseException:
+            staging.cleanup()
+            raise
+        self._target = target
+        self._staging = staging
+
+    def close(self) -> None:
+        self._release(publish=True)
+
+    def _discard(self) -> None:
+        self._release(publish=False)
+
+    def _release(self, *, publish: bool) -> None:
+        if self._staging is None:
+            return
+        staging, self._staging = self._staging, None
+        with staging as directory:
+            self._finish_file()
+            if publish:
+                (Path(directory) / self._target.name).replace(self._target)
+
+
+class McapRecordingSink(_FileRecordingSink):
     """Persist step results to MCAP."""
 
     def __init__(self, path: str | Path, *, lossless: bool = False):
-        self.path = Path(path)
+        super().__init__(path)
         self.lossless = lossless
         self._writer = None
         self._written_specs: set[str] = set()
 
-    def open(self) -> None:
+    def _open_file(self, path: Path) -> None:
         from retriever.lib.mcap import MCAPWriter
 
-        if self._writer is not None:
-            return
-        self._writer = MCAPWriter(self.path, lossless=self.lossless)
+        self._writer = MCAPWriter(path, lossless=self.lossless)
         self._writer.__enter__()
 
     def write_step(self, result: Any, step_idx: int) -> None:
@@ -304,9 +354,7 @@ class McapRecordingSink:
             self._written_specs.add(spec.node_id)
         self._writer.write_step(result, step_idx)
 
-    def close(self) -> None:
-        if self._writer is None:
-            return
+    def _finish_file(self) -> None:
         try:
             self._writer.__exit__(None, None, None)
         finally:
@@ -314,7 +362,7 @@ class McapRecordingSink:
             self._written_specs.clear()
 
 
-class RrdRecordingSink:
+class RrdRecordingSink(_FileRecordingSink):
     """Persist step results to a Rerun `.rrd` recording."""
 
     def __init__(
@@ -324,25 +372,24 @@ class RrdRecordingSink:
         app_id: str,
         auto_open: bool = False,
     ):
-        self.path = Path(path)
+        super().__init__(path)
         self.app_id = app_id
         self.auto_open = auto_open
         self._manager = None
         self._written_specs: set[str] = set()
 
-    def open(self) -> None:
+    def _open_file(self, path: Path) -> None:
         from retriever.lib.rerun import RerunConfig, RerunManager
 
-        if self._manager is not None:
-            return
         cfg = RerunConfig(
             mode="record",
-            recording_path=str(self.path),
+            recording_path=str(path),
             app_id=self.app_id,
             auto_open_on_exit=self.auto_open,
         )
-        self._manager = RerunManager(cfg, app_id=self.app_id)
-        self._manager.init()
+        manager = RerunManager(cfg, app_id=self.app_id)
+        manager.init()
+        self._manager = manager
 
     def write_step(self, result: Any, step_idx: int) -> None:
         if self._manager is None:
@@ -360,11 +407,17 @@ class RrdRecordingSink:
             self._manager.log(_rrd_replay_payload_path(str(node_id)), payload)
 
     def close(self) -> None:
-        if self._manager is None:
-            return
-        self._manager.cleanup()
-        self._manager = None
-        self._written_specs.clear()
+        manager = self._manager
+        super().close()
+        if manager is not None and self.auto_open:
+            manager._open_rrd(self._target)
+
+    def _finish_file(self) -> None:
+        try:
+            self._manager.cleanup(open_recording=False)
+        finally:
+            self._manager = None
+            self._written_specs.clear()
 
 
 class McapRecordingReader:
