@@ -144,6 +144,35 @@ def test_graph_edge_roles():
     }
 
 
+def test_graph_params_keep_values_and_exclude_stream_edges():
+    source = Behavior.sampled([0., 1.], [False, True])
+    rising = source.rising()
+    captured = source.captured_at(.5, eps=.001, skip_missing=True)
+    result = graph({"captured": captured, "held": rising.hold(False), "scheduled": source.on(rising)})
+    node = result.nodes[result.roots["captured"]]
+    assert node.kind == "memory"
+    assert {key: node.params[key] for key in ("T", "eps", "skip_missing")} == {
+        "T": .5, "eps": .001, "skip_missing": True,
+    }
+    assert result.nodes[result.roots["held"]].params["initial"] is False
+    for name, key in (("held", "stream"), ("scheduled", "schedule")):
+        node = result.nodes[result.roots[name]]
+        assert key not in node.params
+        assert any(edge.consumer_id == node.id and edge.slot == key for edge in result.edges)
+
+
+def test_graph_node_params_are_a_read_only_snapshot():
+    from retriever.flow._behavior_values import StreamExpr
+
+    params = {"label": "original"}
+    source = Behavior(lambda t: pytest.fail("graph must not sample"), expr=StreamExpr("input", (), params))
+    node = graph({"source": source}).nodes[0]
+    params["label"] = "changed later"
+    assert node.params == {"label": "original"}
+    with pytest.raises(TypeError):
+        node.params["label"] = "changed through the graph"
+
+
 def test_graph_kinds_cover_all_step_ops():
     import operator
 

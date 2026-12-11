@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from retriever.flow._behavior_values import EventTimes, FixedTimes, SampleTimes, StreamExpr
@@ -21,6 +22,7 @@ class StreamNode(NamedTuple):
     source: str | None
     opaque: bool
     kind: _OpKind
+    params: Mapping[str, Any] = MappingProxyType({})
 
 
 class StreamEdge(NamedTuple):
@@ -76,6 +78,7 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
     Slots are operand indices or parameter names. Roles name how each
     dependency is used. The kind describes the operation, and the opaque flag
     identifies streams whose dependencies are only partially known.
+    Node params copy the expression parameters that are not dependency edges.
     """
     streams = tuple(walk_streams(outputs.values()))
     ids = {id(stream): i for i, stream in enumerate(streams)}
@@ -93,9 +96,12 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
             kind = "source"
         schedule = getattr(stream, "schedule", None)
         host_schedule = callable(schedule) and not isinstance(schedule, (EventTimes, FixedTimes, SampleTimes))
+        children = tuple(stream_children(stream))
+        edge_params = {slot for slot, _ in children if isinstance(slot, str)}
+        node_params = MappingProxyType({key: value for key, value in params.items() if key not in edge_params})
         nodes.append(StreamNode(i, op, None if dtype is None else str(dtype), shape,
                                 source if isinstance(source, str) else None,
-                                expr is None or callable(params.get("fn")) or host_schedule, kind))
+                                expr is None or callable(params.get("fn")) or host_schedule, kind, node_params))
         edges.extend(StreamEdge(ids[id(child)], i, slot, _edge_role(expr, slot, child))
-                     for slot, child in stream_children(stream))
+                     for slot, child in children)
     return StreamGraph({name: ids[id(stream)] for name, stream in outputs.items()}, tuple(nodes), tuple(edges))
