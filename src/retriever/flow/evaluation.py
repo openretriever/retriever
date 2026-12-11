@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from math import isnan
@@ -72,9 +73,16 @@ def _param_equal(left: Any, right: Any, np: Any) -> bool:
                 return False
             left, right = left.data[~mask], right.data[~mask]
         return np.array_equal(left, right, equal_nan=left.dtype.kind == "f")
-    if type(left) is dict and type(right) is dict:
-        return left.keys() == right.keys() and all(_param_equal(left[key], right[key], np) for key in left)
-    if type(left) is type(right) and type(left) in (list, tuple):
+    if isinstance(left, (dict, list, tuple)) or isinstance(right, (dict, list, tuple)):
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, OrderedDict):
+            return len(left) == len(right) and all(
+                key_a == key_b and _param_equal(value_a, value_b, np)
+                for (key_a, value_a), (key_b, value_b) in zip(left.items(), right.items())
+            )
+        if isinstance(left, dict):
+            return left.keys() == right.keys() and all(_param_equal(left[key], right[key], np) for key in left)
         return len(left) == len(right) and all(_param_equal(a, b, np) for a, b in zip(left, right))
     if np is not None:
         left_dtype = left.dtype if isinstance(left, np.generic) else None

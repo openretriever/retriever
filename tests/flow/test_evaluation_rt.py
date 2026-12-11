@@ -338,3 +338,25 @@ def test_graph_kinds_cover_all_step_ops():
     assert {
         name: result.nodes[i].kind for name, i in result.roots.items()
     } == {stream.expr.op: kind for kind, streams in by_kind.items() for stream in streams}
+
+
+def test_graph_ordered_mapping_round_trips_and_container_types():
+    import copy
+    import pickle
+    from collections import OrderedDict
+
+    def constant(value):
+        return graph({"g": Behavior.constant(value)})
+
+    node = constant(OrderedDict(x=np.array([1., np.nan]))).nodes[0]
+    restored = pickle.loads(pickle.dumps(node))
+    cloned = copy.deepcopy(node)
+    assert node == restored == cloned
+    assert hash(node) == hash(restored) == hash(cloned)
+
+    a = constant(OrderedDict(a=1, b=2))
+    b = constant(dict(a=1, b=2))
+    c = constant(OrderedDict(b=2, a=1))
+    assert (a == b, b == c, a == c) == (False, False, False)
+    assert constant(dict(b=2, a=1)) == b
+    assert constant([1]) != constant((1,))
