@@ -84,6 +84,14 @@ def _ingest(value: Any, keep_raw: bool = True) -> _V:
     return _V(d, np.ones(d.shape, dtype=bool), True, None, raw)
 
 
+def _ingest_admitted(value: Any) -> _V:
+    """Use the dtype and mask already established by strict admission."""
+    if isinstance(value, Masked):
+        data, known = value
+        return _V(data, known, data.ndim != 0 or bool(known))
+    return _V(value, _np().ones(value.shape, dtype=bool), True)
+
+
 def _compact(v: _V) -> _V:
     """A dense selection as the compacted array (``value[mask]``), as offline indexing gives it."""
     if v.sel is None:
@@ -579,7 +587,7 @@ def _batch_first_ticks(rows: list[tuple], dtype: Any) -> tuple:
     return unknown, known, first_false
 
 
-def _batch_output(rows: list[_V], stream: Any, *, exact_integers: bool = False) -> Masked:
+def _batch_output(rows: list[_V], stream: Any) -> Masked:
     np = _np()
     rows = [_compact(row) for row in rows]
     present = next((row for row in rows if row.p), None)
@@ -589,11 +597,7 @@ def _batch_output(rows: list[_V], stream: Any, *, exact_integers: bool = False) 
     if present is None:
         dtype = stream.dtype
     else:
-        dtypes = tuple(row.d.dtype for row in rows if row.p)
-        dtype = np.result_type(*dtypes)
-        if exact_integers and dtype.kind == "f" and all(dt.kind in "iu" for dt in dtypes):
-            # Signed and unsigned rows can otherwise promote to a lossy float.
-            dtype = object
+        dtype = np.result_type(*(row.d.dtype for row in rows if row.p))
     data = np.zeros((len(rows), *shape), dtype=dtype)
     known = np.zeros(data.shape, dtype=bool)
     for i, row in enumerate(rows):

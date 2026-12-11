@@ -94,7 +94,7 @@ from retriever.flow import _behavior_values as _bv
 from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE, _built_events, _is_source_leaf
 from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
 from retriever.rt._step import _numpy
-from retriever.rt._step._inputs import admit_input
+from retriever.rt._step._inputs import admit_input, checks_dtype
 from retriever.rt._step._numpy import (
     _START,
     _V,
@@ -928,8 +928,13 @@ class StepProgram:
         if self._strict_inputs:
             self._check_input_types(t, columns, len(ids))
         inputs = {}
+        admitted = {}
         for name, value in columns.items():
             if value is None:
+                continue
+            if self._strict_inputs and checks_dtype(self._nodes[self._input_nodes[name]].stream.dtype):
+                admitted[name] = value if isinstance(value, Masked) else Masked(
+                    value, np.broadcast_to(True, value.shape))
                 continue
             if isinstance(value, Masked):
                 data = np.asarray(value.data)
@@ -955,6 +960,10 @@ class StepProgram:
                         row_slots[j] = (unknown[pos], known[pos], None if false is None else false[pos])
             row_columns = {name: inputs[name][i] if name in inputs else None for name in self._input_nodes
                            if self._input_nodes[name] >= 0}
+            for name, (data, known) in admitted.items():
+                # Slicing with a range keeps the leaf's ndarray dtype for scalar rows.
+                row_columns[name] = Masked(data[i:i+1].reshape(data.shape[1:]),
+                                           known[i:i+1].reshape(known.shape[1:]))
             next_row, out = self._step(StepState(previous.t, tuple(row_slots)), t, row_columns, None, numpy_row=True)
             rows.append(next_row.slots)
             outputs.append(out)
@@ -964,8 +973,7 @@ class StepProgram:
             samples = [row[record.slot] for row in rows]
             dtype = self._nodes[record.node].stream.dtype
             slots.append(_numpy._batch_first_ticks(samples, dtype))
-        out = [_numpy._batch_output([row[i] for row in outputs], self._nodes[index].stream,
-                                    exact_integers=self._strict_inputs)
+        out = [_numpy._batch_output([row[i] for row in outputs], self._nodes[index].stream)
                for i, index in enumerate(self._out_index)]
         return BatchState(StepState(t, tuple(slots)), ids), self._format_outputs(out)
 
@@ -1043,7 +1051,10 @@ class StepProgram:
         for name, value in inputs.items():
             idx = self._input_nodes[name]
             if tensor is None:
-                values[idx] = _ingest(value)
+                if self._strict_inputs and value is not None and checks_dtype(self._nodes[idx].stream.dtype):
+                    values[idx] = _numpy._ingest_admitted(value)
+                else:
+                    values[idx] = _ingest(value)
                 continue
             if value is None:
                 stream = self._nodes[idx].stream
@@ -1446,8 +1457,8 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     Binding leaves). Unavailable Binding leaves raise when ``read_inputs()`` samples them.
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
-    ``strict_inputs=True`` checks boolean, integer, and floating input columns for dtype and
-    sample shape before evaluation. Only known elements of masked inputs count towards admission.
+    ``strict_inputs=True`` checks the shape of boolean, integer, and floating input columns and
+    admits known values only if they are exactly representable in the input's declared dtype.
     For a single step, a false scalar mask in ``Masked`` represents a missing sample of any shape.
     Known floating values must be finite. Invalid columns raise
     :class:`StepInputTypeError` together after required input names have been checked.

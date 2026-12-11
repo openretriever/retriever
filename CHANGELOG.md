@@ -9,8 +9,9 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
-- Add `step_program(..., strict_inputs=True)` to check numeric input types and
-  sample shapes in NumPy and Torch. Known floating values must be finite.
+- Add `step_program(..., strict_inputs=True)` to check sample shapes and admit
+  known numeric values only when exactly representable in the input's declared
+  dtype in NumPy and Torch. Known floating values must be finite.
   `StepInputTypeError` reports all invalid columns before a tick advances.
 - Arrow storage supports native `list<string>` columns from one-dimensional
   object arrays of list, tuple, or one-dimensional NumPy rows with at least one

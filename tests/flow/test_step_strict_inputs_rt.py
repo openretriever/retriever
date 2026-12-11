@@ -74,7 +74,7 @@ def test_integer_and_array_sample_types():
     vector = Behavior.sampled([0.0], [[True, False]])
     program = step_program({"count": count, "all": vector.all()},
                            inputs={"count": count, "vector": vector}, strict_inputs=True)
-    for value in (4, np.int32(-1), np.uint16(3), 2**80):
+    for value in (4, np.int32(-1), np.uint16(3), 2**63 - 1):
         _, out = program.step(program.init(), 0.0, {"count": value, "vector": np.ones(2, dtype=bool)})
         assert out == {"count": value, "all": True}
     for value in (True, np.bool_(True), 1.0):
@@ -254,15 +254,6 @@ def test_nested_sequences_use_scalar_rules(dtype, value):
         program.step(program.init(), 0.0, {"x": value})
 
 
-def test_large_python_integer_has_the_same_value_in_step_and_batch():
-    x = Behavior.sampled([0.0], [0])
-    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
-    big = 2**100
-    _, out = program.step_batch(None, 0.0, {"x": [big]}, row_ids=[0])
-    assert out.known.tolist() == [True]
-    assert out.data.tolist() == [program.step(program.init(), 0.0, {"x": big})[1]] == [big]
-
-
 def test_unknown_scalar_placeholder_is_missing_for_vector_leaf():
     x = Behavior.sampled([0.0], [[0.0, 0.0]])
     for strict in (False, True):
@@ -313,11 +304,175 @@ def test_ndarray_admission_checks_shape_and_dtype_without_repacking(monkeypatch)
     assert len(checked) == 1 and checked[0] is column
 
 
-def test_batch_keeps_exact_integers_when_row_dtypes_mix_signs():
+def test_strict_batch_output_can_feed_the_next_step(batch_backend):
+    options, _ = batch_backend
     x = Behavior.sampled([0.0], [0])
-    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
-    values = [-1, np.uint64(2**64 - 1)]
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True, **options)
+    values = [-1, np.uint64(2**63 - 1), None]
     expected = [program.step(program.init(), 0.0, {"x": value})[1] for value in values]
-    _, out = program.step_batch(None, 0.0, {"x": values}, row_ids=[0, 1])
-    assert out.known.tolist() == [True, True]
-    assert out.data.tolist() == [-1, 2**64 - 1] == expected
+    ids = [0, 1, 2]
+    state, out = program.step_batch(None, 0.0, {"x": Masked(values, [True, True, False])}, row_ids=ids)
+    _, fed_back = program.step_batch(state, 1.0, {"x": out}, row_ids=ids)
+    assert expected == [-1, 2**63 - 1, None]
+    for result in (out, fed_back):
+        assert str(result.data.dtype).split(".")[-1] == "int64"
+        assert result.known.tolist() == [True, True, False]
+        assert result.data.tolist() == [-1, 2**63 - 1, 0]
+
+
+@pytest.mark.parametrize("dtype, value, reason", [
+    ("int64", 2**100, "integer out of range for int64"),
+    ("int64", np.uint64(2**64 - 1), "integer out of range for int64"),
+    ("uint8", -1, "integer out of range for uint8"),
+    ("int8", np.int16(128), "integer out of range for int8"),
+    ("float64", 2**53 + 1, "integer not exactly representable as float64"),
+    ("float32", np.int64(2**24 + 1), "integer not exactly representable as float32"),
+    ("float32", 0.1, "float not exactly representable as float32"),
+    ("float16", np.float64(1e100), "float not exactly representable as float16"),
+    ("float16", np.float64(2.0**-30), "float not exactly representable as float16"),
+])
+def test_strict_rejects_values_outside_the_declared_dtype(dtype, value, reason):
+    x = Behavior(lambda _: None, dtype=np.dtype(dtype), shape=())
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    with pytest.raises(step.StepInputTypeError) as single:
+        program.step(program.init(), 0.0, {"x": value})
+    assert single.value.invalid == {"x": reason}
+    for column in ([value], np.array([value]), Masked([value, None], [True, False])):
+        ids = list(range(len(column.data if isinstance(column, Masked) else column)))
+        if isinstance(column, np.ndarray) and column.dtype.kind == "O":
+            continue  # An unmasked object ndarray is rejected by its dtype.
+        with pytest.raises(step.StepInputTypeError) as batch:
+            program.step_batch(None, 0.0, {"x": column}, row_ids=ids)
+        assert batch.value.invalid == single.value.invalid
+
+
+def _vector_results(program, value):
+    single = program.step(program.init(), 0.0, {"x": value})[1]
+    column = Masked([value.data], [value.known]) if isinstance(value, Masked) else [value]
+    batch = program.step_batch(None, 0.0, {"x": column}, row_ids=[0])[1]
+    return single, batch
+
+
+@pytest.mark.parametrize("dtype, value", [
+    ("float64", np.float32(0.1)),
+    ("float64", 2**53 + 2),
+    ("float32", np.float64(1.25)),
+    ("int8", np.uint64(127)),
+    ("uint64", np.uint64(2**64 - 1)),
+])
+def test_strict_casts_exact_values_to_the_declared_dtype(dtype, value):
+    x = Behavior(lambda _: None, dtype=np.dtype(dtype), shape=(1,))
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    single, batch = _vector_results(program, np.array([value]))
+    assert single.dtype == batch.data.dtype == np.dtype(dtype)
+    assert single.tolist() == batch.data[0].tolist() == [value]
+    assert batch.known.tolist() == [[True]]
+
+
+@pytest.mark.parametrize("division", [True, False])
+def test_strict_division_zero_fills_unknown_integer_lanes(division):
+    x = Behavior.sampled([0.0], [[0, 0]])
+    program = step_program(1 / x if division else x / 2, {"x": x},
+                           schedule="tick", strict_inputs=True)
+    for value, expected in [(2**100, None), (2, 0.5 if division else 1.0)]:
+        masked = Masked([value, "ignored"], [True, False])
+        if expected is None:
+            with pytest.raises(step.StepInputTypeError, match="integer out of range for int64"):
+                program.step(program.init(), 0.0, {"x": masked})
+            with pytest.raises(step.StepInputTypeError, match="integer out of range for int64"):
+                program.step_batch(None, 0.0, {"x": Masked([masked.data], [masked.known])}, row_ids=[0])
+        else:
+            single, batch = _vector_results(program, masked)
+            assert single.tolist() == [expected, None]
+            assert batch.data[0, 0] == expected and batch.known.tolist() == [[True, False]]
+
+
+@pytest.mark.parametrize("integer_leaf", [False, True])
+def test_strict_rejects_mixed_integers_before_arithmetic(integer_leaf):
+    if integer_leaf:
+        x = Behavior.sampled([0.0], [[0, 0]])
+        output = x + 2
+        column = [-1, np.uint64(2**64 - 1)]
+        reason = "integer out of range for int64"
+    else:
+        x = Behavior.sampled([0.0], [[0., 0., 0.]])
+        output = x > 2**53
+        column = Masked(np.array([np.uint64(2**53 + 1), np.int64(-1), 0], dtype=object),
+                        [True, True, False])
+        reason = "integer not exactly representable as float64"
+    program = step_program(output, {"x": x}, schedule="tick", strict_inputs=True)
+    with pytest.raises(step.StepInputTypeError, match=reason):
+        program.step(program.init(), 0.0, {"x": column})
+    batch = Masked(column.data[None], [column.known]) if isinstance(column, Masked) else [column]
+    with pytest.raises(step.StepInputTypeError, match=reason):
+        program.step_batch(None, 0.0, {"x": batch}, row_ids=[0])
+
+
+def test_matrix_batch_uses_base_array_rows():
+    x = Behavior.sampled([0.0], [[0., 0.]])
+    program = step_program({"x": x, "lane": x[1]}, {"x": x}, schedule="tick", strict_inputs=True)
+    with pytest.warns(PendingDeprecationWarning):
+        matrix = np.matrix([[1., 3.], [2., 4.]])
+    _, batch = program.step_batch(None, 0.0, {"x": matrix}, row_ids=[0, 1])
+    assert batch["x"].data.tolist() == [[1., 3.], [2., 4.]]
+    assert batch["lane"].data.tolist() == [
+        program.step(program.init(), 0.0, {"x": row})[1]["lane"] for row in np.asarray(matrix)]
+
+
+def test_strict_masked_sequence_does_not_convert_unknown_elements():
+    class Unknown:
+        def __array__(self, *args, **kwargs):
+            raise RuntimeError("unknown payload touched")
+
+    x = Behavior.sampled([0.0], [[0., 0.]])
+    program = step_program(x > 0, {"x": x}, schedule="tick", strict_inputs=True)
+    single, batch = _vector_results(program, Masked([1.5, Unknown()], [True, False]))
+    assert single.tolist() == [True, None]
+    assert batch.known.tolist() == [[True, False]]
+    scalar = Behavior.sampled([0.0], [0.])
+    p = step_program(scalar > 0, {"x": scalar}, schedule="tick", strict_inputs=True)
+    _, out = p.step_batch(None, 0.0, {"x": Masked([1.5, Unknown()], [True, False])}, row_ids=[0, 1])
+    assert out.data.tolist() == [True, False]
+    assert out.known.tolist() == [True, False]
+    with pytest.raises(step.StepInputTypeError, match="expected sample shape"):
+        program.step(program.init(), 0.0, {"x": Masked([1.5, Unknown(), Unknown()], [True, False])})
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda data, fields: fields,
+    lambda data, fields: np.ma.array(fields, mask=[False, True]),
+    lambda data, fields: Masked(data, np.ma.make_mask_none(data.shape, fields.dtype)),
+])
+def test_structured_payloads_and_field_masks_report_column_error(wrap):
+    x = Behavior.sampled([0.0], [[0., 0.]])
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    fields = np.array([(1, 1.), (2, 2.)], dtype=[("i", "i2"), ("f", "f4")])
+    for batch in (False, True):
+        value = wrap(np.ones_like(fields, dtype=float), fields)
+        if batch:
+            value = Masked(value.data[None], value.known[None]) if isinstance(value, Masked) else value[None]
+        with pytest.raises(step.StepInputTypeError) as error:
+            if batch:
+                program.step_batch(None, 0.0, {"x": value}, row_ids=[0])
+            else:
+                program.step(program.init(), 0.0, {"x": value})
+        assert error.value.invalid == {"x": "structured dtypes are not supported"}
+
+
+@pytest.mark.parametrize("payload_dtype", [np.int8, np.float32, object])
+def test_entirely_unknown_column_uses_the_declared_dtype(payload_dtype):
+    x = Behavior.sampled([0.0], [[0., 0.]])
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    single, batch = _vector_results(program, Masked(np.array([4, 5], dtype=payload_dtype), [False, False]))
+    assert single.dtype == batch.data.dtype == np.dtype("float64")
+    assert single.data.tolist() == batch.data[0].tolist() == [0., 0.]
+    assert single.mask.tolist() == [True, True]
+    assert batch.known.tolist() == [[False, False]]
+
+
+@pytest.mark.parametrize("dtype", [object, float, None])
+def test_strict_scalar_missing_placeholder_applies_to_every_leaf(dtype):
+    x = Behavior(lambda _: None, dtype=dtype, shape=(2,))
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    _, output = program.step(program.init(), 0.0, {"x": Masked(["x", "y"], False)})
+    assert output is None
