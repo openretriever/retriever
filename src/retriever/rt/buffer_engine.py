@@ -14,18 +14,22 @@ Future:
 
 from __future__ import annotations
 
-from bisect import insort_right
+from bisect import bisect_right, insort_right
 from dataclasses import dataclass
+from itertools import islice
 import math
 from operator import itemgetter
-from typing import Any, Generic, Literal, Optional, TypeVar
+from typing import Any, Generic, Iterable, Literal, Optional, TypeVar
 
-from retriever.flow.adapter import Adapter, Latest
+from retriever.flow.adapter import (
+    Adapter, Chunking, Exact, Hold, Latest, Linear, Prev, Window, _SortedTimedBuffer,
+)
 from retriever.flow.types import TimedBuffer
 
 T = TypeVar("T")
 
 _EVENT_TIMESTAMP = itemgetter(0)
+_BISECT_ADAPTERS = {Chunking, Exact, Hold, Latest, Linear, Window}
 
 BufferEngineKind = Literal["python", "native"]
 
@@ -105,20 +109,38 @@ class PythonBufferEngine(BufferEngine[T]):
     def sample(self, adapter: Adapter[T], *, now: Optional[float] = None) -> Any:
         if now is not None and not math.isfinite(now):
             raise ValueError(f"now must be finite (got {now!r})")
-        if not self._buffer:
+        adapter_type = type(adapter)
+        if not self._buffer and adapter_type is not Hold:
             raise IndexError("cannot sample empty buffer")
 
         # Fast-path common adapters where performance is critical and logic is trivial.
-        if isinstance(adapter, Latest):
+        if isinstance(adapter, Latest) and adapter.max_age is None:
             event = self.latest_event(now=now)
             if event is not None:
                 return event[1]
             raise IndexError("cannot sample Latest() from buffer before first event")
 
-        # For complex adapters (Window, Events, Hold, Custom), delegate to the Adapter implementation.
-        # This ensures the Adapter class (and EventStream/TimedBuffer definitions) is the single source of truth.
-        # Note: This involves converting deque -> TimedBuffer (list copy), which is O(N).
-        return adapter.sample(TimedBuffer(self._buffer), now=now)
+        events: Iterable[tuple[float, T]] = self._buffer
+        if now is not None and not isinstance(adapter, Prev):
+            end = bisect_right(self._buffer, now, key=_EVENT_TIMESTAMP)
+            # Hold needs to observe a rewind even when it has no visible sample.
+            if end == 0 and adapter_type is not Hold:
+                raise IndexError("no event at or before the consumer tick")
+            events = islice(self._buffer, end)
+        snapshot = _SortedTimedBuffer if adapter_type in _BISECT_ADAPTERS else TimedBuffer
+        return adapter.sample(snapshot(events), now=now)
+
+
+def visible_for(
+    adapter: Adapter[T], events: Iterable[tuple[float, T]], now: Optional[float],
+) -> TimedBuffer[T]:
+    """Return the history visible to a runtime adapter at the consumer time."""
+    if now is None or isinstance(adapter, Prev):
+        return TimedBuffer(events)
+    visible = TimedBuffer((ts, value) for ts, value in events if ts <= now)
+    if not visible:
+        raise IndexError("no event at or before the consumer tick")
+    return visible
 
 
 def create_buffer_engine(kind: BufferEngineKind, *, buffer_size: int) -> BufferEngine[Any]:

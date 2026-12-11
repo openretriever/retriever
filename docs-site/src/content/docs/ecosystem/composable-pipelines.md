@@ -86,7 +86,7 @@ Nesting boundary:
 - Equal timestamps on a shared input resolve by delivery order, which can differ across backends.
 - `Hold(debounce=...)` with a positive debounce requires an inner consumer that samples each arrival on that port. A Rate clock or a Trigger on the same port works.
 - For a future-stamped input using `Latest()`, a stepped wrapper keeps the arrival pending until the timestamp is visible. A flat Trigger consumes the arrival when it first runs. If that step precedes the timestamp, it sees no signal and needs another arrival to run again.
-- A flat Trigger can sample a future event through `Hold()` or `Linear()`, while a stepped wrapper defers the arrival until its timestamp is visible, including when an unstamped injection takes the previous step time and the next step rewinds.
+- With `Hold()` or `Linear()`, both flat and wrapped Trigger flows keep a future arrival pending and run on the first step at or after its timestamp. This also applies when an unstamped injection takes the previous step time and the next step rewinds.
 - A wrapper output with no new value carries no event. Use `sync=Latest()` downstream to keep the previous value.
 
 ## Distributing a builder over Hub
