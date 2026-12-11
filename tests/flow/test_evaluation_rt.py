@@ -201,6 +201,51 @@ def test_graph_node_params_are_a_read_only_snapshot():
         node.params["label"] = "changed through the graph"
 
 
+def test_graph_nodes_with_array_params_are_hashable():
+    value = np.array([1, 2])
+    first = Behavior.constant(value)
+    rebuilt = Behavior.constant(value.copy())
+    node = graph({"out": first}).nodes[0]
+    assert node.params["value"] is first.expr.params["value"]
+    assert hash(node) == hash(graph({"out": rebuilt}).nodes[0])
+
+
+def test_rebuilt_graph_with_array_params_compares_by_value_dtype_and_shape():
+    from retriever.flow._behavior_values import StreamExpr
+
+    def outputs(value):
+        return {"out": Behavior(lambda t: value, expr=StreamExpr("input", (), {"payload": value}))}
+
+    value = np.array([1, 2], dtype=np.int32)
+    result = graph(outputs(value))
+    assert result == graph(outputs(value.copy()))
+    assert result != graph(outputs(np.array([1, 3], dtype=np.int32)))
+    assert result != graph(outputs(value.astype(np.int64)))
+    assert result != graph(outputs(value.reshape(1, 2)))
+
+
+def test_graph_parameter_equality_falls_back_to_identity():
+    from retriever.flow._behavior_values import StreamExpr
+
+    class OpaqueParam:
+        def __eq__(self, other):
+            raise ValueError("comparison is unavailable")
+
+    def build(value):
+        return graph({"out": Behavior(lambda t: value, expr=StreamExpr("input", (), {"payload": value}))})
+
+    param = OpaqueParam()
+    assert build(param) == build(param)
+    assert build(param) != build(OpaqueParam())
+
+
+def test_graph_params_keep_a_fixed_schedule():
+    b = Behavior.constant(1)
+    result = graph({"f": b.on([0, 1])})
+    schedule = result.nodes[result.roots["f"]].params["schedule"]
+    assert schedule() == (0., 1.)
+
+
 def test_graph_kinds_cover_all_step_ops():
     import operator
 

@@ -3,15 +3,62 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
+from retriever._internal.optional import np_or_none
 from retriever.flow._behavior_values import EventTimes, FixedTimes, SampleTimes, StreamExpr
 from retriever.flow._op_kinds import _HOMOGENEOUS, _OpKind, _is_source_leaf, _op_kind
 from retriever.flow._stream_walk import stream_children, walk_streams
 from retriever.flow.types import Behavior, Stream
 
 __all__ = ["StreamEdge", "StreamGraph", "StreamNode", "evaluate", "graph"]
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _NodeParams(Mapping[str, Any]):
+    _data: Mapping[str, Any]
+
+    def __init__(self, items: Iterable[tuple[str, Any]]):
+        object.__setattr__(self, "_data", MappingProxyType(dict(items)))
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return repr(self._data)
+
+    def __hash__(self) -> int:
+        # Parameter values are shared and can be mutable or unhashable.
+        return hash(tuple(sorted(self)))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        if self.keys() != other.keys():
+            return False
+        np = np_or_none()
+        for key in self:
+            left, right = self[key], other[key]
+            try:
+                if np is not None and (isinstance(left, np.ndarray) or isinstance(right, np.ndarray)):
+                    equal = (isinstance(left, np.ndarray) and isinstance(right, np.ndarray)
+                             and left.dtype == right.dtype and left.shape == right.shape
+                             and np.array_equal(left, right))
+                else:
+                    equal = bool(left == right)
+            except Exception:
+                equal = left is right
+            if not equal:
+                return False
+        return True
 
 
 class StreamNode(NamedTuple):
@@ -22,7 +69,7 @@ class StreamNode(NamedTuple):
     source: str | None
     opaque: bool
     kind: _OpKind
-    params: Mapping[str, Any] = MappingProxyType({})
+    params: Mapping[str, Any] = _NodeParams(())
 
 
 class StreamEdge(NamedTuple):
@@ -80,7 +127,8 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
     Slots are operand indices or parameter names. Roles name how each
     dependency is used. The kind describes the operation, and the opaque flag
     identifies streams whose dependencies are only partially known.
-    Node params copy the expression parameters that are not dependency edges.
+    Node params are a read-only mapping of non-edge parameters whose values
+    are shared with the expression.
     """
     streams = tuple(walk_streams(outputs.values()))
     ids = {id(stream): i for i, stream in enumerate(streams)}
@@ -98,7 +146,7 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph:
         host_schedule = callable(schedule) and not isinstance(schedule, (EventTimes, FixedTimes, SampleTimes))
         children = tuple(stream_children(stream))
         edge_params = {slot for slot, _ in children if isinstance(slot, str)}
-        node_params = MappingProxyType({key: value for key, value in params.items() if key not in edge_params})
+        node_params = _NodeParams((key, value) for key, value in params.items() if key not in edge_params)
         nodes.append(StreamNode(i, op, None if dtype is None else str(dtype), shape,
                                 source if isinstance(source, str) else None,
                                 expr is None or callable(params.get("fn")) or host_schedule, kind, node_params))

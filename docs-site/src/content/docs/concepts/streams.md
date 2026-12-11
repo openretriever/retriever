@@ -722,6 +722,7 @@ Call `graph({"inside": position.between(hi=limit)})` from
 Each node has a `kind`: `source`, `constant`, `pointwise`, `memory`, `frozen`, or
 `opaque`. The existing `opaque` flag also marks known operations whose host
 functions or schedules may have dependencies outside the graph.
+The node's `params` is a read-only mapping whose values are shared with the expression.
 
 Each edge has a `role` alongside its positional or named `slot`. The upper
 limit above has role `hi` even when it occupies operand slot 1. Named parameter

@@ -640,6 +640,7 @@ Call `graph({"inside": position.between(hi=limit)})` from
 Each node has a `kind` of `source`, `constant`, `pointwise`, `memory`, `frozen`,
 or `opaque`. The `opaque` flag indicates that dependencies may be incomplete,
 even for a known operation such as `apply`.
+The node's `params` is a read-only mapping whose values are shared with the expression.
 
 Each edge keeps its operand index or parameter name in `slot` and describes
 its use in `role`. The upper bound above has role `hi` at slot 1. The latch
