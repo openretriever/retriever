@@ -1111,7 +1111,7 @@ def record_backend(request):
     torch = pytest.importorskip("torch")
     if request.param == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA not available")
-    device = torch.device(request.param)
+    device = torch.device("cuda", torch.cuda.current_device()) if request.param == "cuda" else torch.device("cpu")
     return ("torch", device, lambda value: torch.as_tensor(value, device=device),
             lambda value: value.cpu().numpy(), lambda: detect_cuda_sync(torch, device))
 
