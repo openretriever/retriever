@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
@@ -31,7 +32,17 @@ def _type_error(value: Any, expected: str) -> str:
     return f"expected {expected}, got {actual}"
 
 
-def _scalar_error(value: Any, allowed: str, expected: str, np: Any) -> str | None:
+def _scalar_error(value: Any, allowed: str, expected: str) -> str | None:
+    scalar_type = type(value)
+    if scalar_type is float:
+        if "f" not in allowed:
+            return _type_error(value, expected)
+        return None if math.isfinite(value) else _NONFINITE
+    if scalar_type is int:
+        return None if "i" in allowed else _type_error(value, expected)
+    if scalar_type is bool:
+        return None if "b" in allowed else _type_error(value, expected)
+    np = np_module()
     if isinstance(value, np.generic):
         kind = value.dtype.kind
     elif isinstance(value, bool):
@@ -49,9 +60,9 @@ def _scalar_error(value: Any, allowed: str, expected: str, np: Any) -> str | Non
     return None
 
 
-def _element_error(elements: Any, allowed: str, expected: str, np: Any) -> str | None:
+def _element_error(elements: Any, allowed: str, expected: str) -> str | None:
     for element in elements:
-        reason = _scalar_error(element, allowed, expected, np)
+        reason = _scalar_error(element, allowed, expected)
         if reason is not None:
             return reason
     return None
@@ -68,13 +79,38 @@ def is_missing_mask(known: Any, torch: Any = None) -> bool:
     return mask.ndim == 0 and not bool(mask)
 
 
+def _shape_error(actual: tuple[int, ...], sample: tuple[int, ...] | None,
+                 batch_size: int | None) -> str | None:
+    if batch_size is None:
+        if sample is not None and actual != sample:
+            return f"expected sample shape {sample}, got {actual}"
+    elif actual[:1] != (batch_size,) or (sample is not None and actual[1:] != sample):
+        if sample is None:
+            return f"expected a leading batch dimension of {batch_size}, got shape {actual}"
+        return f"expected batch shape {(batch_size, *sample)}, got {actual}"
+    return None
+
+
 def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
                 batch_size: int | None, tensor: TorchKernels | None) -> tuple[Any, str | None]:
     """Return the value safe for ingestion and a reason if admission failed."""
     if value is None or dtype is None or dtype.kind not in _INPUT_KINDS:
         return value, None
     allowed, expected = _INPUT_KINDS[dtype.kind]
+    if batch_size is None and shape in (None, ()) and type(value) in (bool, int, float):
+        return value, _scalar_error(value, allowed, expected)
     np = np_module()
+    if type(value) is np.ndarray:
+        kind = value.dtype.kind
+        reason = _shape_error(value.shape, shape, batch_size)
+        if reason is not None:
+            return value, reason
+        if kind not in allowed:
+            return value, _type_error(value, expected)
+        if kind == "f" and not np.isfinite(value).all():
+            return value, _NONFINITE
+        return value, None
+
     torch = None if tensor is None else tensor.torch
     masked = isinstance(value, (Masked, np.ma.MaskedArray))
     known = None
@@ -99,19 +135,14 @@ def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
             return value, _NOT_RECTANGULAR
         kind = "i" if isinstance(value, int) and not isinstance(value, bool) else data.dtype.kind
 
-    actual_shape = tuple(data.shape)
-    if batch_size is None:
-        if shape is not None and actual_shape != shape:
-            return value, f"expected sample shape {shape}, got {actual_shape}"
-    elif actual_shape[:1] != (batch_size,) or (shape is not None and actual_shape[1:] != shape):
-        if shape is None:
-            return value, f"expected a leading batch dimension of {batch_size}, got shape {actual_shape}"
-        return value, f"expected batch shape {(batch_size, *shape)}, got {actual_shape}"
+    reason = _shape_error(tuple(data.shape), shape, batch_size)
+    if reason is not None:
+        return value, reason
 
     if masked:
         return _admit_masked(data, known, dtype, allowed, expected, np, tensor, on_tensor)
     if sequence:
-        reason = _element_error(data.flat, allowed, expected, np)
+        reason = _element_error(data.flat, allowed, expected)
         if reason is not None:
             return value, reason
         if not data.size:
@@ -159,7 +190,7 @@ def _admit_masked(data: Any, known: Any, dtype: Any, allowed: str, expected: str
         np.copyto(clean, data, where=known)
     else:
         elements = data[known]
-        reason = _element_error(elements, allowed, expected, np)
+        reason = _element_error(elements, allowed, expected)
         if reason is not None:
             return data, reason
         values = np.asarray(list(elements)) if elements.size else np.empty(0, dtype=dtype)

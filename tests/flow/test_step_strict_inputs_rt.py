@@ -288,3 +288,26 @@ def test_batch_unknown_scalar_mask_still_requires_row_axis(batch_backend):
     assert out.known.tolist() == [False, False]
     with pytest.raises(step.StepInputTypeError, match="expected batch shape"):
         program.step_batch(None, 0.0, {"x": Masked("unknown", False)}, row_ids=[0, 1])
+
+
+def test_ndarray_admission_checks_shape_and_dtype_without_repacking(monkeypatch):
+    from retriever.rt._step._inputs import admit_input
+
+    column = np.array([1.5, 2.5])
+    invalid_type = np.array([True, True])
+    dtype = np.dtype(float)
+    isfinite = np.isfinite
+    checked = []
+
+    def record_isfinite(value):
+        checked.append(value)
+        return isfinite(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "isfinite", record_isfinite)
+        patch.setattr(np, "asarray", lambda *a, **k: pytest.fail("already typed arrays need no conversion"))
+        admitted, reason = admit_input(column, dtype, (), 2, None)
+        assert admitted is column and reason is None
+        assert admit_input(column, dtype, (), 3, None)[1].startswith("expected batch shape")
+        assert admit_input(invalid_type, dtype, (), 2, None)[1].startswith("expected real")
+    assert len(checked) == 1 and checked[0] is column
