@@ -649,4 +649,26 @@ sources(rule)   # ("temp",): columns read through operators and apply()
 - Backends: `"arrow"` (memory-mapped IPC files and zero-copy cross-process sharing; needs `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"` (in-memory arrays and `.npz` files), and `"python"` (Python lists; needs neither numpy nor pyarrow).
 - `sources(stream)` walks `StreamExpr` operands and parameter streams (such as `hold`) and returns the source column names read by the expression in first-seen order.
 
+#### Build storage from records
+
+`Storage.from_records()` accepts an iterable of parsed rows, such as JSONL
+records. Each row must contain a top-level timestamp under `time`, which
+defaults to `"time_s"`.
+
+```python
+from retriever.storage import Storage
+
+store = Storage.from_records([
+    {"time_s": 0.0, "sensor": {"temp": 18.0}, "channels": [1, 2]},
+    {"time_s": 0.1, "channels": [1]},
+])
+assert store.names == ("time_s", "sensor.temp", "channels")
+assert store["sensor.temp"].tolist() == [18.0, None]
+```
+
+Nested keys join with `sep="."` by default. Data columns follow first
+appearance, and lists stay as row values. A missing key or a `None` value
+uses the missing-value handling of `from_pylists()`. Distinct paths that
+produce the same name raise `ValueError`, as do empty inputs or missing times.
+
 For lineage (FRP behaviors and events, stepper semantics), see [Concepts and Lineage](concepts_lineage.md).
