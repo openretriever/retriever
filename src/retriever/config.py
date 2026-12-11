@@ -23,6 +23,11 @@ def _detect_session_recording_format(path: Path) -> Literal["mcap", "rrd", "reco
     return None
 
 
+def _reject_recorded_run_suffix(path: Path, *, writer: str) -> None:
+    if _detect_session_recording_format(path) == "recorded-run":
+        raise ValueError(f"{writer}: use retriever.storage.RowRecorder to write .recorded-run paths")
+
+
 def _validate_session_recording_path(path: Path) -> str:
     fmt = _detect_session_recording_format(path)
     if fmt is None:

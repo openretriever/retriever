@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
 
-from retriever.config import _detect_session_recording_format
+from retriever.config import _reject_recorded_run_suffix
 from retriever.error import FlowError, RTError, ErrCode
 from retriever.flow.adapter import Adapter, Hold, Latest, Prev, tick_key
 from retriever.flow.types import TimedBuffer
@@ -745,8 +745,7 @@ def save_timed_buffer(path: str | Path, buffer: TimedBuffer[T]) -> None:
     Storage format: gzip+pickle (debug artifact, not a stable ABI).
     """
     path = Path(path)
-    if _detect_session_recording_format(path) == "recorded-run":
-        raise ValueError("save_timed_buffer: use retriever.storage.RowRecorder to write .recorded-run paths")
+    _reject_recorded_run_suffix(path, writer="save_timed_buffer")
     path.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(path, "wb") as f:
         pickle.dump(buffer, f, protocol=pickle.HIGHEST_PROTOCOL)
