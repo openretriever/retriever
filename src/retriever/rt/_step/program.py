@@ -87,7 +87,6 @@ import bisect
 import math
 import operator
 from collections.abc import Collection
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever.flow import _behavior_values as _bv
@@ -853,6 +852,8 @@ class StepProgram:
         From the same incoming state, one refusal gives the same observer state as an
         ordinary step on that row, including missing values. Each consecutive refusal
         re-evaluates non-observer dependencies from the last admitted state.
+        As in an ordinary step, reducers receive the existing accumulator and must
+        return their result without mutating it.
         Refusal times must strictly increase and follow the last admitted time.
         A corrected step at the latest refusal
         time uses the observer state from the refused row as prior state. Batch refusal is
@@ -1121,8 +1122,6 @@ class StepProgram:
                     if tensor is None:
                         acc = initial if slot is _START else slot
                         if bool(args[0].d):
-                            if refusing:
-                                acc = deepcopy(acc)
                             acc = node.params["fn"](acc, True)
                         slots[node.slot], v = acc, _fold_output(acc)
                     else:
@@ -1207,8 +1206,6 @@ class StepProgram:
                     v = tensor.ingest(None, device)
                 else:
                     v = tensor.ingest(slot[1], device)
-            elif op == "scan" and refusing:
-                v, slots[node.slot] = _numpy._k_scan(node, t, args, slots[node.slot], fire, copy_acc=True)
             else:
                 v, slots[node.slot] = _numpy._FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
             values[i] = v

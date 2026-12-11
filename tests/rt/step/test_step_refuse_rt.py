@@ -2,6 +2,7 @@ import operator
 import pickle
 from copy import copy
 from random import Random
+from types import MappingProxyType
 
 import numpy as np
 import pytest
@@ -198,6 +199,50 @@ def test_refuse_with_missing_reset_and_partly_known_input():
         refused = prog.refuse(state, 1., row)
         _, out = prog.step(refused, 2., {"x": [-1., 2.], "gate": False})
         assert out is expected
+
+
+@pytest.mark.parametrize("op", ["scan", "rising-fold"])
+def test_refuse_accepts_immutable_mapping_accumulator(op):
+    initial = MappingProxyType({"count": 0})
+    if op == "scan":
+        x = Behavior.sampled([0.], [1.])
+        observer = x.scan(initial, lambda acc, t, dt, value:
+                          MappingProxyType({"count": acc["count"] + int(value is not None)}))
+        seed, missing = 1., None
+    else:
+        x = Behavior.sampled([0.], [[0., 0.]])
+        observer = (x[0] > 0).rising().fold(
+            initial, lambda acc, _: MappingProxyType({"count": acc["count"] + 1}))
+        seed, missing = [0., 0.], np.ma.array([1., 0.], mask=[False, True])
+    prog = step_program(observer, inputs={"x": x}, schedule="tick", refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 0., {"x": seed})
+    row = {"x": missing}
+    _, ordinary = prog.step(state, 1., row)
+    assert ordinary == {"count": 1}
+    refused = prog.refuse(state, 1., row)
+    _, out = prog.step(refused, 2., row)
+    assert out == ordinary
+
+
+def test_refuse_passes_scan_accumulator_by_identity():
+    sentinel = object()
+    x = Behavior.sampled([0.], [1.])
+
+    def scan(acc, t, dt, value):
+        if value is not None:
+            return sentinel
+        if acc is sentinel:
+            return 7
+        return 8
+
+    observer = x.scan(sentinel, scan)
+    prog = step_program(observer, inputs={"x": x}, schedule="tick", refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 0., {"x": 1.})
+    row = {"x": None}
+    _, ordinary = prog.step(state, 1., row)
+    assert ordinary == 7
+    refused = prog.refuse(state, 1., row)
+    assert refused.slots[0][1] == ordinary
 
 
 @pytest.mark.parametrize("retry", [.20, .22], ids=["same-time", "after-deadline"])
