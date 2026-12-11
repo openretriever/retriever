@@ -300,9 +300,9 @@ class StepProgram:
             if name not in self._input_nodes:
                 self._input_nodes[name] = -1            # declared but not used by any output
         self._required_inputs = tuple(name for name, index in self._input_nodes.items() if index >= 0)
-        self._refusal_nodes = self._compile_refusal_nodes(observer_roots)
-        self._refusal_inputs = tuple(name for name in self._required_inputs if any(
-            self._input_nodes[name] in leaves for _, leaves in self._refusal_nodes.values()))
+        self._refusal_nodes, self._refusal_needed = self._compile_refusal_nodes(observer_roots)
+        self._refusal_inputs = tuple(name for name in self._required_inputs
+                                     if self._input_nodes[name] in self._refusal_needed)
         self._n_slots = sum(1 for n in self._nodes if n.slot is not None)
         self._first_records = {} if record_first is False else self._compile_first_records(record_first)
         self._n_slots += len(self._first_records)
@@ -311,8 +311,8 @@ class StepProgram:
 
     # compile --------------------------------------------------------------------------------
 
-    def _compile_refusal_nodes(self, roots: list[int]) -> dict[int, tuple[set[int], set[int]]]:
-        """Map each observer slot's node to its dependencies and required input leaves."""
+    def _compile_refusal_nodes(self, roots: list[int]) -> tuple[set[int], set[int]]:
+        """Collect input-backed observer nodes and all nodes needed to evaluate them."""
         def subgraph(todo: list[int]) -> set[int]:
             seen: set[int] = set()
             while todo:
@@ -323,19 +323,20 @@ class StepProgram:
                     todo.extend(self._ids[id(s)] for s in self._deps(node.stream, node.path))
             return seen
 
-        nodes = {}
+        nodes: set[int] = set()
+        needed: set[int] = set()
         for ordinal, root in enumerate(roots):
             reachable = subgraph([root])
             for index in reachable:
                 if self._nodes[index].slot is not None and index not in nodes:
                     dependencies = subgraph([index])
-                    leaves = {i for i in dependencies if self._nodes[i].op == "input"}
-                    if leaves:
-                        nodes[index] = dependencies, leaves
+                    if any(self._nodes[i].op == "input" for i in dependencies):
+                        nodes.add(index)
+                        needed.update(dependencies)
             if reachable.isdisjoint(nodes):
                 raise StepCompileError(
                     f"step_program: refusal_observers[{ordinal}] needs a memory node with an input leaf")
-        return nodes
+        return nodes, needed
 
     def _compile_first_records(self, select: bool | Collection[str]) -> dict[str, _FirstRecord]:
         deps = [
@@ -849,10 +850,11 @@ class StepProgram:
         """Observe a refused row without publishing outputs or moving the admitted clock.
 
         Declare at least one refusal observer when compiling the program.
-        Only declared memory nodes with at least one input leaf and with all of their input
-        values known can update. Refusal times must strictly increase and follow the last
-        admitted time. A corrected step at the latest refusal time uses the observer state
-        from the refused row as prior state. Batch refusal is unsupported.
+        Each declared memory observer with an input leaf applies its ordinary step rule
+        to the supplied values, including missing values. Refusal times must strictly
+        increase and follow the last admitted time. A corrected step at the latest refusal
+        time uses the observer state from the refused row as prior state. Batch refusal is
+        unsupported.
         """
         if isinstance(state, BatchState):
             raise TypeError("refuse(): BatchState is not supported")
@@ -1034,19 +1036,8 @@ class StepProgram:
                 if batch_size is not None and (not sample.data.ndim or sample.data.shape[0] != batch_size):
                     raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
             values[idx] = sample
-        observed = set()
-        needed = set()
-        if refusing:
-            known = set()
-            for name in inputs:
-                i = self._input_nodes[name]
-                mask = values[i].known if tensor is not None else values[i].k
-                if bool(mask.all()):
-                    known.add(i)
-            for i, (dependencies, leaves) in self._refusal_nodes.items():
-                if leaves <= known:
-                    observed.add(i)
-                    needed.update(dependencies)
+        observed = self._refusal_nodes
+        needed = self._refusal_needed
         fired: Dict[int, bool] = {}
         tick_mode = self._schedule_mode == "tick"
         prev = -math.inf if math.isnan(state.t) else state.t
@@ -1421,8 +1412,8 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
     ``refusal_observers`` requires ``schedule="tick"`` and declares Behavior subgraphs used
-    by the outputs. Each must contain a memory node with an input leaf. The node can
-    advance on a row passed to :meth:`StepProgram.refuse` when all its input leaves are known.
+    by the outputs. Each must contain a memory node with an input leaf. On a row passed to
+    :meth:`StepProgram.refuse`, each observer uses the same missing-input rule as on an ordinary step.
 
     ``backend="torch"`` supports constants, time, addition, subtraction, multiplication,
     true division, negation, absolute value, comparisons (using PyTorch dtype promotion),

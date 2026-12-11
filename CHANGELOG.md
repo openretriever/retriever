@@ -27,8 +27,9 @@ under "Changed" or "Breaking changes".
   `RowRecorder` or Pipeline `record=`. `Pipeline.run_logical(..., stop=...)`
   can end the run after a result satisfies the stop condition.
 - Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for
-  updating selected observers on refused rows. The rule was derived from one
-  benchmark corpus of 158 traces. Observers require `schedule="tick"` and
+  updating selected observers on refused rows. Each observer applies its ordinary
+  step rule to the supplied values, including missing values. The rule was derived
+  from one benchmark corpus of 158 traces. Observers require `schedule="tick"` and
   batch refusal is unsupported. Refusal times must increase strictly, and a
   step can retry at the latest refusal time. Per-sample accumulators in a
   declared observer count the retried row again. `StepInputError` reports

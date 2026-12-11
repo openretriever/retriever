@@ -214,9 +214,9 @@ when observation state must follow a refused row. Pass the row to
 Each observer must be reachable from an output and contain
 a memory node with an input leaf. Supply every required column key and a finite
 time strictly later than both the last admitted time and the latest refusal.
-A declared memory node updates when it reads at least one input leaf and every
-element of every input leaf is known. Other memory keeps its state. Batch
-refusal is unsupported.
+Each declared input-backed memory observer applies its ordinary step rule to
+the supplied values, including missing values. Other memory keeps its state.
+Batch refusal is unsupported.
 `refuse` emits no outputs and leaves `state.t` at the last admitted time.
 
 The next `step` can use the latest refusal time or a later time. A same-time

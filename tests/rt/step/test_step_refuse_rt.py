@@ -1,6 +1,7 @@
 import operator
 import pickle
 from copy import copy
+from random import Random
 
 import numpy as np
 import pytest
@@ -8,12 +9,66 @@ import pytest
 from retriever import Behavior
 from retriever.rt.step import Masked, StepCompileError, StepInputError, step_program
 from retriever.sim import Binding
+from retriever.sim.clock import frozen_after_reset
 
 
 def _scalar(value):
     if isinstance(value, Masked):
         return value.data.item() if value.known.item() else None
     return value
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_refused_missing_sample_ends_hold(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    c = Behavior.sampled([0.], [True])
+    outputs = dict(held=c.held_for(.02, eps=1e-9), duration=c.held_time(), latched=c.latch())
+    prog = step_program(outputs, inputs={"c": c}, schedule="tick", backend=backend,
+                        refusal_observers=outputs.values())
+    ordinary, _ = prog.step(prog.init(), 0., {"c": True})
+    refused = prog.refuse(ordinary, .01, {"c": None})
+    ordinary, _ = prog.step(ordinary, .01, {"c": None})
+    for t, duration in ((.02, 0.), (.03, .01)):
+        ordinary, expected = prog.step(ordinary, t, {"c": True})
+        refused, actual = prog.step(refused, t, {"c": True})
+        assert {name: _scalar(value) for name, value in actual.items()} == {
+            name: _scalar(value) for name, value in expected.items()
+        }
+        assert _scalar(actual["held"]) is False
+        assert _scalar(actual["duration"]) == pytest.approx(duration)
+        assert _scalar(actual["latched"]) is True
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_refused_missing_rows_match_ordinary_observer_steps(seed):
+    rng = Random(seed)
+    x = Behavior.sampled([0.], [True])
+    reset = Behavior.sampled([0.], [False]).on(x)
+    outputs = dict(
+        held=x.held_for(.03, eps=1e-9),
+        duration=x.held_time(),
+        latched=x.latch(reset),
+        edge=x & ~x.prev(False),
+        rising_count=x.rising().fold(0, operator.add),
+        previous=x.prev(False),
+        last=x.last_when(reset, initial=False),
+        window_start=Behavior.time().on(x).last_when(x),
+        frozen=frozen_after_reset(x, .10).value,
+    )
+    prog = step_program(outputs, inputs={"x": x, "reset": reset}, schedule="tick",
+                        refusal_observers=outputs.values())
+    ordinary = refused = prog.init()
+    t = 0.
+    for tick in range(60):
+        t += rng.choice((.005, .01, .02))
+        row = {name: rng.choice((True, False, None)) for name in ("x", "reset")}
+        ordinary, expected = prog.step(ordinary, t, row)
+        if tick < 59 and None in row.values() and rng.random() < .5:
+            refused = prog.refuse(refused, t, row)
+        else:
+            refused, actual = prog.step(refused, t, row)
+            assert actual == expected, f"seed={seed}, tick={tick}, t={t}"
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
@@ -46,12 +101,13 @@ def test_refuse_consumes_only_the_start_edge(backend):
     (lambda x, g: x.captured_at(1.), 1., 4., 7., 4., 7.),
     (lambda x, g: (x > 0).accumulated_when(), -1., 1., -1., 1., 0.),
     (lambda x, g: x.last_when(g, initial=0.), 1., 4., 7., 4., 0.),
-    (lambda x, g: x.scan(0., lambda a, t, dt, v: a + dt * v), 1., 4., 7., 11., 14.),
+    (lambda x, g: x.scan(0., lambda a, t, dt, v: a + dt * (0. if v is None else v)),
+     1., 4., 7., 11., 14.),
     (lambda x, g: (x > 0).rising().fold(0, operator.add), -1., 4., -1., 1, 0),
     (lambda x, g: x.frozen_after(1.), 1., 4., 7., 4., 1.),
 ], ids=["prev", "latch-reset", "held-time", "held-for", "captured-at", "accumulated",
         "last-when", "scan", "rising-fold", "frozen-after"])
-def test_refusal_memory_depends_on_declaration_and_known_leaves(
+def test_refusal_memory_depends_on_declaration_and_ordinary_step_rule(
     backend, op, initial, refused, recovery, advanced, held,
 ):
     times = np.array([0.])
@@ -65,9 +121,17 @@ def test_refusal_memory_depends_on_declaration_and_known_leaves(
     prog = step_program({"observer": observer, "other": other}, inputs={"x": x, "gate": gate},
                         schedule="tick", backend=backend, refusal_observers=[observer])
     state, _ = prog.step(prog.init(), 0., {"x": initial, "gate": False})
-    for value, expected in ((refused, advanced), (None, held), (float("nan"), held)):
-        refused_state = prog.refuse(state, 1., {"x": value, "gate": True})
-        _, out = prog.step(refused_state, 2., {"x": recovery, "gate": False})
+    recovery_row = {"x": recovery, "gate": False}
+    for value in (refused, None, float("nan")):
+        row = {"x": value, "gate": True}
+        if value == refused:
+            expected = advanced
+        else:
+            ordinary, _ = prog.step(state, 1., row)
+            _, ordinary_out = prog.step(ordinary, 2., recovery_row)
+            expected = _scalar(ordinary_out["observer"])
+        refused_state = prog.refuse(state, 1., row)
+        _, out = prog.step(refused_state, 2., recovery_row)
         assert {name: _scalar(value) for name, value in out.items()} == {"observer": expected, "other": held}
 
 
@@ -77,10 +141,13 @@ def test_refuse_with_missing_reset_and_partly_known_input():
     lat = (x[0] > 0).latch(gate)
     prog = step_program(lat, inputs={"x": x, "gate": gate}, schedule="tick", refusal_observers=[lat])
     state, _ = prog.step(prog.init(), 0., {"x": [1., 2.], "gate": False})
-    for row in ({"x": [-1., 2.], "gate": None}, {"x": np.ma.array([-1., 2.], mask=[0, 1]), "gate": True}):
+    for row, expected in (
+        ({"x": [-1., 2.], "gate": None}, True),
+        ({"x": np.ma.array([-1., 2.], mask=[0, 1]), "gate": True}, False),
+    ):
         refused = prog.refuse(state, 1., row)
         _, out = prog.step(refused, 2., {"x": [-1., 2.], "gate": False})
-        assert out is True
+        assert out is expected
 
 
 @pytest.mark.parametrize("retry", [.20, .22], ids=["same-time", "after-deadline"])
