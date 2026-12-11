@@ -27,7 +27,7 @@ _SCALAR_PROBES = {"b": False, "i": 0, "u": 0, "f": 0.0, "c": 0j}
 _FOLD_SCALARS = (bool, int, float, complex)
 BINARY_ARITH = frozenset(_BINARY_ARITH)
 POINTWISE = frozenset(_COMPARE | _BINARY_ARITH | _UNARY_ARITH) | {
-    "on", "and", "or", "not", "is_set", "is_missing", "all", "any", "between", "norm", "getitem", "default",
+    "on", "and", "or", "not", "is_set", "is_missing", "all", "any", "between", "norm", "getitem", "default", "select",
 }
 FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when", "rising", "fold", "prev"})
 TEMPORAL = FOLDS | {"frozen_after"}
@@ -423,6 +423,46 @@ class TorchKernels:
             return Masked(~false, false | ~missing)
         true = torch.any(true, dim=dim)
         return Masked(true, true | ~missing)
+
+    @staticmethod
+    def check_select_dtype(dtype: Any, path: str) -> None:
+        if dtype.kind not in "biufc":
+            raise StepCompileError(
+                f"step_program: select at {path} requires numeric or bool branches on Torch, got {dtype}")
+
+    def check_select_sample(self, value: Any, path: str) -> None:
+        if isinstance(value, Masked):
+            value = value.data
+        np = np_module()
+        if not isinstance(value, np.ndarray):
+            if isinstance(value, self.torch.Tensor) or hasattr(value, "__dlpack__"):
+                return
+            value = _bv.norm(value)
+        if value is not None:
+            self.check_select_dtype(np.asarray(value).dtype, path)
+
+    def select(self, control: Masked, a: Masked, b: Masked, *,
+               missing_a: bool, missing_b: bool, batched: bool) -> Masked:
+        if batched:
+            ndim = max(control.data.ndim, a.data.ndim, b.data.ndim)
+            control, a, b = (
+                Masked(self._pad_sample_axes(v.data, ndim), self._pad_sample_axes(v.known, ndim))
+                for v in (control, a, b)
+            )
+
+        # A wholly missing operand has no value to contribute to promotion.
+        if missing_a:
+            dtype = b.data.dtype
+        elif missing_b or a.data.dtype == b.data.dtype:
+            dtype = a.data.dtype
+        else:
+            np = np_module()
+            promoted = np.promote_types(self._numpy_dtype(a.data.dtype), self._numpy_dtype(b.data.dtype))
+            dtype = self.torch.from_numpy(np.empty(0, dtype=promoted)).dtype
+        choose_a = control.data.bool()
+        data = self._fold_where(choose_a, a.data.to(dtype), b.data.to(dtype))
+        known = control.known & self.torch.where(choose_a, a.known, b.known)
+        return Masked(data, known)
 
     def between(self, args: list[Masked], tolerance: Masked, *, has_lo: bool, batched: bool) -> Masked:
         x = args[0]

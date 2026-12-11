@@ -656,7 +656,7 @@ state, out = prog.step(state, 0.5, {"temp": 21.0})
 - `schedule="own"` (default) updates each memory node only on its own sampling schedule and raises `ValueError` if a step skips over a scheduled time; `schedule="tick"` updates every memory node on every step (for live loops whose times are not known up front).
 - `inputs=` declares the leaf `Behavior` slots filled at each step (defaults to every `Behavior.sampled` and `Behavior.hold` leaf under the outputs).
 - `StepCompileError` (a subclass of `TypeError`) is raised when a node cannot be compiled—for example, an opaque node (`Behavior(fn)`, `.map()`, `.lift2()`) not listed in `inputs=`, a memory node with no schedule, a non-constant `default` fill, `frozen_after` reading `Behavior.time()`, or an expression graph mutated in place into a cycle. The message names the failing node and its path from the output.
-- `Behavior.select(control, a, b)` compiles on the NumPy backend. A missing control gives a missing result.
+- `Behavior.select(control, a, b)` compiles on the NumPy and Torch backends. Torch requires numeric or boolean branches. A missing control gives a missing result.
 - `StepFlow(prog)` from `retriever.flow` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
 
 #### Live Torch batches

@@ -14,8 +14,7 @@ under "Changed" or "Breaking changes".
   - Pointwise operators (`+`, `-`, `*`, `/`, unary `-`, `abs`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `.eq()`, `.ne()`, three-valued `&`, `|`, `~`), dynamic masking and indexing (`b[key]`), reductions (`all`, `any`, `sum`, `max`, `min`, `mean`, `norm`), `between`, `clip`, `maximum`, `minimum`, `stack`, `single`, `is_set`, `is_missing`, and `default`.
   - Sampling schedules (`.schedule`, `.on()`), incremental time-aware folds (`EventStream.fold_timed`, `Behavior.scan`), memory methods (`prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min`, `latch`, `accumulated_when`, `held_time`, `held_for`, `rising`), `Behavior.apply`, static `dtype`/`shape` metadata (weak scalars matching NumPy 2 / NEP 50), and inspectable expression nodes (`StreamExpr` on `.expr`).
   - `Behavior.select()` records a `select` expression and compiles on the NumPy
-    backend. A missing control yields a missing result. Torch compilation
-    of `select` is deferred.
+    and Torch backends. Torch requires numeric or boolean branches.
 - **Per-step stream compilation**: `retriever.rt.step` exports `step_program()`, `StepProgram`, `StepState`, `BatchState`, `FirstTicks`, `Masked`, and `StepCompileError` (a subclass of `TypeError`). The compiler evaluates `Stream` expression graphs causally one step at a time (`step()` and `replay()`), with cycle detection and NumPy host callbacks (`apply`, `scan`). `retriever.flow` provides `StepFlow`, `StepInput`, and `StepOutput`.
 - **Torch step evaluation**: `step_program(..., backend="torch", device=...)` evaluates supported predicates and timed holds on a tensor device. `StepProgram.step_batch()` returns a `BatchState` that follows live rows by ID. Pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. Refilling a row with a new ID starts fresh, and an ID absent for one tick loses its state.
 - **Torch row kernels**: added `prev`, `between`, `norm`, fixed-shape `getitem`, and `default`, including live batches for `sequence`. `retriever.rt.step.step_parity` accepts `backend=` and `device=`.
@@ -62,6 +61,11 @@ under "Changed" or "Breaking changes".
 - Runtime transforms cache the optional tracing provider lookup.
 
 ### Breaking changes
+
+- `Behavior.select()` now returns missing when the control is missing.
+  Previously, a missing control took the false branch. It now samples both
+  branches at each time, so an error in the unchosen branch propagates.
+  Previously, it sampled only the chosen branch.
 
 - `StepParity.first_mismatch` maps each output name to `(t, actual, expected)`.
   `StepParity` has a trailing `refused` field for compile, step, and tick

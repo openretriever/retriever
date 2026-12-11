@@ -133,6 +133,99 @@ def test_step_program_torch_keeps_own_schedule_and_state(tensor_device):
     assert_same_value(skipped, False, device)
 
 
+def test_torch_select_scalar_control_masks_only_the_chosen_branch(tensor_device):
+    torch, device = tensor_device
+    control = Behavior.sampled([0], [True])
+    a = Behavior.constant([1.0, np.nan, 3.0])
+    b = Behavior.constant([np.nan, 5.0, 6.0])
+    program = step_program(Behavior.select(control, a, b), backend="torch", device=device)
+
+    state = program.init()
+    for t, (gate, expected) in enumerate([
+        (True, np.ma.array([1.0, 0.0, 3.0], mask=[0, 1, 0])),
+        (False, np.ma.array([0.0, 5.0, 6.0], mask=[1, 0, 0])),
+        (None, np.ma.masked_all(3)),
+    ]):
+        value = Masked(torch.tensor(gate is not False, device=device), gate is not None)
+        state, actual = program.step(state, t, {"sampled0": value})
+        assert_same_value(actual, expected, device)
+
+
+@pytest.mark.parametrize("a", [False, None], ids=["bool", "missing"])
+def test_torch_select_array_control_broadcasts_scalar_bool_branches(tensor_device, a):
+    _, device = tensor_device
+    control = Behavior.constant(np.ma.array([[True, False], [False, True]], mask=[[0, 0], [0, 1]]))
+    selected = Behavior.select(control, Behavior.constant(a), Behavior.constant(True))
+    program = step_program(selected, backend="torch", device=device)
+
+    _, actual = program.step(program.init(), 0, {})
+    expected = np.ma.array([[False, True], [True, False]], mask=[[a is None, False], [False, True]])
+    assert_same_value(actual, expected, device)
+
+
+def test_torch_select_live_batch_broadcasts_within_each_row(tensor_device):
+    torch, device = tensor_device
+    control = Behavior.sampled([0], [[True, False]])
+    a = Behavior.sampled([0], [1.0])
+    b = Behavior.sampled([0], [2.0])
+    program = step_program(Behavior.select(control, a, b), inputs={"control": control, "a": a, "b": b},
+                           schedule="tick", backend="torch", device=device)
+    ticks = [
+        ([11, 22], [[True, False], [False, True]], [1.0, 2.0], [np.nan, 4.0],
+         [[1.0, np.nan], [4.0, 2.0]]),
+        ([22, 11], [[True, False], [False, False]], [5.0, np.nan], [6.0, 7.0],
+         [[5.0, 6.0], [7.0, 7.0]]),
+        ([33, 22], [[False, True], [True, False]], [8.0, np.nan], [9.0, 10.0],
+         [[9.0, np.nan], [np.nan, 10.0]]),
+    ]
+
+    state = None
+    for t, (row_ids, gates, left, right, expected) in enumerate(ticks):
+        known = [[True, t != 2], [True, True]]
+        state, actual = program.step_batch(state, t, {
+            "control": Masked(torch.tensor(gates, device=device), known),
+            "a": torch.tensor(left, dtype=torch.float64, device=device),
+            "b": torch.tensor(right, dtype=torch.float64, device=device),
+        }, row_ids=row_ids)
+        assert_same_value(actual, np.ma.masked_invalid(expected), device)
+
+
+@pytest.mark.parametrize("dtype", ["U8", object], ids=["string", "object"])
+@pytest.mark.parametrize("sampled", [False, True], ids=["constant", "sampled"])
+def test_torch_select_rejects_non_numeric_branches_at_named_node(dtype, sampled):
+    pytest.importorskip("torch")
+    values = np.array(["reach", "wait"], dtype=dtype)
+    text = Behavior.sampled([0, 1], values) if sampled else Behavior.constant(values)
+    selected = Behavior.select(Behavior.constant(False), text, Behavior.constant(0))
+    with pytest.raises(StepCompileError, match=r"select at phase.*numeric or bool"):
+        step_program({"phase": selected}, backend="torch")
+
+
+def test_torch_select_rejects_non_numeric_live_branch_at_named_node():
+    pytest.importorskip("torch")
+    a = Behavior.sampled([0], [None])
+    selected = Behavior.select(Behavior.constant(False), a, Behavior.constant(0))
+    program = step_program({"phase": selected}, inputs={"a": a}, backend="torch")
+    with pytest.raises(StepCompileError, match=r"select at phase.*numeric or bool"):
+        program.step(program.init(), 0, {"a": "reach"})
+
+
+def test_torch_select_matches_eager_samples(tensor_device):
+    _, device = tensor_device
+    times = list(range(6))
+    control = Behavior.sampled(times, [True, False, None, True, False, True])
+    a = Behavior.sampled(times, [1.0, None, 3.0, None, 5.0, 6.0])
+    b = Behavior.sampled(times, [None, 8.0, 9.0, 10.0, None, 12.0])
+    selected = Behavior.select(control, a, b)
+
+    def equal(actual, expected):
+        assert_same_value(actual, expected, device)
+        return True
+
+    result = step_parity({"selected": selected}, times, equal=equal, backend="torch", device=device)
+    assert result.status == "match" and result.compared == len(times)
+
+
 def test_torch_program_limits_and_lazy_import():
     x = Behavior.sampled([0.0], [True])
     with pytest.raises(ValueError, match="backend must be"):

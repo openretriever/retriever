@@ -277,6 +277,7 @@ class StepProgram:
         self._weak_int_checks: dict[int, tuple[tuple[int, int], ...]] = {}
         self._large_int_constants: dict[int, int] = {}
         self._input_nodes: Dict[str, int] = {}
+        self._select_input_paths: dict[int, str] = {}
         self.schedules: List[Any] = []
         self._groups: List[_Schedule] = []
         self.host_nodes: List[str] = []
@@ -547,6 +548,8 @@ class StepProgram:
                 sample, fill = map(_meta, e.operands)
                 dtype = self._torch.default_dtype(sample, fill, path)
                 node.run = (dtype if sample.shape is not None else None, fill)
+            elif op == "select":
+                node.run = tuple(self._compile_torch_select_branch(arg, path) for arg in args[1:])
             elif op in self._torch_binary_arithmetic:
                 checks = []
                 for position, arg in enumerate(args):
@@ -595,6 +598,29 @@ class StepProgram:
             return
         raise StepCompileError(f"step_program: cannot compile {_describe(s)} at {path}: step evaluation "
                                "does not support this operation yet")
+
+    def _compile_torch_select_branch(self, index: int, path: str) -> bool:
+        tensor = self._torch
+        assert tensor is not None
+        branch = self._nodes[index]
+        while branch.op == "on":
+            branch = self._nodes[branch.args[0]]
+        stream = branch.stream
+        if branch.op == "input":
+            self._select_input_paths.setdefault(branch.index, path)
+        if stream.dtype is not None:
+            tensor.check_select_dtype(stream.dtype, path)
+        elif stream.expr is not None:
+            op, params = stream.expr.op, stream.expr.params
+            if op == "constant" and branch.index not in self._large_int_constants:
+                tensor.check_select_sample(params["value"], path)
+            elif op == "sampled":
+                values = params["values"]
+                for value in values if isinstance(values, (list, tuple)) else (values,):
+                    tensor.check_select_sample(value, path)
+                tensor.check_select_sample(params["initial"], path)
+        const = self._consts.get(branch.index)
+        return const is not None and not const.p
 
     def _sources(self, node: _Node) -> List[_Schedule]:
         """The schedules of the inputs under ``node`` that reach it through pointwise nodes only.
@@ -858,7 +884,12 @@ class StepProgram:
                 sample = tensor.missing(shape, device, stream.dtype)
                 missing_columns.add(id(sample))
             else:
-                sample = tensor.ingest(value, device)
+                try:
+                    sample = tensor.ingest(value, device)
+                except (TypeError, ValueError):
+                    if idx in self._select_input_paths:
+                        tensor.check_select_sample(value, self._select_input_paths[idx])
+                    raise
                 if batch_size is not None and (not sample.data.ndim or sample.data.shape[0] != batch_size):
                     raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
             values[idx] = sample
@@ -927,6 +958,11 @@ class StepProgram:
                     values[i] = tensor.default(
                         *args, dtype, fill_meta, missing=missing, batched=batched, path=node.path,
                         fill_is_none=fill.op == "constant" and fill.params["value"] is None)
+                elif op == "select":
+                    missing_a, missing_b = node.run
+                    values[i] = tensor.select(
+                        *args, missing_a=missing_a or id(args[1]) in missing_columns,
+                        missing_b=missing_b or id(args[2]) in missing_columns, batched=batched)
                 else:
                     values[i] = tensor.pointwise(op, args, node.params.get("axis"), batched=batched)
                 continue
