@@ -1,10 +1,12 @@
+import math
+
 import numpy as np
 import pytest
 
 from retriever import Behavior
-from retriever.flow import Flow, Latest, Pipeline, Prev, Rate, StepFlow, StepInput, StepOutput
+from retriever.flow import Flow, Latest, Pipeline, Prev, Rate, StepFlow, StepInput, StepOutput, Trigger
 from retriever.rt.step import StepParity, step_program
-from retriever.sim import Binding
+from retriever.sim import Binding, SimFlow, SimSample
 from retriever.storage import Storage, open_arrow_trace
 
 
@@ -340,7 +342,7 @@ def test_recorded_run_captures_injected_step_inputs(tmp_path):
     finally:
         pipe.close_stepper()
     store = Storage.open(path)
-    assert store.times.tolist() == [0.5]
+    assert store.times.tolist() == [0.]
     assert store["body.box.x"].tolist() == store["control.x"].tolist() == [1.25]
 
 
@@ -362,7 +364,7 @@ def test_recorded_run_uses_fresh_sim_samples_between_faster_ticks(tmp_path):
     finally:
         pipe.close_stepper()
     store = Storage.open(path)
-    assert store.times.tolist() == pytest.approx([0., 0., .01, .01, .02])
+    assert store.times.tolist() == pytest.approx([0., .005, .01, .015, .02])
     assert store["plant.fired"].tolist() == [True, False, True, False, True]
     assert store["body.r00.x"].tolist() == [0., None, 0., None, 0.]
 
@@ -372,9 +374,8 @@ def test_multirate_wall_clock_recording_replays_simulator_samples(tmp_path, monk
     from types import SimpleNamespace
 
     from retriever.rt import stepper
-    from retriever.sim import SimFlow, SimSample
 
-    class CountBox(Box):
+    class WallClockBox(Box):
         def sample(self):
             return SimSample(self.epoch, self.tick, self.tick * .01, {"body/box/x": self.tick})
 
@@ -385,7 +386,7 @@ def test_multirate_wall_clock_recording_replays_simulator_samples(tmp_path, monk
     wall_times = [0., .05, .10]
     monkeypatch.setattr(stepper, "time", SimpleNamespace(time=iter(wall_times).__next__))
     with Pipeline() as pipe:
-        plant = (SimFlow(CountBox()) @ Rate(10)).named("plant")
+        plant = (SimFlow(WallClockBox()) @ Rate(10)).named("plant")
         reader = (ReadBox() @ Rate(20)).named("reader")
         plant.then(reader, sync=Latest())
 
@@ -398,11 +399,105 @@ def test_multirate_wall_clock_recording_replays_simulator_samples(tmp_path, monk
     assert [r.now for r in results] == wall_times
     assert [r.executed for r in results] == [["plant", "reader"], ["reader"], ["plant", "reader"]]
     store = Storage.open(path)
-    assert store.times.tolist() == [0., 0., .01]
+    assert store.times.tolist() == wall_times
+    assert store["run.sim_time_s"].tolist() == [0., None, .01]
     live = [r.outputs["reader"].values for r in results]
     assert live == [0, 0, 1]
     binding = Binding.from_storage(store)
     assert [binding.value("reader", "value").at(t) for t in store.times] == live
+
+
+class CountBox(Box):
+    def sample(self):
+        return SimSample(self.epoch, self.tick, self.tick / 10, {"body/box/x": self.tick})
+
+
+def test_recorded_run_replays_each_multirate_row(tmp_path):
+    pytest.importorskip("pyarrow")
+
+    class Count(Flow[StepInput, StepOutput]):
+        count = 0
+
+        def step(self, sample):
+            self.count += 1
+            return StepOutput(t=sample.t, values=self.count)
+
+    with Pipeline() as pipe:
+        plant = (SimFlow(CountBox()) @ Rate(10)).named("sim")
+        plant.then((Count() @ Rate(20)).named("count"), sync=Latest())
+    path = tmp_path / "multirate.recorded-run"
+    pipe.run_logical(.11, record=path)
+    store = Storage.open(path)
+    binding = Binding.from_storage(store)
+    times = store.times.tolist()
+    assert [binding.value("count", "value").at(t) for t in times] == [1, 2, 3]
+    assert [binding.body("box").x.at(t) for t in times] == [0, None, 1]
+    assert times == [0., .05, .1]
+    assert store["run.sim_time_s"].tolist() == [0., None, .1]
+
+
+def test_recorded_run_keeps_scheduler_clock_when_simulator_starts_late(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
+    from types import SimpleNamespace
+
+    from retriever.rt import stepper
+
+    class Plain(Flow[None, None]):
+        def step(self, _):
+            pass
+
+    times = [1_700_000_000., 1_700_000_000.05]
+    monkeypatch.setattr(stepper, "time", SimpleNamespace(time=iter(times).__next__))
+    with Pipeline() as pipe:
+        (Plain() @ Rate(20)).named("plain")
+        (SimFlow(CountBox()) @ Trigger("values")).named("sim")
+    path = tmp_path / "late.recorded-run"
+    try:
+        pipe.step(honor_rates=True, record=path)
+        pipe.inject_input("sim", "values", 1, timestamp=times[1])
+        pipe.step(honor_rates=True)
+    finally:
+        pipe.close_stepper()
+    store = Storage.open(path)
+    assert store.times.tolist() == times
+    assert store["run.sim_time_s"].tolist() == [None, 0.]
+
+
+def test_recorded_run_keeps_row_times_with_fresh_inputs(tmp_path):
+    pytest.importorskip("pyarrow")
+
+    class FastInput(Flow[None, StepInput]):
+        tick = 0
+
+        def step(self, _):
+            result = StepInput(t=self.tick / 20, columns={"u": self.tick})
+            self.tick += 1
+            return result
+
+    with Pipeline() as pipe:
+        (SimFlow(CountBox()) @ Rate(10)).named("sim")
+        (FastInput() @ Rate(20)).named("fast")
+    path = tmp_path / "fresh-inputs.recorded-run"
+    pipe.run_logical(.11, record=path)
+    store = Storage.open(path)
+    assert store.times.tolist() == [0., .05, .1]
+    assert store["input.u"].tolist() == [0, 1, 2]
+
+
+def test_single_rate_recorded_run_replays_live_simulator_values(tmp_path):
+    pytest.importorskip("pyarrow")
+    with Pipeline() as pipe:
+        (SimFlow(CountBox()) @ Rate(10)).named("sim")
+    path = tmp_path / "single-rate.recorded-run"
+    results = pipe.run_logical(.71, record=path)
+    store = Storage.open(path)
+    times = store.times.tolist()
+    for row_t, sim_t in zip(times, store["run.sim_time_s"].tolist(), strict=True):
+        assert abs(row_t - sim_t) <= 8 * math.ulp(sim_t)
+    binding = Binding.from_storage(store)
+    assert [binding.body("box").x.at(t) for t in times] == [
+        result.outputs["sim"].columns["body/box/x"] for result in results
+    ]
 
 
 def test_recorded_run_normalizes_slashes_and_namespaces_bare_inputs(tmp_path):
@@ -429,4 +524,4 @@ def test_recorded_run_normalizes_slashes_and_namespaces_bare_inputs(tmp_path):
     store = Storage.open(path)
     assert store["control.arm.force"].tolist() == [1.25, 1.25]
     assert store["input.x"].tolist() == [1.25, None]
-    assert store.times.tolist() == [.5, .6]
+    assert store.times.tolist() == [0., .1]
