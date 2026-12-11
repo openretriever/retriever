@@ -85,9 +85,17 @@ class RowRecorder:
         sample = _snapshot(row)
         sample[self._time] = t
         self._rows.append((sample, []))
-        if self._keep_last_s is not None:
-            cutoff = t - self._keep_last_s - 8 * math.ulp(t)
-            while self._rows[0][0][self._time] < cutoff:
+        keep = self._keep_last_s
+        if keep is not None:
+            while True:
+                row_t = self._rows[0][0][self._time]
+                if keep == 0.:
+                    expired = row_t != t
+                else:
+                    tol = 4 * math.ulp(max(abs(t), abs(row_t), keep))
+                    expired = t - row_t > keep + tol
+                if not expired:
+                    break
                 self._rows.popleft()
 
     def event(self, item: Any) -> None:

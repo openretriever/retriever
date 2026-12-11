@@ -111,3 +111,27 @@ def test_row_recorder_expires_rows_outside_short_epoch_window(tmp_path):
         writer.append({"time_s": latest})
     assert writer.close().rows == 1
     assert Storage.open(path).times.tolist() == [latest]
+
+
+def test_row_recorder_keeps_cutoff_when_latest_is_near_zero(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, Storage
+
+    first, latest, window = -.0337, -.0023, .0314
+    path = tmp_path / "run"
+    with RowRecorder(path, keep_last_s=window) as writer:
+        writer.append({"time_s": first})
+        writer.append({"time_s": latest})
+    assert Storage.open(path).times.tolist() == [first, latest]
+
+
+def test_row_recorder_zero_window_keeps_only_latest_timestamp(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, Storage
+
+    latest = 1_700_000_000.
+    path = tmp_path / "run"
+    with RowRecorder(path, keep_last_s=0.) as writer:
+        for t in (math.nextafter(latest, -math.inf), latest, latest):
+            writer.append({"time_s": t})
+    assert Storage.open(path).times.tolist() == [latest, latest]
