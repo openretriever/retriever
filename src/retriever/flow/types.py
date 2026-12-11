@@ -43,6 +43,7 @@ from retriever._internal import sample_values as _samples
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
 from retriever.flow._behavior_values import StreamExpr  # noqa: F401
+from retriever.flow._op_kinds import _GATE_FOLDS
 
 if TYPE_CHECKING:
     import numpy as _np_typing
@@ -947,10 +948,6 @@ def _identity(x: Any) -> Any:
 
 # Accumulator marker for "no scheduled sample yet".
 _START = object()
-
-# Memory methods whose state has the gate's shape (see Behavior._scheduled_fold).
-_GATE_FOLDS = frozenset({"latch", "accumulated_when", "held_time", "held_for"})
-
 
 def _validate_sampled_times_values(times: Any, values: Any, what: str) -> Tuple[Any, bool]:
     np = np_module()

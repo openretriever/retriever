@@ -352,7 +352,7 @@ def graph(outputs: Mapping[str, Stream[Any]], /) -> StreamGraph: ...
 ```
 
 - `evaluate()` yields `(time, samples)` pairs in the supplied time order. Each sample dictionary maps output names to values from `Behavior.at(time)`.
-- `graph()` reads recorded dependencies without sampling. `StreamGraph(roots, nodes, edges)` maps output names to node IDs in `roots`. Each `StreamNode(id, op, dtype, shape, source, opaque)` describes a stream. `opaque` flags dependencies the graph cannot fully describe. Each `StreamEdge(operand_id, consumer_id, slot)` identifies a dependency by operand index, parameter name, or the `"schedule"` slot.
+- `graph()` reads recorded dependencies without sampling. `StreamGraph(roots, nodes, edges)` maps output names to node IDs in `roots`. Each `StreamNode(id, op, dtype, shape, source, opaque, kind)` describes a stream and its operation category. `opaque` flags dependencies the graph cannot fully describe. Each `StreamEdge(operand_id, consumer_id, slot, role)` identifies a dependency by operand index or parameter name in `slot` and describes its use in `role`.
 
 Use [step_parity()](#8-per-step-stream-evaluation-retrieverrtstep) from `retriever.rt.step` to compare compiled results with eager samples.
 

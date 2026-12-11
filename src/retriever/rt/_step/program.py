@@ -90,6 +90,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from retriever.flow import _behavior_values as _bv
+from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE
 from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
 from retriever.rt._step import _numpy
 from retriever.rt._step._numpy import (
@@ -148,16 +149,6 @@ _ARITH: Dict[str, Callable[..., Any]] = {
     "minimum": _bv.minimum,
 }
 _UNARY: Dict[str, Callable[..., Any]] = {"neg": operator.neg, "abs": operator.abs}
-_POINTWISE = frozenset(_ARITH) | frozenset(_UNARY) | {
-    "and", "or", "not", "between", "is_set", "is_missing", "sum", "max", "min", "mean", "norm", "all", "any",
-    "clip", "default", "select", "single", "stack", "getitem", "apply", "on",
-}
-_FOLDS = frozenset({
-    "held_time", "held_for", "accumulated_when", "latch", "prev", "captured_at", "last_when", "running_max",
-    "running_min", "scan", "rising", "hold",
-})
-_GATE_FOLDS = frozenset({"latch", "accumulated_when", "held_time", "held_for"})
-_FROZEN = "frozen_after"
 
 
 class _Node:

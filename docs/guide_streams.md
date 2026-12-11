@@ -633,6 +633,20 @@ Compile a Torch tick program with `record_first=True` for every row-scalar node,
 
 The tensors stay on the state's device and follow `state.row_ids`. A refilled row starts with a new record. `prog.node_keys()` lists the recorded nodes and their other routes. Name a check as its own output to give it a stable key.
 
+### Inspecting a stream graph
+
+Call `graph({"inside": position.between(hi=limit)})` from
+`retriever.flow.evaluation` to inspect the recorded dependencies without sampling.
+Each node has a `kind` of `source`, `constant`, `pointwise`, `memory`, `frozen`,
+or `opaque`. The `opaque` flag indicates that dependencies may be incomplete,
+even for a known operation such as `apply`.
+
+Each edge keeps its operand index or parameter name in `slot` and describes
+its use in `role`. The upper bound above has role `hi` at slot 1. The latch
+reset has role `reset`, and named parameter edges keep their parameter name.
+Static indexing labels its single dependency `index`. Dynamic indexing
+labels the indexed stream `value` and the key `mask` or `index`.
+
 ### Columnar storage (`retriever.storage`)
 
 `retriever.storage` provides shared immutable columns indexed by one sorted time axis, with zero-copy row/time/column views (`select()`, `between()`, `rows()`, `Column[...]`) and `Behavior` / `EventTable` projections:

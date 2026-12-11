@@ -1,9 +1,10 @@
 import pytest
 
-pytest.importorskip("numpy")
+np = pytest.importorskip("numpy")
 
 from retriever.flow.evaluation import evaluate, graph
 from retriever.flow.types import Behavior
+from retriever.rt.step import step_program
 from retriever.storage import Storage, sources
 
 
@@ -77,3 +78,105 @@ def test_graph_marks_opaque_host_schedules_without_calling_them():
     found = graph({"host": value.on(host_clock), "fixed": value.on([0, 1])})
     assert found.nodes[found.roots["host"]].opaque
     assert not found.nodes[found.roots["fixed"]].opaque
+
+
+def test_graph_node_kinds():
+    storage = Storage.from_pylists([0, 1], {"x": [0, 1]})
+    x = storage.behavior("x")
+    outputs = {
+        "source": x, "constant": Behavior.constant(1), "pointwise": x + 1,
+        "memory": x.prev(), "frozen": x.frozen_after(1.0),
+        "opaque": Behavior(lambda t: pytest.fail("graph must not sample")),
+    }
+    result = graph(outputs)
+    assert {name: result.nodes[i].kind for name, i in result.roots.items()} == {
+        name: name for name in outputs
+    }
+    assert result.nodes[-1].opaque
+    applied = graph({"apply": x.apply(abs)})
+    assert applied.nodes[0].kind == "pointwise" and applied.nodes[0].opaque
+
+
+def test_graph_edge_roles():
+    value = Behavior.sampled([0, 1], [[0, 1], [2, 3]])
+    gate = Behavior.sampled([0, 1], [True, False]).on(value)
+    mask = value > 0
+    index = Behavior.sampled([0, 1], [0, 1]).on(value)
+    outputs = {
+        "upper_only": value.between(hi=3),
+        "clip": value.clip(1, 2),
+        "latch": gate.latch(reset=~gate),
+        "accumulated": gate.accumulated_when(reset=~gate),
+        "default": value.default(-1),
+        "static_index": value[0],
+        "dynamic_mask": value[mask],
+        "dynamic_index": value[index],
+        "last": value.last_when(gate),
+        "select": Behavior.select(gate, value, -1),
+        "hold": gate.rising().hold(),
+        "capture": value.captured_at(0.0),
+        "freeze": value.frozen_after(0.0),
+        "sum": value + value,
+        "stack": Behavior.stack([value, value]),
+        "on": value.on(gate.rising()),
+    }
+    result = graph(outputs)
+    assert {
+        name: [(e.slot, e.role) for e in result.edges if e.consumer_id == i]
+        for name, i in result.roots.items()
+    } == {
+        "upper_only": [(0, "value"), (1, "hi")],
+        "clip": [(0, "value"), (1, "lo"), (2, "hi")],
+        "latch": [(0, "value"), (1, "reset")],
+        "accumulated": [(0, "value"), (1, "reset")],
+        "default": [(0, "value"), (1, "fill")],
+        "static_index": [(0, "index")],
+        "dynamic_mask": [(0, "value"), (1, "mask")],
+        "dynamic_index": [(0, "value"), (1, "index")],
+        "last": [(0, "value"), (1, "gate")],
+        "select": [(0, "control"), (1, "true"), (2, "false")],
+        "hold": [("stream", "stream"), ("schedule", "schedule")],
+        "capture": [(0, "value")],
+        "freeze": [(0, "value")],
+        "sum": [(0, "operand"), (1, "operand")],
+        "stack": [(0, "operand"), (1, "operand")],
+        "on": [(0, "value"), ("schedule", "schedule")],
+    }
+
+
+def test_graph_kinds_cover_all_step_ops():
+    import operator
+
+    from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE
+
+    x = Behavior.sampled([0], [1])
+    b = x > 0
+    v = Behavior.constant(np.array([1, 2])).on(x)
+    rising = b.rising()
+    by_kind = {
+        "source": (x, Behavior.time()),
+        "constant": (Behavior.constant(2),),
+        "pointwise": (
+            x + 1, x - 1, x * 2, x / 2, x < 1, x <= 1, b, x >= 0, x.eq(1), x.ne(0),
+            x.maximum(1), x.minimum(1), -x, abs(x), b & b, b | b, ~b, x.between(0, 2),
+            x.is_set(), x.is_missing(), v.sum(), v.max(), v.min(), v.mean(), v.norm(),
+            v.all(), v.any(), x.clip(0, 1), x.default(0), Behavior.select(b, x, 0),
+            v.single(), Behavior.stack([x, x]), v[0], x.apply(abs), x.on(x),
+        ),
+        "memory": (
+            b.held_time(), b.held_for(1.0), b.accumulated_when(), b.latch(), x.prev(),
+            x.captured_at(0.0), x.last_when(b), x.running_max(), x.running_min(),
+            x.scan(0, lambda acc, t, dt, value: acc), rising, rising.hold(),
+            rising.fold(0, operator.add),
+        ),
+        "frozen": (x.frozen_after(1.0),),
+    }
+    outputs = {stream.expr.op: stream for streams in by_kind.values() for stream in streams}
+    program = step_program(outputs, schedule="tick")
+    result = graph(outputs)
+    assert {node.op for node in program._nodes} == _POINTWISE | _FOLDS | {
+        "input", "time", "constant", "fold", _FROZEN,
+    }
+    assert {
+        name: result.nodes[i].kind for name, i in result.roots.items()
+    } == {stream.expr.op: kind for kind, streams in by_kind.items() for stream in streams}

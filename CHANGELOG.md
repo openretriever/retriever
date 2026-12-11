@@ -69,6 +69,9 @@ under "Changed" or "Breaking changes".
 
 ### Breaking changes
 
+- `StreamNode` appends `kind`, and `StreamEdge` appends `role`. Existing
+  positional unpacking must account for the new tuple lengths.
+
 - `Behavior.select()` now returns missing when the control is missing.
   Previously, a missing control took the false branch. It now samples both
   branches at each time, so an error in the unchosen branch propagates.
