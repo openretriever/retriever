@@ -160,7 +160,13 @@ class InProcessEngine(ExecutionEngine):
                 
                 # Execute step
                 if self._recording_sink:
-                    self._recording_sink._check_step_clock(self._pipeline._supports_wall_clock_recording)
+                    try:
+                        self._recording_sink._check_step_clock(self._pipeline._supports_wall_clock_recording)
+                    except ValueError:
+                        if step_idx == 0:
+                            recording_sink, self._recording_sink = self._recording_sink, None
+                            recording_sink._discard()
+                        raise
                 result = self._pipeline.step()
                 
                 # Record

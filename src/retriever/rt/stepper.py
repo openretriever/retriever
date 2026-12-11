@@ -21,9 +21,8 @@ import time
 import types
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import cached_property
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
+from typing import Any, Dict, FrozenSet, Generic, Iterator, List, Mapping, Optional, Sequence, Type, TypeVar
 
 from retriever.config import _reject_recorded_run_suffix
 from retriever.error import FlowError, RTError, ErrCode
@@ -55,9 +54,27 @@ _CURRENT_HONOR_RATES: ContextVar[bool] = ContextVar(
 )
 
 
-def _periodic_tick_due(clock: Rate | Hybrid, previous: float | None, now: float) -> bool:
+def _clock_schedule(clock: Clock) -> tuple[float | None, Sequence[str]]:
+    """Return the current periodic rate and trigger fields used by the stepper."""
+    if isinstance(clock, Rate):
+        return clock.hz, ()
+    if isinstance(clock, Trigger):
+        return None, clock.fields
+    if isinstance(clock, Hybrid):
+        return clock.hz, clock.trigger_fields
+    raise FlowError(ErrCode.FLOW_CLOCK_INVALID, f"Unknown clock type: {type(clock).__name__}")
+
+
+def _leaf_clocks(ctx: PipelineBuilder) -> Iterator[Clock]:
+    for handle in ctx.get_handles():
+        if PipelineBuilder._is_composite_flow_wrapper(handle.flow):
+            yield from _leaf_clocks(handle.flow._pipeline_flow_context)
+        else:
+            yield handle.clock
+
+
+def _periodic_tick_due(hz: float, previous: float | None, now: float) -> bool:
     """Check the phase-zero grid using the tolerance for merged covering ticks."""
-    hz = clock.hz
     if previous is None:
         return abs(round(now * hz) / hz - now) <= 1e-9
     return math.floor((now + 1e-9) * hz) > math.floor((previous + 1e-9) * hz)
@@ -290,7 +307,7 @@ class PipelineStepper:
         # step (their own attached clock is ignored, as it is when backends lower them),
         # and they learn which inputs are new so held values do not re-trigger inner flows.
         self._composite_nodes: FrozenSet[str] = frozenset(
-            nid for nid, handle in self._flows.items() if getattr(handle.flow, "_pipeline_flow_wrapper", False)
+            nid for nid, handle in self._flows.items() if PipelineBuilder._is_composite_flow_wrapper(handle.flow)
         )
 
         self._initialized = False
@@ -304,14 +321,17 @@ class PipelineStepper:
     def ir(self) -> IR:
         return self._ir
 
-    @cached_property
+    @property
     def _supports_wall_clock_recording(self) -> bool:
-        from retriever.ir.clock_algebra import _clock_of, _rate_hz, _trigger_fields
-
-        ir = self._ctx.validate(lower_composite_flows=True) if self._composite_nodes else self._ir
-        clocks = [_clock_of(node) for node in ir.nodes]
-        rates = {hz for clock in clocks if (hz := _rate_hz(*clock)) is not None}
-        return len(rates) <= 1 and not any(_trigger_fields(*clock) for clock in clocks)
+        rates: set[float] = set()
+        for clock in _leaf_clocks(self._ctx):
+            hz, triggers = _clock_schedule(clock)
+            if hz is None or triggers:
+                return False
+            rates.add(hz)
+            if len(rates) > 1:
+                return False
+        return True
 
     def close(self) -> None:
         """Finalize all flows and clear buffers."""
@@ -628,7 +648,6 @@ class PipelineStepper:
 
             for node_id in self._node_order:
                 handle = self._flows[node_id]
-                clock = handle.config.clock
                 node_channels = self._inputs[node_id]
                 sampled = self._sampled_inputs.get(node_id)
                 inputs = node_channels | sampled if sampled else node_channels
@@ -645,15 +664,13 @@ class PipelineStepper:
                             (port, sample.take_wrapper_input()) for port, sample in sampled.items()
                         )
                 else:
+                    hz, triggers = _clock_schedule(handle.clock)
                     should_execute, fields = self._should_execute(
-                        clock, inputs, now=step_now,
+                        hz, triggers, inputs, now=step_now,
                         manual_adapters=None if honor_rates else self._adapters[node_id],
                     )
-                    periodic = isinstance(clock, Rate) or (
-                        isinstance(clock, Hybrid) and fields == ["..."]
-                    )
-                    if honor_rates and periodic:
-                        should_execute = _periodic_tick_due(clock, previous, step_now)
+                    if honor_rates and hz is not None and fields == ["..."]:
+                        should_execute = _periodic_tick_due(hz, previous, step_now)
                 if not should_execute:
                     continue
 
@@ -710,7 +727,8 @@ class PipelineStepper:
 
     @staticmethod
     def _should_execute(
-        clock: Clock, inputs: Mapping[str, InMemoryChannel | _SampledInput],
+        hz: float | None, triggers: Sequence[str],
+        inputs: Mapping[str, InMemoryChannel | _SampledInput],
         *, now: float | None = None,
         manual_adapters: Mapping[str, Adapter] | None = None,
     ) -> tuple[bool, List[str]]:
@@ -725,25 +743,10 @@ class PipelineStepper:
                 return channel.take_visible_arrival(now)
             return channel.new_arrival()
 
-        if isinstance(clock, Rate):
-            return True, ["..."]
-
-        if isinstance(clock, Trigger):
-            for field in clock.fields:
-                if arrived(field):
-                    return True, [field]
-            return False, []
-
-        if isinstance(clock, Hybrid):
-            for field in clock.trigger_fields:
-                if arrived(field):
-                    return True, [field]
-            return True, ["..."]
-
-        raise FlowError(
-            ErrCode.FLOW_CLOCK_INVALID,
-            f"Unknown clock type: {type(clock).__name__}",
-        )
+        for field in triggers:
+            if arrived(field):
+                return True, [field]
+        return (False, []) if hz is None else (True, ["..."])
 
 
 # ======================================================================================

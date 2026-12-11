@@ -209,6 +209,9 @@ class PipelineBuilder:
         node_id = self._create_node_id(handle)
         if node_id not in self._handles:
             self._handles[node_id] = handle
+            self._graph = None
+            if self.owner is not None:
+                self.owner._stepper = None
             logger.debug(
                 f"Registered handle: {handle.flow.__class__.__name__} as {node_id}"
             )

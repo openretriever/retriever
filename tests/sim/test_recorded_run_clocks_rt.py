@@ -2,7 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from retriever.flow import Flow, Latest, Pipeline, Rate, StepFlow, StepInput, StepOutput, Trigger
+from retriever import RecordConfig
+from retriever.flow import Flow, Latest, Pipeline, Rate, StepFlow, StepInput, StepOutput, Tick, Trigger
+from retriever.registry.pipeline import build_pipeline_flow, register_pipeline
 from retriever.rt import stepper
 from retriever.rt.step import step_program
 from retriever.sim import Binding, SimFlow, SimSample
@@ -89,6 +91,104 @@ def test_refuses_triggered_wall_step_before_flows_execute(tmp_path):
         assert box.samples == []
     finally:
         pipe.close_stepper()
+
+
+class Work(Flow[StepInput, None]):
+    def __init__(self, calls):
+        self.calls = calls
+
+    def step(self, _):
+        self.calls.append(1)
+
+
+class CustomRate(Rate):
+    pass
+
+
+@pytest.mark.parametrize("change", ["add rate", "add trigger", "change hz", "rate subclass", "composite leaf"])
+def test_wall_recording_uses_live_clocks(tmp_path, monkeypatch, change):
+    calls = []
+    other_rate = Rate(10)
+
+    @register_pipeline("wall_recording_inner", overwrite=True)
+    def inner():
+        with Pipeline() as child:
+            (Work(calls) @ CustomRate(20)).named("work")
+        return child
+
+    with Pipeline() as pipe:
+        (Work(calls) @ Rate(10)).named("initial")
+        if change == "rate subclass":
+            (Work(calls) @ CustomRate(20)).named("other")
+        elif change == "change hz":
+            (Work(calls) @ other_rate).named("other")
+        elif change == "composite leaf":
+            (build_pipeline_flow("wall_recording_inner") @ Rate(10)).named("group")
+
+    path = tmp_path / "live.recorded-run"
+    monkeypatch.setattr(stepper, "time", SimpleNamespace(time=iter([0., .1]).__next__))
+    try:
+        if change in ("rate subclass", "composite leaf"):
+            with pytest.raises(ValueError, match="flows at different rates need logical time"):
+                pipe.step(record=path)
+        else:
+            pipe.step(record=path)
+            assert len(calls) == (2 if change == "change hz" else 1)
+            calls.clear()
+            if change == "change hz":
+                other_rate.hz = 20
+            else:
+                with pipe:
+                    clock = Rate(20) if change == "add rate" else Trigger("values")
+                    (Work(calls) @ clock).named("added")
+            with pytest.raises(ValueError, match="flows at different rates need logical time"):
+                pipe.step()
+        assert calls == []
+    finally:
+        pipe.close_stepper()
+
+
+def test_wall_recording_keeps_equivalent_rates_after_standalone_addition(tmp_path, monkeypatch):
+    calls = []
+    with Pipeline() as pipe:
+        (Work(calls) @ Rate(10)).named("rate_int")
+        (Work(calls) @ Rate(10.0)).named("rate_float")
+    path = tmp_path / "single-rate.recorded-run"
+    monkeypatch.setattr(stepper, "time", SimpleNamespace(time=iter([0., .1]).__next__))
+    try:
+        assert set(pipe.step(record=path).executed) == {"rate_int", "rate_float"}
+        with pipe:
+            (Work(calls) @ Tick(10.0)).named("tick")
+        assert set(pipe.step().executed) == {"rate_int", "rate_float", "tick"}
+    finally:
+        pipe.close_stepper()
+    assert len(calls) == 5
+    assert Storage.open(path).times.tolist() == [0., .1]
+
+
+def test_blocking_wall_refusal_allows_logical_retry_to_same_path(tmp_path):
+    pytest.importorskip("mcap")
+    from retriever.rt.logging.config import LogConfig
+
+    calls = []
+    with Pipeline() as pipe:
+        (Work(calls) @ Rate(10)).named("slow")
+        (Work(calls) @ Rate(20)).named("fast")
+    path = tmp_path / "retry.recorded-run"
+    mirror = tmp_path / "retry.mcap"
+    config = RecordConfig(path, mirrors=(mirror,))
+    with pytest.raises(ValueError, match="flows at different rates need logical time"):
+        pipe.run(backend="in-process", blocking=True, record=config,
+                 log_config=LogConfig(log_dir=str(tmp_path / "logs")))
+    assert calls == []
+    assert not path.exists()
+    assert not mirror.exists()
+
+    pipe.run_logical(.11, record=config)
+    store = Storage.open(path)
+    assert store.times.tolist() == [0., .05, .1]
+    assert store["slow.fired"].tolist() == [True, False, True]
+    assert store["fast.fired"].tolist() == [True, True, True]
 
 
 @pytest.mark.parametrize("source", ["wall simulator", "logical driver"])
