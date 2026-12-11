@@ -8,9 +8,9 @@ under "Changed" or "Breaking changes".
 ### Added
 
 - Add `SimAdapter` and `SimFlow` for closed simulator loops using existing
-  Pipeline clocks and feedback edges. `StepProgram.schedule_mode` reports
-  the compiled schedule, and live schema bindings in `StepFlow` require
-  `schedule="tick"`.
+  Pipeline clocks and feedback edges. `SimFlow` checks the adapter interval
+  against the step clock. `StepProgram.schedule_mode` reports the compiled
+  schedule, and `StepFlow` detects exhausted finite memory schedules.
 - Record simulator and controller ticks as an Arrow recorded run with
   `RowRecorder` or Pipeline `record=`. `Pipeline.run_logical(..., stop=...)`
   can end the run after a result satisfies the stop condition.
@@ -65,6 +65,8 @@ under "Changed" or "Breaking changes".
   The combination `kept=...` and `hz=...` is offline-only.
 
 ### Changed
+
+- `RecordConfig.format` now chooses the primary artifact's format.
 
 - `EventStream.fold(initial, fn)` raises `ValueError` when sampling reaches a decreasing event timestamp. Earlier samples fold only the leading events with `ts <= t`. Unknown (missing) event sequences now raise `ValueError` (previously `TypeError`). During forward sampling of a growing log, `fold` calls `fn(acc, value)` exactly once per event. It records a `"fold"` stream expression that the NumPy backend of `step_program()` can compile. The six numeric reducers supported by the Torch backend use `fold`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`.
 

@@ -99,8 +99,10 @@ Notes for live loops:
 Put the simulator and controller in a strict Pipeline. Use `Latest()` to
 read the current sample and `Prev()` to apply a controller command from the
 next tick onward. The adapter can advance several physics substeps in one
-interval. Call the simulator's reset before the run. `SimFlow.reset()`
-clears its own sample history.
+interval. Set `Rate` to the reciprocal of the full adapter interval. Starting
+with its second scheduled step, `SimFlow` checks that the sample and
+scheduler times advance by the same amount. Call the simulator's reset before
+the run. `SimFlow.reset()` clears its own clock history.
 
 This example runs a 100 Hz plant and a 10 Hz controller. It saves one Arrow
 row per plant tick and compares both controller outputs on the ticks when the
@@ -135,9 +137,11 @@ class Box:
         self.force = dict(effects.writes)["force"]
 
 
-def command(sample, values):
+def command(sample, cmd):
+    if cmd is None:
+        return None
     return SimEffects(sample.epoch, sample.tick, sample.time, sample.tick + 1,
-                      (("force", values["force"]),))
+                      (("force", cmd.values["force"]),))
 
 
 def rules(binding):
@@ -177,14 +181,28 @@ with TemporaryDirectory() as directory:
 
 `SimFlow.check_inputs(program)` checks the first sample for required paths.
 Use `optional=(...)` for paths the adapter can omit. Missing optional paths
-are supplied as `None`. Compile live schema bindings with `schedule="tick"`
-so memory nodes advance on each controller firing.
+are supplied as `None`. The callback receives the previous simulator sample
+and the held `StepOutput`, or `None` before a command is available. Use
+`cmd.t` for the time the controller observed its input.
+
+Use `schedule="tick"` in live loops, including when calling `program.step`
+directly, so memory nodes advance with each controller step. With
+`schedule="own"`, `StepFlow` raises once a step goes past the last time of a
+finite memory schedule.
 
 The recording holds each controller output between firings. It also stores
 each flow's `.fired` flag, the base tick index in `run.tick`, the simulator
 epoch in `run.epoch`, and the current tick's applied writes in `effect.*`.
+The `time_s` column uses the sample from the current base tick when available.
+Between samples it advances with the scheduler, using the last sample's
+offset. Slashes in input paths and output names become dots. Bare input
+names are stored as `input.<name>`.
+
 For a manual loop, pass `record=path` on the first `pipe.step()` call and
-call `pipe.close_stepper()` to save the recording.
+call `pipe.close_stepper()` to save the recording. The destination must be a
+new path or an empty directory. Rows and events are buffered in memory until
+close and are lost if the process crashes. For long recordings, use
+`RowRecorder(..., keep_last_s=...)` to retain a trailing time window.
 
 ### Refused rows
 

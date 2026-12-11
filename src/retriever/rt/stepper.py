@@ -243,6 +243,7 @@ class StepResult:
     inputs: Dict[str, Any]
     outputs: Dict[str, Any]
     _flow_ids: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
+    _injected_nodes: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
 
 
 class PipelineStepper:
@@ -263,6 +264,7 @@ class PipelineStepper:
         self._delayed: list[_PreviousTickChannel] = []
         self._inputs: Dict[str, Dict[str, InMemoryChannel]] = {}
         self._sampled_inputs: dict[str, dict[str, _SampledInput]] = {}
+        self._pending_injections: dict[str, dict[str, tuple[float, Any]]] = {}
         self._outputs: Dict[str, Dict[str, List[InMemoryChannel]]] = {}
         self._adapters: Dict[str, Dict[str, Adapter]] = {}
 
@@ -299,6 +301,7 @@ class PipelineStepper:
 
     def reset_buffers(self) -> None:
         self._sampled_inputs.clear()
+        self._pending_injections.clear()
         seen: set[int] = set()
         for ch in self._channels.values():
             if id(ch) in seen:
@@ -445,6 +448,22 @@ class PipelineStepper:
             ts = time.time()
 
         self._inputs[node_id][logical_port].put_one(value, ts)
+        self._pending_injections.setdefault(node_id, {})[logical_port] = (ts, value)
+
+    def _sampled_injection(self, node_id: str, instance: Any, now: float) -> bool:
+        """Report an explicitly injected input sampled by this execution."""
+        pending = self._pending_injections.get(node_id)
+        if pending is None:
+            return False
+        sampled = False
+        for port, (timestamp, value) in tuple(pending.items()):
+            if timestamp <= now:
+                if value is not None and instance._get_signal(port) is value:
+                    sampled = True
+                del pending[port]
+        if not pending:
+            del self._pending_injections[node_id]
+        return sampled
 
     def inject_inputs(
         self,
@@ -576,6 +595,7 @@ class PipelineStepper:
 
         try:
             executed: List[str] = []
+            injected_nodes: list[str] = []
             inputs_snapshot: Dict[str, Any] = {}
             outputs_snapshot: Dict[str, Any] = {}
 
@@ -645,6 +665,8 @@ class PipelineStepper:
                 signal.publish(self._outputs[node_id])
 
                 executed.append(node_id)
+                if self._sampled_injection(node_id, inputs_snapshot[node_id], step_now):
+                    injected_nodes.append(node_id)
 
             return StepResult(
                 now=step_now,
@@ -652,6 +674,7 @@ class PipelineStepper:
                 inputs=inputs_snapshot,
                 outputs=outputs_snapshot,
                 _flow_ids=self._node_order,
+                _injected_nodes=tuple(injected_nodes),
             )
         finally:
             _CURRENT_HONOR_RATES.reset(rate_token)

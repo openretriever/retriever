@@ -264,6 +264,8 @@ from retriever.storage import (
     Column,
     ColumnMeta,
     EventTable,
+    RecordReceipt,
+    RowRecorder,
     Storage,
     column_to_numpy,
     numpy_to_column,
@@ -276,6 +278,9 @@ from retriever.storage import (
 
 - `Storage`: immutable columns sharing one sorted time axis (`Storage.open`, `from_numpy`, `from_pylists`, `from_arrow`, `save`, `share`, zero-copy views `select`, `rows`, `between`, plus `.behavior(name)` and `.events(name)`).
 - `Storage.from_records(records, *, time="time_s", sep=".", metadata=None, backend=None) -> Storage` reads an iterable of parsed row mappings. It flattens nested keys and delegates dtype inference and backend conversion to `from_pylists()`.
+- `RowRecorder(dir, *, time="time_s", keep_last_s=None, compression="zstd", metadata=None)` buffers mappings passed to `append(row)`. The `time` key must contain finite, nondecreasing times. `keep_last_s` retains a trailing time window in seconds and is recommended for long runs. `compression` sets the Arrow IPC codec, with `None` for uncompressed output. `metadata` adds string metadata to the row table. Use a new path or an empty directory for `dir`.
+- `RowRecorder.event(item)` attaches a payload to the most recent row. `close() -> RecordReceipt` saves `rows.arrow` and an `events.arrow` sidecar when events are present. The event columns are `row` (zero-based index of the retained row), `time`, and `item`. Buffered data is lost if the process crashes before close.
+- `RecordReceipt(path, rows, events)` reports the recording directory and persisted row and event counts.
 - `Column` / `ColumnMeta`: per-column view supporting sample-axis indexing (`col[..., :3]`), `.numpy()`, `.arrow()`, `.tolist()`, `.row_mask()`, `__dlpack__`, `.behavior()`, and `.events()`.
 - `EventTable`: lazy columnar `EventStream` backing `Storage.events(name)` with zero-copy `.between(t0, t1)`.
 - `open_arrow_trace(path, /, *, mmap=True, columns=None) -> ArrowTrace` opens a recording directory or `rows.arrow`. The result holds `rows: Storage` and `events: Storage | None`. `columns` selects row columns. When present, the event table keeps its full file order and its row indices refer to the original rows.

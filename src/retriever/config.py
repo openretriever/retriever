@@ -7,13 +7,18 @@ _UNSET = object()
 _SESSION_RECORDING_FORMATS = {"mcap", "rrd", "recorded-run"}
 
 
+def _is_recorded_run_target(path: Path) -> bool:
+    return not path.is_symlink() and (
+        not path.exists() or (path.is_dir() and next(path.iterdir(), None) is None))
+
+
 def _detect_session_recording_format(path: Path) -> Literal["mcap", "rrd", "recorded-run"] | None:
     suffix = path.suffix.lower()
     if suffix == ".mcap":
         return "mcap"
     if suffix == ".rrd":
         return "rrd"
-    if suffix == ".recorded-run" or (path.is_dir() and (path / "rows.arrow").is_file()):
+    if suffix == ".recorded-run" and _is_recorded_run_target(path):
         return "recorded-run"
     return None
 

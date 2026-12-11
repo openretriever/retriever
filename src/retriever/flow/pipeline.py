@@ -429,7 +429,8 @@ class Pipeline:
         `record` a path or RecordConfig to save a recording of the run.
 
         Returns:
-            List of `StepResult`, one per covering tick.
+            List of `StepResult`, one per covering tick up to and including
+            the tick where `stop(result)` is true.
         """
         import math
 

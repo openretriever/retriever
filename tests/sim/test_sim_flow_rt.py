@@ -9,7 +9,7 @@ from retriever.storage import Storage, open_arrow_trace
 
 
 class Box:
-    """One adapter interval runs two internal physics substeps."""
+    """One adapter interval runs four internal physics substeps."""
 
     def __init__(self):
         self.tick = 0
@@ -37,9 +37,9 @@ class Box:
     def advance(self):
         self.tick += 1
         self.calls.append(("advance", self.tick, self.force))
-        for _ in range(2):
-            self.v += self.force * .005
-            self.x += self.v * .005
+        for _ in range(4):
+            self.v += self.force * .0025
+            self.x += self.v * .0025
 
 
 def rules(sim):
@@ -51,21 +51,21 @@ def schema():
     return Binding.from_series([0.], {"body/r00/x": [0.], "body/r00/v": [0.]})
 
 
-def connect_box(skip_writes=()):
+def connect_box(skip_writes=(), *, plant_hz=100, act=None):
     from retriever.sim import SimEffects, SimFlow
 
     pipe = Pipeline("box", cycles="strict")
     box = Box()
 
-    def act(sample, cmd):
-        if sample.tick + 1 in skip_writes:
+    def apply_command(sample, cmd):
+        if cmd is None or sample.tick + 1 in skip_writes:
             return None
-        return SimEffects(sample.epoch, sample.tick, sample.time, sample.tick + 1, (("force", cmd["force"]),))
+        return SimEffects(sample.epoch, sample.tick, sample.time, sample.tick + 1, (("force", cmd.values["force"]),))
 
     program = step_program(rules(schema()), schedule="tick")
-    plant = SimFlow(box, act)
+    plant = SimFlow(box, apply_command if act is None else act)
     plant.check_inputs(program)
-    sim = (plant @ Rate(hz=100)).named("plant")
+    sim = (plant @ Rate(hz=plant_hz)).named("plant")
     control = (StepFlow(program) @ Rate(hz=10)).named("control")
     pipe.connect(sim, control, sync=Latest())
     pipe.connect(control, sim, sync=Prev())
@@ -86,6 +86,51 @@ def test_closed_loop_orders_ticks_holds_commands_and_stops_on_dwell():
             ("apply", tick), ("advance", tick, command), ("sample", tick)
         ]
     assert 0. < box.x < 1.
+
+
+@pytest.mark.parametrize("rate", [100, 50], ids=["matching", "mismatched"])
+def test_sim_flow_compares_adapter_and_scheduler_intervals(rate):
+    pipe, box = connect_box(plant_hz=rate)
+    try:
+        if rate == 100:
+            results = pipe.run_logical(.025)
+            assert [r.outputs["plant"].t for r in results] == [0., .01, .02]
+            assert box.tick == 2
+        else:
+            with pytest.raises(ValueError, match=r"sample interval 0\.01.*scheduler interval 0\.02"):
+                pipe.run_logical(.025)
+            assert box.tick == 1
+    finally:
+        pipe.close_stepper()
+
+
+def test_held_commands_keep_their_observation_times():
+    from retriever.sim import SimEffects
+
+    times = []
+
+    def act(sample, cmd):
+        assert isinstance(cmd, StepOutput)
+        times.append((sample.time, cmd.t))
+        return SimEffects(sample.epoch, sample.tick, sample.time, sample.tick + 1, (("force", cmd.values["force"]),))
+
+    pipe, _ = connect_box(act=act)
+    try:
+        pipe.run_logical(.13)
+    finally:
+        pipe.close_stepper()
+    assert times == [(tick / 100, .0 if tick < 10 else .1) for tick in range(12)]
+
+
+def test_act_can_handle_the_absence_of_a_command():
+    from retriever.sim import SimFlow
+
+    calls = []
+    plant = SimFlow(Box(), lambda sample, cmd: calls.append((sample.tick, cmd)))
+    plant.step(None)
+    plant.step(StepOutput(t=None, values=None))
+    plant.step(None)
+    assert calls == [(0, None), (1, None)]
 
 
 def test_sim_flow_reports_all_input_typos_and_fills_optional_paths():
@@ -124,18 +169,47 @@ def test_sim_flow_validates_sample_clock_and_its_reset_is_local(fault):
     assert box.tick == tick
 
 
-def test_own_schedule_guard_preserves_offline_replay():
-    program = step_program(rules(schema()))
+@pytest.mark.parametrize("kind", ["series-one", "series-two", "constructor", "storage"])
+def test_own_schedule_guard_detects_exhaustion_and_preserves_replay(kind):
+    times = [0., 1.] if kind == "series-two" else [0.]
+    series = {"body/box/x": [3.] * len(times)}
+    if kind == "constructor":
+        binding = Binding(times, series)
+    elif kind == "storage":
+        storage = Storage.from_pylists(times, {"body.box.x": series["body/box/x"]}, backend="python")
+        binding = Binding.from_storage(storage)
+    else:
+        binding = Binding.from_series(times, series)
+    prev = binding.body("box").x.prev(0.)
+    program = step_program(prev)
     assert program.schedule_mode == "own"
     with pytest.raises(AttributeError):
         program.schedule_mode = "tick"
+    flow = StepFlow(program)
+    rows = {next(iter(program.inputs)): 3.}
+    outputs = [flow.step(StepInput(t=t, columns=rows)).values for t in times]
     with pytest.raises(ValueError, match="compile with schedule='tick'"):
-        StepFlow(program).step(StepInput(t=0., columns={"body/r00/x": 0., "body/r00/v": 0.}))
-    _, replayed = program.replay([0.])
-    assert replayed == [{"force": 2., "ready": False}]
-    flow = StepFlow(step_program(rules(schema()), schedule="tick"))
-    assert flow.program.schedule_mode == "tick"
-    assert flow.step(StepInput(t=0., columns={"body/r00/x": 0., "body/r00/v": 0.})).values == replayed[0]
+        flow.step(StepInput(t=2., columns=rows))
+    assert program.replay(times)[1] == outputs == [0., *([3.] * (len(times) - 1))]
+    tick_flow = StepFlow(step_program(prev, schedule="tick"))
+    assert tick_flow.step(StepInput(t=2., columns=rows)).values == 0.
+
+
+def test_step_flow_accepts_a_one_row_binding_with_more_scheduled_times():
+    binding = Binding.from_series([0.], {"body/box/x": [0.]}, on=[0., 1., 2.])
+    flow = StepFlow(step_program(binding.body("box").x.prev(0.)))
+    assert [flow.step(StepInput(t=t, columns={"body/box/x": value})).values
+            for t, value in ((0., 3.), (1., 4.))] == [0., 3.]
+
+
+def test_step_flow_keeps_a_dynamic_schedule_open():
+    times = [0.]
+    x = Behavior.sampled([0.], [3.]).on(lambda: times)
+    flow = StepFlow(step_program(x.prev(0.), inputs={"x": x}))
+    assert flow.step(StepInput(t=0., columns={"x": 3.})).values == 0.
+    assert flow.step(StepInput(t=.5, columns={"x": 4.})).values == 0.
+    times.append(1.)
+    assert flow.step(StepInput(t=1., columns={"x": 5.})).values == 3.
 
 
 @pytest.mark.parametrize("runner", ["logical", "step", "sink"])
@@ -166,7 +240,7 @@ def test_recorded_run_round_trip_and_multirate_rules_replay(tmp_path, runner):
                 sink.write_step(result, i)
         finally:
             sink.close()
-    assert detect_recording_format(path) == "recorded-run"
+    assert detect_recording_format(path) is None
     trace = open_arrow_trace(path)
     store = Storage.open(path)
     assert trace.rows.names == store.names
@@ -218,3 +292,53 @@ def test_recorded_run_captures_injected_step_inputs(tmp_path):
     store = Storage.open(path)
     assert store.times.tolist() == [0.5]
     assert store["body.box.x"].tolist() == store["control.x"].tolist() == [1.25]
+
+
+def test_recorded_run_uses_fresh_sim_samples_between_faster_ticks(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.sim import SimFlow
+
+    class ReadBox(Flow[StepInput, StepOutput]):
+        def step(self, sample):
+            return StepOutput(t=sample.t, values=sample.columns["body/r00/x"])
+
+    pipe = Pipeline()
+    plant = (SimFlow(Box()) @ Rate(hz=100)).named("plant")
+    reader = (ReadBox() @ Rate(hz=200)).named("reader")
+    pipe.connect(plant, reader, sync=Latest())
+    path = tmp_path / "slow-plant.recorded-run"
+    try:
+        pipe.run_logical(1.025, start=1., record=path)
+    finally:
+        pipe.close_stepper()
+    store = Storage.open(path)
+    assert store.times.tolist() == pytest.approx([0., .005, .01, .015, .02])
+    assert store["plant.fired"].tolist() == [True, False, True, False, True]
+    assert store["body.r00.x"].tolist() == [0., None, 0., None, 0.]
+
+
+def test_recorded_run_normalizes_slashes_and_namespaces_bare_inputs(tmp_path):
+    pytest.importorskip("pyarrow")
+
+    class Control(Flow[StepInput, StepOutput]):
+        def step(self, sample):
+            return StepOutput(t=sample.t, values={"arm/force": sample.columns["x"]})
+
+    class Drain(Flow[StepOutput, None]):
+        def step(self, value):
+            return None
+
+    pipe = Pipeline()
+    control = (Control() @ Rate(hz=10)).named("control")
+    pipe.connect(control, Drain() @ Rate(hz=10), sync=Latest())
+    path = tmp_path / "names.recorded-run"
+    try:
+        pipe.inject_inputs({"control": {"t": .5, "columns": {"x": 1.25}}}, timestamp=0.)
+        pipe.step(now=0., record=path)
+        pipe.step(now=.1)
+    finally:
+        pipe.close_stepper()
+    store = Storage.open(path)
+    assert store["control.arm.force"].tolist() == [1.25, 1.25]
+    assert store["input.x"].tolist() == [1.25, None]
+    assert store.times.tolist() == [.5, .6]

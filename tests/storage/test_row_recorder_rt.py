@@ -46,3 +46,49 @@ def test_row_recorder_checks_order_and_can_close_empty(tmp_path):
             writer.append({"time_s": 0.})
         writer.append({"time_s": 1.})
     assert writer.close().rows == 2
+
+
+@pytest.mark.parametrize("existing", ["file", "nonempty"])
+def test_row_recorder_rejects_existing_destination_on_construction(tmp_path, existing):
+    from retriever.recording import detect_recording_format
+    from retriever.storage import RowRecorder
+
+    path = tmp_path / "run.recorded-run"
+    if existing == "file":
+        path.write_text("keep me")
+    else:
+        path.mkdir()
+        (path / "rows.arrow").write_text("keep me")
+    with pytest.raises(ValueError, match="new path or an empty directory"):
+        RowRecorder(path)
+    assert detect_recording_format(path) is None
+
+
+def test_row_recorder_rechecks_destination_before_publishing(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder
+
+    path = tmp_path / "run.recorded-run"
+    path.mkdir()
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0.})
+    marker = path / "rows.arrow"
+    marker.write_text("keep me")
+    with pytest.raises(ValueError, match="new path or an empty directory"):
+        writer.close()
+    assert marker.read_text() == "keep me"
+    marker.unlink()
+    assert writer.close().rows == 1
+
+
+@pytest.mark.parametrize(("latest", "boundary"), [(.4, .3), (1000.4, 1000.3 - 5e-10)])
+def test_row_recorder_keeps_rows_on_the_trailing_window_boundary(tmp_path, latest, boundary):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, Storage
+
+    path = tmp_path / "run"
+    with RowRecorder(path, keep_last_s=.1) as writer:
+        writer.append({"time_s": boundary - 2e-9})
+        writer.append({"time_s": boundary})
+        writer.append({"time_s": latest})
+    assert Storage.open(path).times.tolist() == [boundary, latest]

@@ -1,4 +1,4 @@
-"""Incrementally collect rows and publish a recorded-run Arrow directory."""
+"""Buffer rows and publish a recorded-run Arrow directory on close."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
 from retriever._internal.optional import arrow_module, np_module
+from retriever.config import _is_recorded_run_target
 from retriever.storage._arrow import numpy_to_column
 from retriever.storage._core import ROWS_FILE, Storage
 from retriever.storage._format import RECORDED_EVENTS_FORMAT, recorded_run_metadata
@@ -38,11 +39,12 @@ def _snapshot(value: Any) -> Any:
 
 
 class RowRecorder:
-    """Collect rows incrementally and write Arrow on close.
+    """Buffer rows in memory and write Arrow on close.
 
-    Events attach to the most recent row and retain insertion order. A trailing
-    window keeps rows at or after the latest time minus ``keep_last_s``, along with
-    their events. The destination may be new or an empty directory.
+    Buffered rows and events are lost if the process crashes before ``close()``.
+    Use ``keep_last_s`` to bound the time window retained in memory for long runs.
+    Events attach to the most recent row and retain insertion order. The
+    destination may be a new path or an empty directory.
     """
 
     def __init__(self, dir: str | Path, *, time: str = "time_s", keep_last_s: float | None = None,
@@ -50,6 +52,7 @@ class RowRecorder:
         if keep_last_s is not None and (not math.isfinite(keep_last_s) or keep_last_s < 0.):
             raise ValueError("RowRecorder: keep_last_s must be finite and nonnegative")
         self._path = Path(dir)
+        self._check_destination()
         self._time = time
         self._keep_last_s = keep_last_s
         self._compression = compression
@@ -68,6 +71,10 @@ class RowRecorder:
         if self._receipt is not None:
             raise ValueError("RowRecorder: recording is closed")
 
+    def _check_destination(self) -> None:
+        if not _is_recorded_run_target(self._path):
+            raise ValueError(f"RowRecorder: destination must be a new path or an empty directory: {self._path}")
+
     def append(self, row: Mapping[str, Any]) -> None:
         """Append a row with a finite, nondecreasing time."""
         self._require_open()
@@ -83,8 +90,8 @@ class RowRecorder:
         sample[self._time] = t
         self._rows.append((sample, []))
         if self._keep_last_s is not None:
-            cutoff = t - self._keep_last_s
-            while self._rows[0][0][self._time] < cutoff:
+            window = self._keep_last_s + 1e-12 * max(1., abs(t))
+            while t - self._rows[0][0][self._time] > window:
                 self._rows.popleft()
 
     def event(self, item: Any) -> None:
@@ -125,7 +132,12 @@ class RowRecorder:
                 events = pa.Table.from_arrays([indices, times, values], schema=schema)
                 sidecar = Storage.from_arrow(events, backend="arrow")
                 sidecar.save(staging / "events.arrow", compression=self._compression)
-            staging.rename(self._path)
+            self._check_destination()
+            try:
+                staging.rename(self._path)
+            except OSError:
+                self._check_destination()
+                raise
         self._rows.clear()
         self._receipt = RecordReceipt(self._path, len(rows), len(items))
         return self._receipt

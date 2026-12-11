@@ -41,6 +41,7 @@ _RRD_REPLAY_ROOT = "retriever_recording"
 
 
 def detect_recording_format(path: str | Path) -> Optional[RecordingFormat]:
+    """Infer the format for a recording target from its path."""
     return _detect_session_recording_format(Path(path))
 
 
@@ -163,11 +164,13 @@ class _RecordedRunSink:
             row[path] = value
 
         sample_time = None
-        samples = [output for output in result.outputs.values() if isinstance(output, StepInput)]
+        samples = [output for name, output in result.outputs.items()
+                   if name in executed and isinstance(output, StepInput)]
         if not samples:
             # A controller may get its row directly through Pipeline.inject_inputs().
+            injected = (result.inputs[node] for node in getattr(result, "_injected_nodes", ()))
             inputs = (getattr(value, "StepInput", None) if isinstance(value, IOView) else value
-                      for value in result.inputs.values())
+                      for value in injected)
             samples = list({id(value.columns): value for value in inputs
                             if isinstance(value, StepInput) and value.columns is not None}.values())
         for sample in samples:
@@ -196,7 +199,8 @@ class _RecordedRunSink:
                 else:
                     named = (("value", values),)
                 for name, value in named:
-                    held[f"{flow}.{name}"] = _recorded_run_value(value)
+                    path = str(name).replace("/", ".")
+                    held[f"{flow}.{path}"] = _recorded_run_value(value)
 
         if sample_time is not None:
             self._time_offset = sample_time - result.now
