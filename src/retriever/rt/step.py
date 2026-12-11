@@ -59,6 +59,20 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _DEFAULT_LATEST = Latest()
+_tracer = None
+
+
+def _runtime_tracer():
+    """Resolve the optional tracer once, on the first transform."""
+    global _tracer
+    if _tracer is None:
+        try:
+            from opentelemetry import trace  # type: ignore
+
+            _tracer = trace.get_tracer("retriever.runtime")
+        except Exception:
+            _tracer = False
+    return _tracer if _tracer is not False else None
 
 
 # =============================================================================
@@ -369,12 +383,9 @@ class IOStep:
             Self for chaining
         """
         if fn is not None:
-            tracer_cm = nullcontext()
+            tracer = _runtime_tracer()
             try:
-                from opentelemetry import trace  # type: ignore
-
-                tracer = trace.get_tracer("retriever.runtime")
-                tracer_cm = tracer.start_as_current_span("transform")
+                tracer_cm = nullcontext() if tracer is None else tracer.start_as_current_span("transform")
             except Exception:
                 tracer_cm = nullcontext()
 

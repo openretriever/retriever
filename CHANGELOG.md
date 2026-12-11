@@ -59,6 +59,7 @@ under "Changed" or "Breaking changes".
   no event is visible. It raises `FlowError` when the newest visible event
   falls outside the tolerance.
 - `Window` still defaults to `agg="last"` and falls back to the newest visible value when no event is in its window. In-process reset now clears adapter state along with the buffers.
+- Runtime transforms cache the optional tracing provider lookup.
 
 ### Breaking
 
