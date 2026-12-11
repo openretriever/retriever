@@ -7,6 +7,10 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
+- Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for
+  updating selected observers on refused rows. `StepInputError` reports every
+  missing required key and can be caught as either `KeyError` or `ValueError`.
+
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:
