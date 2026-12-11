@@ -1,4 +1,6 @@
 import pickle
+from array import array
+from collections import deque
 
 import numpy as np
 import pytest
@@ -7,6 +9,113 @@ from retriever import Behavior
 from retriever.flow import StepFlow, StepInput
 from retriever.rt import step
 from retriever.rt.step import Masked, StepInputError, step_program
+
+
+@pytest.mark.parametrize("op", ["running_max", "running_min"])
+def test_strict_running_extrema_keep_uint64_on_batch_feedback(op):
+    x = Behavior.sampled([0.0], np.array([0], dtype=np.uint64))
+    program = step_program(getattr(x, op)(), {"x": x}, schedule="tick", strict_inputs=True)
+    top = 2**64 - 1
+    single = program.init()
+    batch = None
+    for t in (0.0, 1.0):
+        single, expected = program.step(single, t, {"x": top})
+        batch, out = program.step_batch(batch, t, {"x": [1, top]}, row_ids=[0, 1])
+    _, out = program.step_batch(batch, 2.0, {"x": out}, row_ids=[0, 1])
+    assert out.data.dtype == np.uint64
+    assert out.data.tolist() == [1, expected] == [1, top]
+    assert out.known.tolist() == [True, True]
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(("container", "reason"), [
+    ("masked-row", "nested masked arrays are not supported; pass one masked array or Masked"),
+    ("deque", "unsupported container deque; pass a list, tuple or array"),
+    ("generator", "unsupported container generator; pass a list, tuple or array"),
+    ("set", "unsupported container set; pass a list, tuple or array"),
+])
+def test_strict_rejects_unsupported_containers(batched, container, reason):
+    x = Behavior.sampled([0.0], [[0.0, 0.0]])
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    if container == "masked-row":
+        value = [np.ma.array([1.5, 99.0], mask=[False, True])]
+        if not batched:
+            x = Behavior.sampled([0.0], [[[0.0, 0.0]]])
+            program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    else:
+        make = {"deque": deque, "generator": lambda values: (v for v in values), "set": set}[container]
+        value = make([2**53 + 1, 1.0])
+        if batched:
+            value = [value] if container == "set" else make([value])
+    with pytest.raises(step.StepInputTypeError) as error:
+        if batched:
+            program.step_batch(None, 0.0, {"x": value}, row_ids=[0])
+        else:
+            program.step(program.init(), 0.0, {"x": value})
+    assert error.value.invalid == {"x": reason}
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("buffer", ["array", "memoryview"])
+def test_strict_masked_numeric_buffers(batched, buffer):
+    shape = (2,) if buffer == "memoryview" or not batched else ()
+    x = Behavior(lambda _: None, dtype=np.float64, shape=shape)
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    if buffer == "array":
+        data = array("d", [1.0, 99.0])
+    else:
+        data = memoryview(np.array([[1.0, 99.0]] if batched else [1.0, 99.0]))
+    value = Masked(data, [True, False])
+    if batched:
+        _, out = program.step_batch(None, 0.0, {"x": value}, row_ids=[0] if shape else [0, 1])
+        payload, known = out.data, out.known
+    else:
+        _, out = program.step(program.init(), 0.0, {"x": value})
+        payload, known = out.data, ~out.mask
+    np.testing.assert_array_equal(payload.ravel(), [1.0, 0.0])
+    np.testing.assert_array_equal(known.ravel(), [True, False])
+
+
+def test_strict_object_leaf_retains_default_masked_payload_and_arithmetic():
+    x = Behavior(lambda _: None, dtype=object, shape=(2,))
+    for strict in (False, True):
+        program = step_program({"leaf": x, "sum": x + 1}, {"x": x}, schedule="tick", strict_inputs=strict)
+        data = np.array([1, 999], dtype=object)
+        _, single = program.step(program.init(), 0.0, {"x": Masked(data, [True, False])})
+        _, batch = program.step_batch(None, 0.0, {"x": Masked(data[None], [True, False])}, row_ids=[0])
+        for name, values in (("leaf", [1, 999]), ("sum", [2, 1000])):
+            assert single[name].data.dtype == batch[name].data.dtype == object
+            assert single[name].data.tolist() == values
+            assert batch[name].data.tolist() == [values]
+            assert single[name].mask.tolist() == [False, True]
+            assert batch[name].known.tolist() == [[True, False]]
+
+
+def test_strict_batch_preserves_agreed_non_native_dtype():
+    dtype = np.dtype(">i2")
+    x = Behavior(lambda _: None, dtype=dtype, shape=(2,))
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    value = np.array([3, 2], dtype=dtype)
+    _, single = program.step(program.init(), 0.0, {"x": value})
+    state, batch = program.step_batch(None, 0.0, {"x": value[None]}, row_ids=[0])
+    _, feedback = program.step_batch(state, 1.0, {"x": batch}, row_ids=[0])
+    assert single.dtype == batch.data.dtype == feedback.data.dtype == dtype
+    assert feedback.data.tobytes() == value.tobytes()
+
+
+@pytest.mark.parametrize("small", [1, -1])
+def test_strict_batch_checks_declared_dtype_before_promoting_mixed_rows(small):
+    x = Behavior.sampled([0.0], [False])
+    top = 2**64 - 1
+    output = x.apply(lambda high: top if high else small, dtype=np.uint64, shape=())
+    program = step_program(output, {"x": x}, schedule="tick", strict_inputs=True)
+    _, batch = program.step_batch(None, 0.0, {"x": [False, True]}, row_ids=[0, 1])
+    if small >= 0:
+        assert batch.data.dtype == np.uint64
+        assert batch.data.tolist() == [small, top]
+    else:
+        assert batch.data.dtype == np.float64
+        assert batch.data[0] == small
 
 
 def _program(*, remember=False, **options):

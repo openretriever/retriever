@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
+from numbers import Number
 from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
@@ -22,6 +24,7 @@ _SEQUENCES = (list, tuple, range)
 _NONFINITE = "expected finite values, got NaN or infinity"
 _NOT_RECTANGULAR = "expected a rectangular sample with a numeric dtype"
 _STRUCTURED = "structured dtypes are not supported"
+_NESTED_MASK = "nested masked arrays are not supported; pass one masked array or Masked"
 
 
 def checks_dtype(dtype: Any) -> bool:
@@ -133,9 +136,19 @@ def _cast_array(data: Any, dtype: Any, allowed: str, expected: str, np: Any) -> 
 
 def _sequence_shape(value: Any, expected: tuple[int, ...] | None, np: Any) -> tuple[int, ...]:
     """Read only container structure, including empty axes described by the leaf."""
+    if isinstance(value, np.ma.MaskedArray):
+        raise ValueError(_NESTED_MASK)
     if isinstance(value, np.ndarray):
+        if _structured(value):
+            raise ValueError(_STRUCTURED)
         return value.shape
     if not isinstance(value, _SEQUENCES):
+        if _is_container(value, np):
+            try:
+                buffer = memoryview(value)
+            except TypeError:
+                raise ValueError(_unsupported_container(value)) from None
+            return np.asarray(buffer).shape
         return ()
     if not len(value):
         return (0, *(expected[1:] if expected and expected[0] == 0 else ()))
@@ -146,6 +159,15 @@ def _sequence_shape(value: Any, expected: tuple[int, ...] | None, np: Any) -> tu
     return (len(value), *child)
 
 
+def _unsupported_container(value: Any) -> str:
+    return f"unsupported container {type(value).__name__}; pass a list, tuple or array"
+
+
+def _is_container(value: Any, np: Any) -> bool:
+    return not isinstance(value, (str, bytes, np.generic)) and (
+        isinstance(value, Iterable) or hasattr(type(value), "__getitem__"))
+
+
 def _sequence_elements(value: Any, np: Any, index: tuple[int, ...] = ()) -> Any:
     if isinstance(value, np.ndarray):
         for tail, element in np.ndenumerate(np.asarray(value)):
@@ -153,6 +175,8 @@ def _sequence_elements(value: Any, np: Any, index: tuple[int, ...] = ()) -> Any:
     elif isinstance(value, _SEQUENCES):
         for i, part in enumerate(value):
             yield from _sequence_elements(part, np, (*index, i))
+    elif _is_container(value, np):
+        yield from _sequence_elements(np.asarray(memoryview(value)), np, index)
     else:
         yield index, value
 
@@ -186,30 +210,32 @@ def _admit_tensor(data: Any, known: Any, dtype: Any, allowed: str, expected: str
         return Masked(tensor._fold_where(known, data, torch.zeros_like(data)), known), None
 
     kind = tensor.input_kind(data)
-    if known is not None and not bool(known.any()):
-        return Masked(torch.zeros_like(data, dtype=target), known), None
+    all_unknown = known is not None and not bool(known.any())
     if kind not in allowed:
+        if all_unknown:
+            return Masked(torch.zeros_like(data, dtype=target), known), None
         return data, _type_error(data, expected)
 
     # Use the same exact checks for cross-dtype casts, including unsigned tensor
     # types whose indexing and reduction support varies across Torch versions.
-    host = data.detach().cpu()
-    if data.dtype == torch.bfloat16:
-        host = host.float()
-    try:
-        source = host.numpy()
-    except TypeError:
-        return data, _type_error(data, expected)
-    mask = None if known is None else known.detach().cpu().numpy()
-    cast, reason = _cast_array(source if mask is None else source[mask], dtype, allowed, expected, np)
-    if reason is not None:
-        return data, reason
-    if mask is not None:
-        clean = np.zeros(source.shape, dtype=dtype)
-        clean[mask] = cast
-        cast = clean
-    result = tensor.as_tensor(cast.astype(dtype.newbyteorder("="), copy=False), data.device)
-    return (result if known is None else Masked(result, known)), None
+    if not all_unknown:
+        host = data.detach().to(device="cpu", copy=True)
+        if data.dtype == torch.bfloat16:
+            host = host.float()
+        try:
+            source = host.numpy()
+        except TypeError:
+            return data, _type_error(data, expected)
+        mask = None if known is None else known.detach().cpu().numpy()
+        _, reason = _cast_array(source if mask is None else source[mask], dtype, allowed, expected, np)
+        if reason is not None:
+            return data, reason
+    result = data.to(target)
+    if known is None:
+        return result, None
+    # Floating tensors can use where directly and keep the cast's autograd history.
+    where = torch.where if result.is_floating_point() else tensor._fold_where
+    return Masked(where(known, result, torch.zeros_like(result)), known), None
 
 
 def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
@@ -223,7 +249,6 @@ def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
         if math.isfinite(value):
             return np.asarray(value, dtype=dtype), None
         return value, _NONFINITE
-
     original = value
     known = None
     masked = isinstance(value, (Masked, np.ma.MaskedArray))
@@ -231,33 +256,42 @@ def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
         value, known = value
         if batch_size is None and is_missing_mask(known, torch):
             return None, None
-    elif masked:
+    if not checks_dtype(dtype):
+        return original, None
+    if isinstance(original, np.ma.MaskedArray):
         value, mask = np.ma.getdata(value), np.ma.getmaskarray(value)
         if _structured(mask):
             return original, _STRUCTURED
         known = ~mask
-    if _structured(value) or _structured(known) or getattr(dtype, "fields", None) is not None:
+    if _structured(value) or _structured(known):
         return original, _STRUCTURED
-    if not checks_dtype(dtype):
-        return original, None
 
     allowed, expected = _INPUT_KINDS[dtype.kind]
     on_tensor = torch is not None and isinstance(value, torch.Tensor)
-    sequence = isinstance(value, _SEQUENCES)
-    elements = sequence or (masked and not (on_tensor or isinstance(value, np.ndarray)))
+    elements = False
     try:
-        if elements:
+        if isinstance(value, _SEQUENCES):
             expected_shape = shape
             if batch_size is not None and shape is not None:
                 expected_shape = (batch_size, *shape)
-            actual = _sequence_shape(value, expected_shape, np)
-            data = value
+            try:
+                actual = _sequence_shape(value, expected_shape, np)
+            except ValueError as exc:
+                return original, str(exc)
+            data, elements = value, True
         elif on_tensor or type(value) is np.ndarray:
             data, actual = value, tuple(value.shape)
-        elif isinstance(value, (bool, int, float, np.generic, str)):
+        elif isinstance(value, (Number, np.generic, str, bytes)):
             data, actual, elements = value, (), True
-        else:
+        elif isinstance(value, np.ndarray):
             data = np.asarray(value)
+            actual = data.shape
+        else:
+            try:
+                buffer = memoryview(value)
+            except TypeError:
+                return original, _unsupported_container(value)
+            data = np.asarray(buffer)
             actual = data.shape
     except (TypeError, ValueError, OverflowError):
         return original, _NOT_RECTANGULAR

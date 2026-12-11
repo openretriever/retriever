@@ -973,7 +973,8 @@ class StepProgram:
             samples = [row[record.slot] for row in rows]
             dtype = self._nodes[record.node].stream.dtype
             slots.append(_numpy._batch_first_ticks(samples, dtype))
-        out = [_numpy._batch_output([row[i] for row in outputs], self._nodes[index].stream)
+        out = [_numpy._batch_output([row[i] for row in outputs], self._nodes[index].stream,
+                                    strict=self._strict_inputs)
                for i, index in enumerate(self._out_index)]
         return BatchState(StepState(t, tuple(slots)), ids), self._format_outputs(out)
 
@@ -1269,6 +1270,8 @@ class StepProgram:
                     v = tensor.ingest(slot[1], device)
             elif op == "scan" and refusing:
                 v, slots[node.slot] = _numpy._k_scan(node, t, args, slots[node.slot], fire, copy_acc=True)
+            elif self._strict_inputs and op in ("running_max", "running_min"):
+                v, slots[node.slot] = _numpy._k_running(node, t, args, slots[node.slot], fire, strict=True)
             else:
                 v, slots[node.slot] = _numpy._FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
             values[i] = v

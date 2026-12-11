@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 from retriever._internal import sample_values as _samples
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
+from retriever.rt._step._inputs import _INPUT_KINDS, _cast_array, _cast_scalar, checks_dtype
 from retriever.rt._step._types import Masked
 
 if TYPE_CHECKING:
@@ -587,22 +588,63 @@ def _batch_first_ticks(rows: list[tuple], dtype: Any) -> tuple:
     return unknown, known, first_false
 
 
-def _batch_output(rows: list[_V], stream: Any) -> Masked:
+def _exact_output_data(row: _V, dtype: Any) -> Any:
+    """Cast known output values to the declared dtype if the cast is exact."""
+    if row.d.dtype == dtype:
+        return row.d
+    np = _np()
+    allowed, expected = _INPUT_KINDS[dtype.kind]
+    known = row.d[row.k]
+    if known.dtype.kind == "O":
+        cast = np.empty(known.shape, dtype=dtype)
+        for i, value in enumerate(known):
+            value, reason = _cast_scalar(value, dtype, allowed, expected, np)
+            if reason is not None:
+                return None
+            cast[i] = value
+    elif known.size:
+        if dtype.kind in "iu" and known.dtype.kind == "f":
+            if not np.equal(known, np.trunc(known)).all():
+                return None
+            allowed += "f"
+        cast, reason = _cast_array(known, dtype, allowed, expected, np)
+        if reason is not None:
+            return None
+    else:
+        cast = known
+    data = np.zeros(row.d.shape, dtype=dtype)
+    data[row.k] = cast
+    return data
+
+
+def _batch_output(rows: list[_V], stream: Any, *, strict: bool = False) -> Masked:
     np = _np()
     rows = [_compact(row) for row in rows]
     present = next((row for row in rows if row.p), None)
     shape = (stream.shape or ()) if present is None else present.d.shape
     if any(row.p and row.d.shape != shape for row in rows):
         raise ValueError("step_batch: each output needs the same sample shape across rows")
+    prepared = None
     if present is None:
         dtype = stream.dtype
     else:
-        dtype = np.result_type(*(row.d.dtype for row in rows if row.p))
+        dtypes = [row.d.dtype for row in rows if row.p]
+        dtype = None
+        if strict:
+            if all(d == present.d.dtype for d in dtypes):
+                dtype = present.d.dtype
+            declared = stream.dtype
+            if checks_dtype(declared) and dtype != declared:
+                candidates = [_exact_output_data(row, declared) for row in rows if row.p]
+                if all(value is not None for value in candidates):
+                    dtype, prepared = declared, iter(candidates)
+        if dtype is None:
+            dtype = np.result_type(*dtypes)
     data = np.zeros((len(rows), *shape), dtype=dtype)
     known = np.zeros(data.shape, dtype=bool)
     for i, row in enumerate(rows):
         if row.p:
-            data[i], known[i] = row.d, row.k
+            data[i], known[i] = row.d if prepared is None else next(prepared), row.k
     return Masked(data, known)
 
 
@@ -761,7 +803,8 @@ def _k_last_when(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -
     return held, held
 
 
-def _k_running(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tuple[_V, Any]:
+def _k_running(node: _Node, t: float, args: List[_V], slot: Any, fire: bool, *,
+               strict: bool = False) -> Tuple[_V, Any]:
     acc = _missing() if slot is _START else slot
     if not fire:
         return acc, slot
@@ -771,23 +814,27 @@ def _k_running(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> 
         return acc, acc
     if not acc.p:
         acc = _copy(v)
-        return acc, acc
-    a, b = _scalar_operand(v), _scalar_operand(acc)
-    kind = "max" if node.op == "running_max" else "min"
-    if _bv._int_pair(a, b):
-        r = np.asarray(int(max(a, b)) if kind == "max" else int(min(a, b)))
-        acc = _V(r, np.asarray(True), True)
-        return acc, acc
-    fn = np.maximum if kind == "max" else np.minimum
-    dv = _bv._weak_as(a, np.asarray(v.d), np.asarray(acc.d))
-    da = _bv._weak_as(b, np.asarray(acc.d), np.asarray(v.d))
-    kv, ka = v.k, acc.k
-    new = np.asarray(np.where(kv & ka, fn(dv, da), np.where(kv, dv, da)))
-    known = np.asarray(kv | ka)
-    if new.ndim == 0:
-        acc = _V(new, known, bool(known)) if bool(known) else _missing()
     else:
-        acc = _V(new, np.broadcast_to(known, new.shape).copy(), True)
+        a, b = _scalar_operand(v), _scalar_operand(acc)
+        kind = "max" if node.op == "running_max" else "min"
+        if _bv._int_pair(a, b):
+            r = np.asarray(int(max(a, b)) if kind == "max" else int(min(a, b)))
+            acc = _V(r, np.asarray(True), True)
+        else:
+            fn = np.maximum if kind == "max" else np.minimum
+            dv = _bv._weak_as(a, np.asarray(v.d), np.asarray(acc.d))
+            da = _bv._weak_as(b, np.asarray(acc.d), np.asarray(v.d))
+            kv, ka = v.k, acc.k
+            new = np.asarray(np.where(kv & ka, fn(dv, da), np.where(kv, dv, da)))
+            known = np.asarray(kv | ka)
+            if new.ndim == 0:
+                acc = _V(new, known, bool(known)) if bool(known) else _missing()
+            else:
+                acc = _V(new, np.broadcast_to(known, new.shape).copy(), True)
+    if strict and acc.p and checks_dtype(node.stream.dtype):
+        cast = _exact_output_data(acc, node.stream.dtype)
+        if cast is not None:
+            acc.d = cast
     return acc, acc
 
 
