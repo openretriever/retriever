@@ -140,6 +140,105 @@ def test_logged_fold_dependency_only_reduces_new_events_on_refusal():
     assert calls == len(ticks)
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_refuse_advances_clock_read_by_stateless_observer(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    x = Behavior.sampled([0.], [0.])
+    clock = Behavior.time().on(x).prev(-1.)
+    observer = x.prev(0.).default(0.) + clock
+    prog = step_program(observer, {"x": x}, schedule="tick", backend=backend,
+                        refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 0., {"x": 0.})
+    ordinary, _ = prog.step(state, 1., {"x": None})
+    refused = prog.refuse(state, 1., {"x": None})
+    slot = prog._nodes[prog._ids[id(clock)]].slot
+    assert refused.slots[slot] is not state.slots[slot]
+    for incoming in (ordinary, refused):
+        _, out = prog.step(incoming, 2., {"x": 7.})
+        assert _scalar(out) == 1.
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_same_time_retry_reuses_positional_delay_output(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    x = Behavior.sampled([0.], [False])
+    clock = (Behavior.time().on(x) >= 1.).prev(False)
+    observer = (x.default(False) & ~clock).latch()
+    prog = step_program(dict(clock=clock, observer=observer), {"x": x}, schedule="tick",
+                        backend=backend, refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 0., {"x": False})
+    refused = prog.refuse(state, 1., {"x": None})
+    for incoming in (state, refused):
+        _, out = prog.step(incoming, 1., {"x": True})
+        assert {name: _scalar(value) for name, value in out.items()} == {
+            "clock": False, "observer": True,
+        }
+
+
+@pytest.mark.parametrize("kind", ["scan", "elapsed", "log"])
+def test_same_time_retry_keeps_inputless_memory_slot(kind):
+    calls = []
+
+    def add(acc, value):
+        calls.append(value)
+        return acc + value
+
+    x = Behavior.sampled([0.], [0.])
+    time = Behavior.time().on(x)
+    if kind == "scan":
+        memory = time.scan(0, lambda acc, t, dt, value: add(acc, 1))
+    elif kind == "elapsed":
+        memory = (time >= 0.).accumulated_when()
+    else:
+        memory = event_stream([(1., 1)]).fold(0, add)
+    observer = (x.default(0.) + memory.on(x)).prev(0.)
+    prog = step_program(dict(memory=memory, observer=observer), {"x": x}, schedule="tick",
+                        refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 0., {"x": 0.})
+    _, expected = prog.step(state, 1., {"x": 7.})
+    refused = prog.refuse(state, 1., {"x": None})
+    calls_before_retry = len(calls)
+    admitted, out = prog.step(refused, 1., {"x": 7.})
+    assert len(calls) == calls_before_retry
+    assert out["memory"] == out["observer"] == expected["memory"]
+    slot = prog._nodes[prog._ids[id(memory)]].slot
+    assert admitted.slots[slot] is refused.slots[slot]
+    assert len(admitted.slots) == prog._n_slots
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_inputless_observer_memory_matches_single_tick_history(seed):
+    rng = Random(seed)
+    x = Behavior.sampled([0.], [0.])
+    time = Behavior.time().on(x)
+    memory = dict(
+        previous=time.prev(-1.),
+        count=time.scan(0, lambda acc, t, dt, v: acc + 1),
+        elapsed=(time >= 3.).accumulated_when(),
+        log=event_stream([(i, rng.randint(1, 5)) for i in range(1, 100)]).fold(0, operator.add).on(x),
+    )
+    observer = x.prev(0.).default(0.) + sum(memory.values())
+    prog = step_program(dict(observer=observer, **memory), {"x": x}, schedule="tick",
+                        refusal_observers=[observer])
+    ordinary = refused = prog.init()
+    t = 0.
+    for _ in range(60):
+        t += rng.choice((.25, .5, 1.))
+        action = rng.choice(("admit", "refuse", "retry"))
+        if action != "admit":
+            refused = prog.refuse(refused, t, {"x": None})
+        row = {"x": None if action == "refuse" else rng.randint(-5, 5)}
+        ordinary, expected = prog.step(ordinary, t, row)
+        admitted, out = prog.step(refused, t, row)
+        assert {name: out[name] for name in memory} == {name: expected[name] for name in memory}, (
+            f"seed={seed}, t={t}, action={action}"
+        )
+        if action != "refuse":
+            refused = admitted
+
+
 @pytest.mark.parametrize("seed", range(8))
 def test_refused_missing_rows_match_ordinary_observer_steps(seed):
     rng = Random(seed)

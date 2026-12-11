@@ -299,7 +299,7 @@ class StepProgram:
             if name not in self._input_nodes:
                 self._input_nodes[name] = -1            # declared but not used by any output
         self._required_inputs = tuple(name for name, index in self._input_nodes.items() if index >= 0)
-        self._refusal_needed = self._compile_refusal_dependencies(observer_roots)
+        self._refusal_needed, self._refusal_inputless = self._compile_refusal_dependencies(observer_roots)
         self._refusal_inputs = tuple(name for name in self._required_inputs
                                      if self._input_nodes[name] in self._refusal_needed)
         self._n_slots = sum(1 for n in self._nodes if n.slot is not None)
@@ -310,32 +310,36 @@ class StepProgram:
 
     # compile --------------------------------------------------------------------------------
 
-    def _compile_refusal_dependencies(self, roots: list[int]) -> set[int]:
-        """Find the dependency closure of input-backed observer memory."""
+    def _compile_refusal_dependencies(self, roots: list[int]) -> tuple[set[int], list[int]]:
+        """Find the declared observers' dependencies and their input-less memory nodes."""
+        if not roots:
+            return set(), []
+        deps = [
+            tuple(self._ids[id(s)] for s in self._deps(node.stream, node.path))
+            for node in self._nodes
+        ]
+        reads_input: list[bool] = []
+        for node in self._nodes:
+            reads_input.append(node.op == "input" or any(reads_input[i] for i in deps[node.index]))
+
         def subgraph(todo: list[int]) -> set[int]:
             seen: set[int] = set()
             while todo:
                 index = todo.pop()
                 if index not in seen:
                     seen.add(index)
-                    node = self._nodes[index]
-                    todo.extend(self._ids[id(s)] for s in self._deps(node.stream, node.path))
+                    todo.extend(deps[index])
             return seen
 
-        nodes: set[int] = set()
-        needed: set[int] = set()
+        memory: set[int] = set()
         for ordinal, root in enumerate(roots):
-            reachable = subgraph([root])
-            for index in reachable:
-                if self._nodes[index].slot is not None and index not in nodes:
-                    dependencies = subgraph([index])
-                    if any(self._nodes[i].op == "input" for i in dependencies):
-                        nodes.add(index)
-                        needed.update(dependencies)
-            if reachable.isdisjoint(nodes):
+            observed = {i for i in subgraph([root]) if self._nodes[i].slot is not None}
+            if not any(reads_input[i] for i in observed):
                 raise StepCompileError(
                     f"step_program: refusal_observers[{ordinal}] needs a memory node with an input leaf")
-        return needed
+            memory.update(observed)
+        inputless = [i for i in sorted(memory) if not reads_input[i]]
+        return subgraph(list(memory)), inputless
 
     def _compile_first_records(self, select: bool | Collection[str]) -> dict[str, _FirstRecord]:
         deps = [
@@ -849,13 +853,14 @@ class StepProgram:
         """Observe a refused row without publishing outputs or moving the admitted clock.
 
         Declare at least one refusal observer when compiling the program.
-        A refused row updates the observers and the memory they depend on exactly
-        as an ordinary step with the refused columns missing; other memory is unchanged.
+        A refusal observer covers all memory its declared Behavior reads.
+        A refused row updates that memory exactly as an ordinary step with the refused columns missing.
         As in an ordinary step, reducers receive the existing accumulator and must
         return their result without mutating it.
         Refusal times must strictly increase and follow the last admitted time.
         A corrected step at the latest refusal time uses the refused row's committed
-        state, including clock and logged-fold dependencies, as prior state.
+        state as prior state. Memory that depends only on time or the event log updates once per time,
+        so a corrected step at the refused time does not advance it again.
         Batch refusal is unsupported.
         """
         if isinstance(state, BatchState):
@@ -989,14 +994,17 @@ class StepProgram:
               fires: Optional[Mapping[int, bool]], batch_size: int | None = None, *,
               numpy_row: bool = False, refusing: bool = False) -> Tuple[StepState, Any]:
         t = self._step_time(state, t)
-        # Only refused states carry a trailing timestamp after the program's memory slots.
+        # Refused states carry optional input-less outputs followed by the refusal time.
         previous_slots = state.slots
+        retry_outputs = ()
         if len(previous_slots) > self._n_slots:
             latest_refused = previous_slots[-1]
             if t < latest_refused or (refusing and t == latest_refused):
                 rule = "be later than" if refusing else "be at or after"
                 raise ValueError(f"step_program: t={t!r} must {rule} the latest refused time {latest_refused!r}")
-            previous_slots = previous_slots[:-1]
+            if t == latest_refused and len(previous_slots) > self._n_slots + 1:
+                retry_outputs = previous_slots[self._n_slots]
+            previous_slots = previous_slots[:self._n_slots]
         inputs = self._step_inputs(t, columns, refusing=refusing)
         slots = list(previous_slots)
         values: List[Any] = [None] * len(self._nodes)
@@ -1038,6 +1046,11 @@ class StepProgram:
                 if batch_size is not None and (not sample.data.ndim or sample.data.shape[0] != batch_size):
                     raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
             values[idx] = sample
+        for i, value in zip(self._refusal_inputless, retry_outputs):
+            if tensor is not None and value.data.device != device:
+                value = Masked(value.data.to(device, non_blocking=True),
+                               value.known.to(device, non_blocking=True))
+            values[i] = value
         needed = self._refusal_needed
         fired: Dict[int, bool] = {}
         tick_mode = self._schedule_mode == "tick"
@@ -1208,6 +1221,8 @@ class StepProgram:
                 v, slots[node.slot] = _numpy._FOLD_KERNELS[op](node, t, args, slots[node.slot], fire)
             values[i] = v
         if refusing:
+            if self._refusal_inputless:
+                slots.append(tuple(values[i] for i in self._refusal_inputless))
             slots.append(t)
             return StepState(state.t, tuple(slots)), None
         if tensor is not None:
