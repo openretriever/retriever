@@ -9,9 +9,12 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
-- Add `step_program(..., strict_inputs=True)` to check sample shapes and exact
-  representation of known values on numeric and boolean leaves in NumPy and
-  Torch. Known floating values must be finite. For these leaves, the runtime
+- Add `step_program(..., strict_inputs=True)` to check each tick's sample shapes
+  and exact representation for leaves with a known boolean, integer, or
+  floating dtype in NumPy and Torch. Leaves with unknown dtype use default
+  admission, for example an empty list or event stream with no `dtype=`, or an
+  empty array series with an incompatible initial value. Pass a supported
+  `dtype=` to enable checking. Known floating values must be finite. For these leaves, the runtime
   preserves input masks and fills unknown elements with zero of the declared
   dtype. All leaf dtypes accept the single-step missing placeholder.
   Numeric and boolean leaves accept exact built-in `bool`, `int`, `float`, `list`,

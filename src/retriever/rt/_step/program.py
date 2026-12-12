@@ -1511,8 +1511,11 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     Binding leaves). Unavailable Binding leaves raise when ``read_inputs()`` samples them.
     ``schedule="own"`` updates each memory node at the times of its own sampling schedule;
     ``schedule="tick"`` updates every memory node at every step.
-    ``strict_inputs=True`` checks the shape of boolean, integer, and floating input columns and
-    admits known values only if they are exactly representable in the input's declared dtype.
+    ``strict_inputs=True`` checks each tick's sample shapes and exact representation
+    of known values for leaves with a known boolean, integer, or floating dtype.
+    Leaves with unknown dtype use default admission, for example an empty list or
+    event stream with no ``dtype=``, or an empty array series with an incompatible
+    initial value. Pass a supported ``dtype=`` to enable checking.
     In a single step, a false scalar mask in ``Masked`` marks a sample as missing,
     including on string leaves. On numeric and boolean leaves, lists and tuples can nest
     only up to the leaf rank, and plain array payloads can have any shape.
