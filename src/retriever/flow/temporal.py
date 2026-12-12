@@ -122,10 +122,12 @@ class TemporalFlow:
             if handle is self:
                 old_node_id = node_id
                 break
-        if old_node_id is None or old_node_id == new_name:
+        if old_node_id is None:
             return
         if builder.owner is not None:
             builder.owner._check_flow_edit()
+        if old_node_id == new_name:
+            return
         if new_name in handles and handles[new_name] is not self:
             raise ValueError(f"Flow name '{new_name}' is already in use.")
 

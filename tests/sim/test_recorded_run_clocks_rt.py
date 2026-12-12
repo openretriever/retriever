@@ -236,6 +236,8 @@ def test_recording_refuses_rename_and_preserves_registered_id(tmp_path):
     try:
         assert pipe.step(now=0., record=path).executed == ["before"]
         with pytest.raises(ValueError, match=FLOW_EDIT_ERROR):
+            node.named("before")
+        with pytest.raises(ValueError, match=FLOW_EDIT_ERROR):
             node.named("after")
         assert node.name == pipe.get_node_id(node) == "before"
         assert pipe.step(now=.1).executed == ["before"]
