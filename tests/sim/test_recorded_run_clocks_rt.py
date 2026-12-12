@@ -225,6 +225,45 @@ def test_active_session_refuses_registration_from_a_flow(tmp_path, entry):
         pipe.close_stepper()
 
 
+def test_recording_refuses_rename_and_preserves_registered_id(tmp_path):
+    class Counter(Flow[None, StepOutput]):
+        def step(self, _):
+            return StepOutput(t=0., values={"value": 1})
+
+    with Pipeline() as pipe:
+        node = (Counter() @ Rate(10)).named("before")
+    path = tmp_path / "rename.recorded-run"
+    try:
+        assert pipe.step(now=0., record=path).executed == ["before"]
+        with pytest.raises(ValueError, match=FLOW_EDIT_ERROR):
+            node.named("after")
+        assert node.name == pipe.get_node_id(node) == "before"
+        assert pipe.step(now=.1).executed == ["before"]
+    finally:
+        pipe.close_stepper()
+    store = Storage.open(path)
+    assert store["before.value"].tolist() == [1, 1]
+    node.named("after")
+    assert pipe.get_node_id(node) == "after"
+
+
+def test_refused_connection_does_not_declare_viz_policy(tmp_path):
+    with Pipeline() as pipe:
+        source = (Driver() @ Rate(10)).named("source")
+        sink = (Plain() @ Rate(10)).named("sink")
+    try:
+        pipe.step(now=0., record=tmp_path / "viz.recorded-run")
+        with pytest.raises(ValueError, match=FLOW_EDIT_ERROR):
+            source.then(sink, viz=True)
+        assert len(pipe.get_connections()) == 0
+        assert source.viz_policy is None
+    finally:
+        pipe.close_stepper()
+    assert source.then(sink, viz=False) is sink
+    assert source.viz_policy is False
+    assert len(pipe.get_connections()) == 1
+
+
 @pytest.mark.skip(reason="known issue: wrapper keeps a stale child stepper after child.replace()")
 def test_wrapper_steps_replacement_on_child_pipeline():
     old_calls, new_calls = [], []

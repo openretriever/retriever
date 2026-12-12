@@ -144,10 +144,12 @@ under "Changed" or "Breaking changes".
   be a new path or an existing empty directory.
 - Reject occupied `.recorded-run` targets before stepping and preserve their
   contents.
+- Registering, replacing, removing, or renaming a flow while recording raises
+  `ValueError`.
 - Refusing a row requires declared observers. `StepInputError` accepts an
   empty list of missing names.
-- Stream graphs compare NaN parameters consistently. Stream nodes support
-  pickle and deep copy.
+- Real floating NaNs in stream graph parameters compare equal after pickle and
+  deepcopy. Stream nodes support pickle and deep copy.
 - Preserve array shapes for empty values replayed from MCAP, and reject
   non-finite timestamps consistently across synchronization backends.
 

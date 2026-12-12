@@ -92,9 +92,8 @@ class TemporalFlow:
                 "Flow names must be valid identifiers like 'camera' or 'planner_main'."
             )
 
-        old_name = self.name
+        self._rename_registered_handle(name)
         self.name = name
-        self._rename_registered_handle(old_name, name)
         return self
 
     def matches(self, selector: str) -> bool:
@@ -107,7 +106,7 @@ class TemporalFlow:
             return f"<TemporalFlow {self.name}:{flow_name}>"
         return f"<TemporalFlow {flow_name}>"
 
-    def _rename_registered_handle(self, old_name: Optional[str], new_name: str) -> None:
+    def _rename_registered_handle(self, new_name: str) -> None:
         """Rename an already-registered handle inside its owning pipeline."""
         builder = getattr(self.pipeline, "_builder", None) or getattr(
             self,
@@ -125,6 +124,8 @@ class TemporalFlow:
                 break
         if old_node_id is None or old_node_id == new_name:
             return
+        if builder.owner is not None:
+            builder.owner._check_flow_edit()
         if new_name in handles and handles[new_name] is not self:
             raise ValueError(f"Flow name '{new_name}' is already in use.")
 
@@ -191,19 +192,14 @@ class TemporalFlow:
         # Viz policy belongs to the source output port, not the edge.
         # Declaring it on multiple .then() calls from the same source is fine only
         # when all declarations agree; conflicting values raise immediately.
-        if viz is not None:
-            if (
-                self._viz_config is not _VIZ_NOT_SET
-                and self._viz_config is not viz
-            ):
-                raise FlowError(
-                    ErrCode.FLOW_CONNECTION_INVALID,
-                    f"Conflicting viz= declarations on '{self.display_name}'. "
-                    "The viz policy belongs to the source output port and must be "
-                    "consistent across all .then() calls from the same source. "
-                    "Declare viz= only once, or use the same value on every call.",
-                )
-            self._viz_config = viz
+        if viz is not None and self._viz_config is not _VIZ_NOT_SET and self._viz_config is not viz:
+            raise FlowError(
+                ErrCode.FLOW_CONNECTION_INVALID,
+                f"Conflicting viz= declarations on '{self.display_name}'. "
+                "The viz policy belongs to the source output port and must be "
+                "consistent across all .then() calls from the same source. "
+                "Declare viz= only once, or use the same value on every call.",
+            )
 
         if map is None:
             map = {"*": "*"}
@@ -245,32 +241,19 @@ class TemporalFlow:
                         )
 
         from retriever.flow.builder import PipelineBuilder
+        from retriever.flow.pipeline import Pipeline
 
         ctx = PipelineBuilder.active()
-        if ctx is not None:
-            # If the active context is a Pipeline, treat `then`/`>>` as pipeline wiring.
-            from retriever.flow.pipeline import Pipeline
-
-            if isinstance(ctx, Pipeline):
-                if (self.pipeline is not None and self.pipeline is not ctx) or (
-                    next.pipeline is not None and next.pipeline is not ctx
-                ):
-                    raise FlowError(
-                        ErrCode.FLOW_CONNECTION_INVALID,
-                        "Cannot connect handles from a different Pipeline inside an active Pipeline context.",
-                    )
-
-                ctx.connect(
-                    self,
-                    next,
-                    map=map,
-                    sync=sync,
-                    qsize=qsize,
-                    on_full=on_full,
-                    edge_config=edge_config,
+        if isinstance(ctx, Pipeline):
+            if (self.pipeline is not None and self.pipeline is not ctx) or (
+                next.pipeline is not None and next.pipeline is not ctx
+            ):
+                raise FlowError(
+                    ErrCode.FLOW_CONNECTION_INVALID,
+                    "Cannot connect handles from a different Pipeline inside an active Pipeline context.",
                 )
-                return next
-
+            connect = ctx.connect
+        elif ctx is not None:
             # Active context is a plain PipelineBuilder: forbid Pipeline-tagged handles to avoid mixing.
             if self.pipeline is not None or next.pipeline is not None:
                 raise FlowError(
@@ -280,35 +263,26 @@ class TemporalFlow:
                     "a context and run via Pipeline.",
                 )
 
-            ctx.register_connection(
-                src=self,
-                dst=next,
-                map=map,
-                sync=sync,
-                qsize=qsize,
-                on_full=on_full,
-                edge_config=edge_config,
-            )
-            return next
+            connect = ctx.register_connection
+        else:
+            left = self.pipeline
+            right = next.pipeline
+            if left is not None and right is not None and left is not right:
+                left.merge(right)
+            pipeline = left or right or Pipeline()
+            connect = pipeline.connect
 
-        from retriever.flow.pipeline import Pipeline
-
-        left = self.pipeline
-        right = next.pipeline
-        if left is not None and right is not None and left is not right:
-            left.merge(right)
-
-        pipeline = left or right or Pipeline()
-        pipeline.connect(
-            self,
-            next,
+        connect(
+            src=self,
+            dst=next,
             map=map,
             sync=sync,
             qsize=qsize,
             on_full=on_full,
             edge_config=edge_config,
         )
-
+        if viz is not None:
+            self._viz_config = viz
         return next
 
     def __rshift__(self, next) -> "TemporalFlow":
