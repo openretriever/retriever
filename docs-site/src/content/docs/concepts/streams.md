@@ -669,6 +669,7 @@ assert out == {"warm": True, "steady": False}
 Set `strict_inputs=True` to check boolean, integer, and floating input columns against the leaf's type and sample shape before advancing a tick. Strict mode admits a value only if it is exactly representable in the input's declared dtype. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` for a missing input. In a single step, `Masked(anything, known=False)` represents a missing sample of any shape. In a batch, a masked column still needs its row axis. On numeric and boolean leaves, the runtime checks only known elements in `Masked` and NumPy masked arrays. It preserves the shape and mask and fills unknown elements with zero of the declared dtype before evaluation. Pass one masked array or `Masked` for the whole column when it contains missing elements. Other leaf dtypes use default input semantics. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time.
 
 Strict mode checks input values; values returned by callbacks such as apply() are not checked.
+Strict mode accepts built-in numbers, lists, tuples, arrays, buffers and Masked; other types, including subclasses of int, float, list and tuple, are rejected.
 
 ```python
 from retriever import Behavior
@@ -681,7 +682,7 @@ state = program.init()
 try:
     program.step(state, 1.0, {"door": "0"})
 except StepInputTypeError as error:
-    assert error.invalid == {"door": "expected bool, got str '0'"}
+    assert error.invalid == {"door": "unsupported input type str; pass a built-in number, list, tuple or array"}
 else:
     raise AssertionError("expected the string to be rejected")
 

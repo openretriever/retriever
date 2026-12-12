@@ -1,7 +1,7 @@
 import pickle
 from array import array
 from collections import deque
-from ctypes import c_short
+from ctypes import c_short, py_object
 
 import numpy as np
 import pytest
@@ -29,12 +29,8 @@ def test_strict_running_extrema_keep_uint64_on_batch_feedback(op):
 
 
 @pytest.mark.parametrize("batched", [False, True])
-@pytest.mark.parametrize(("container", "reason"), [
-    ("deque", "unsupported container deque; pass a list, tuple or array"),
-    ("generator", "unsupported container generator; pass a list, tuple or array"),
-    ("set", "unsupported container set; pass a list, tuple or array"),
-])
-def test_strict_rejects_unsupported_containers(batched, container, reason):
+@pytest.mark.parametrize("container", ["deque", "generator", "set"])
+def test_strict_rejects_unsupported_containers(batched, container):
     x = Behavior.sampled([0.0], [[0.0, 0.0]])
     program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
     make = {"deque": deque, "generator": lambda values: (v for v in values), "set": set}[container]
@@ -46,7 +42,150 @@ def test_strict_rejects_unsupported_containers(batched, container, reason):
             program.step_batch(None, 0.0, {"x": value}, row_ids=[0])
         else:
             program.step(program.init(), 0.0, {"x": value})
-    assert error.value.invalid == {"x": reason}
+    assert error.value.invalid == {
+        "x": f"unsupported input type {container}; pass a built-in number, list, tuple or array"
+    }
+
+
+class WrongInt(int):
+    def __int__(self):
+        pytest.fail("an integer subclass conversion must not run")
+
+
+class WrongFloat(float):
+    def __float__(self):
+        pytest.fail("a float subclass conversion must not run")
+
+
+class WrongNumpyInt(np.int64):
+    def __int__(self):
+        pytest.fail("a NumPy scalar subclass conversion must not run")
+
+
+class TailHidden(list):
+    def __iter__(self):
+        return iter(self[:1])
+
+
+class TailHiddenTuple(tuple):
+    def __iter__(self):
+        return iter(self[:1])
+
+
+class WrongShape(np.ndarray):
+    @property
+    def shape(self):
+        return (2,)
+
+
+class PretendArray:
+    @property
+    def __class__(self):
+        return np.ndarray
+
+    def __array__(self, *args, **kwargs):
+        pytest.fail("array conversion must not run on a foreign type")
+
+
+class WrongMaskedShape(np.ma.MaskedArray):
+    @property
+    def shape(self):
+        pytest.fail("read shape only after normalizing a masked array")
+
+
+def _strict_identity(value, dtype, shape, batched):
+    x = Behavior(lambda _: None, dtype=dtype, shape=shape)
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    if batched:
+        return program.step_batch(None, 0.0, {"x": value}, row_ids=[0])[1]
+    return program.step(program.init(), 0.0, {"x": value})[1]
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(("value", "dtype", "shape"), [
+    (WrongInt(65536), np.int16, ()),
+    (WrongFloat(1.1), np.float32, ()),
+    (WrongNumpyInt(1), np.int16, ()),
+    (TailHidden([1, 65536]), np.int16, (2,)),
+    (TailHiddenTuple([1, 65536]), np.int16, (2,)),
+    (PretendArray(), np.int16, ()),
+])
+def test_strict_rejects_subclasses_before_conversion(batched, value, dtype, shape):
+    with pytest.raises(step.StepInputTypeError) as error:
+        _strict_identity([value] if batched else value, dtype, shape, batched)
+    assert error.value.invalid == {
+        "x": f"unsupported input type {type(value).__name__}; pass a built-in number, list, tuple or array"
+    }
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_strict_array_shape_comes_from_base_array(batched):
+    value = np.array([42], dtype=np.int16).view(WrongShape)
+    column = [[value]] if batched else [value]
+    with pytest.raises(step.StepInputTypeError, match="expected (batch|sample) shape"):
+        _strict_identity(column, np.int16, (1, 2), batched)
+    out = _strict_identity(column, np.int16, (1, 1), batched)
+    assert (out.data if batched else out).tolist() == ([[[42]]] if batched else [[42]])
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("known", [
+    np.ma.array([True, True], mask=[False, True]),
+    Masked(False, True),
+    [True, 1],
+    np.array([1, 0]),
+    (True, False),
+])
+def test_strict_rejects_invalid_known_operands(batched, known):
+    column = Masked([[3, 99]] if batched else [3, 99], known)
+    with pytest.raises(step.StepInputTypeError) as error:
+        _strict_identity(column, np.int16, (2,), batched)
+    assert error.value.invalid == {"x": "one mask per column; pass one Masked or one masked array"}
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("cyclic", [False, True])
+def test_strict_rejects_excessive_sequence_depth(batched, cyclic):
+    value = []
+    if cyclic:
+        value.append(value)
+    else:
+        for _ in range(2000):
+            value = [value]
+    with pytest.raises(step.StepInputTypeError, match="expected (batch|sample) shape"):
+        _strict_identity([value] if batched else value, np.int16, (2,), batched)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("value", [py_object(5), np.array(5, dtype=object)])
+def test_strict_rejects_unmasked_object_array_and_buffer_at_any_depth(batched, value):
+    with pytest.raises(step.StepInputTypeError) as error:
+        _strict_identity([value] if batched else value, np.int64, (), batched)
+    assert error.value.invalid == {"x": "expected integer, got dtype object"}
+    shaped = [value] if batched else value
+    out = _strict_identity(Masked(shaped, True), np.int64, (), batched)
+    assert (out.data.tolist() if batched else out) == ([5] if batched else 5)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_strict_accepts_matrix_and_masked_array(batched):
+    with pytest.warns(PendingDeprecationWarning):
+        matrix = np.matrix([[1, 2]])
+    data = np.ma.array([[1, 99]], mask=[[False, True]])
+    if batched:
+        matrix, data = [matrix], data[None]
+    out = _strict_identity(matrix, np.int64, (1, 2), batched)
+    assert (out.data if batched else out).tolist() == ([[[1, 2]]] if batched else [[1, 2]])
+    out = _strict_identity(data, np.int64, (1, 2), batched)
+    assert out.data.tolist() == ([[[1, 0]]] if batched else [[1, 0]])
+    assert (out.known if batched else ~out.mask).tolist() == ([[[True, False]]] if batched else [[True, False]])
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_strict_masked_array_without_mask_uses_base_shape(batched):
+    data = np.ma.array([[42]] if batched else [42]).view(WrongMaskedShape)
+    out = _strict_identity(data, np.int16, (1,), batched)
+    assert (out.data if batched else out).tolist() == ([[42]] if batched else [42])
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -79,6 +218,7 @@ def test_strict_rejects_nested_masks(batched, case):
 
 @pytest.mark.parametrize(("dtype", "shape", "raw", "expected"), [
     (np.uint8, (2,), b"\x01\x02", [1, 2]),
+    (np.uint8, (2,), np.bytes_(b"\x01\x02"), [1, 2]),
     (np.uint8, (2,), bytearray(b"\x01\x02"), [1, 2]),
     (np.int16, (), c_short(12), 12),
 ])
@@ -192,17 +332,17 @@ def _program(*, remember=False, **options):
 
 
 @pytest.mark.parametrize(("column", "value", "reason"), [
-    ("door", "0", "expected bool, got str '0'"),
+    ("door", "0", "unsupported input type str"),
     ("door", 0, "expected bool"),
     ("door", 1, "expected bool"),
-    ("door", "false", "expected bool"),
+    ("door", "false", "unsupported input type str"),
     ("door", float("nan"), "expected bool"),
     ("door", [False], "expected sample shape ()"),
     ("temp", float("inf"), "expected finite"),
     ("temp", float("-inf"), "expected finite"),
     ("temp", float("nan"), "expected finite"),
     ("temp", [21.0], "expected sample shape ()"),
-    ("temp", "21", "expected real integer or float"),
+    ("temp", "21", "unsupported input type str"),
     ("temp", True, "expected real integer or float"),
 ])
 def test_check_input_before_evaluation(column, value, reason):
@@ -459,20 +599,29 @@ def test_ndarray_admission_checks_shape_and_dtype_without_repacking(monkeypatch)
     invalid_type = np.array([True, True])
     dtype = np.dtype(float)
     isfinite = np.isfinite
+    asarray = np.asarray
     checked = []
+    normalized = []
 
     def record_isfinite(value):
         checked.append(value)
         return isfinite(value)
 
+    def record_asarray(value):
+        normalized.append(value)
+        result = asarray(value)
+        assert result is value
+        return result
+
     with monkeypatch.context() as patch:
         patch.setattr(np, "isfinite", record_isfinite)
-        patch.setattr(np, "asarray", lambda *a, **k: pytest.fail("already typed arrays need no conversion"))
+        patch.setattr(np, "asarray", record_asarray)
         admitted, reason = admit_input(column, dtype, (), 2, None)
         assert admitted is column and reason is None
         assert admit_input(column, dtype, (), 3, None)[1].startswith("expected batch shape")
         assert admit_input(invalid_type, dtype, (), 2, None)[1].startswith("expected real")
     assert len(checked) == 1 and checked[0] is column
+    assert len(normalized) == 3 and all(a is b for a, b in zip(normalized, (column, column, invalid_type)))
 
 
 def test_strict_batch_output_can_feed_the_next_step(batch_backend):
@@ -627,7 +776,9 @@ def test_structured_payloads_and_field_masks_report_column_error(wrap):
                 program.step_batch(None, 0.0, {"x": value}, row_ids=[0])
             else:
                 program.step(program.init(), 0.0, {"x": value})
-        assert error.value.invalid == {"x": "structured dtypes are not supported"}
+        reason = ("one mask per column; pass one Masked or one masked array" if isinstance(value, Masked)
+                  else "structured dtypes are not supported")
+        assert error.value.invalid == {"x": reason}
 
 
 @pytest.mark.parametrize("payload_dtype", [np.int8, np.float32, object])

@@ -1029,9 +1029,20 @@ class StepProgram:
         device = None
         if tensor is not None:
             previous = next((slot[0].device for slot in previous_slots if slot is not _START), None)
+            checked = None
+            if self._strict_inputs:
+                numeric = {name: value for name, value in inputs.items()
+                           if checks_dtype(self._nodes[self._input_nodes[name]].stream.dtype)}
+                checked = numeric.copy()
+                self._check_input_types(t, numeric, batch_size, device=tensor.device, refusing=refusing)
+                inputs.update(numeric)
+                for name, value in numeric.items():
+                    if value is None:
+                        checked[name] = None
             inputs, device = tensor.prepare(
-                inputs, previous, missing_placeholders=self._strict_inputs and batch_size is None)
-        if self._strict_inputs and not numpy_row:
+                inputs, previous, checked=checked,
+                missing_placeholders=self._strict_inputs and batch_size is None)
+        elif self._strict_inputs and not numpy_row:
             self._check_input_types(t, inputs, batch_size, device=device, refusing=refusing)
         slots = list(previous_slots)
         values: List[Any] = [None] * len(self._nodes)

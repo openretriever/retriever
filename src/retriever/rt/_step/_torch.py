@@ -6,11 +6,11 @@ import operator
 from functools import lru_cache
 from math import prod
 from numbers import Integral
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping
 
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
-from retriever.rt._step._inputs import has_nested_mask, is_missing_mask
+from retriever.rt._step._inputs import is_missing_mask
 from retriever.rt._step._types import Masked, StepCompileError, _row_id_tuple
 
 if TYPE_CHECKING:
@@ -66,28 +66,29 @@ class TorchKernels:
         return "f" if value.is_floating_point() else "?"
 
     def prepare(self, columns: dict[str, Any], previous: torch.device | None, *,
+                checked: Mapping[str, Any] | None = None,
                 missing_placeholders: bool = False) -> tuple[dict[str, Any], torch.device]:
         def convert(v: Any) -> Any:
             if isinstance(v, Masked):
                 if missing_placeholders:
                     known = self._import(v.known)
                     if is_missing_mask(known, self.torch):
-                        if has_nested_mask(v.data, np_module()):
-                            # Leave malformed wrappers for admission without importing their payload.
-                            return Masked(v.data, False)
                         return None
                     return Masked(self._import(v.data), known)
                 return Masked(self._import(v.data), self._import(v.known))
             return self._import(v)
 
-        values = {name: convert(v) for name, v in columns.items()}
+        values = {name: v if checked is not None and name in checked else convert(v) for name, v in columns.items()}
         if self.device is not None:
             device = self.device
             if device.type == "cuda" and device.index is None:
                 device = self.torch.device("cuda", self.torch.cuda.current_device())
             return values, device
-        devices = {x.device for v in values.values()
-                   for x in (v if isinstance(v, Masked) else (v,)) if isinstance(x, self.torch.Tensor)}
+        # Infer the device from live inputs, before admission moves their masks.
+        sources = values if checked is None else {**values, **checked}
+        devices = {x.device for v in sources.values()
+                   for x in (v if type(v) is Masked else (v,))
+                   if issubclass(type(x), self.torch.Tensor)}
         if len(devices) > 1:
             raise ValueError('step_program: Torch inputs span several devices; pass device= explicitly')
         return values, next(iter(devices), previous or self.torch.device("cpu"))
