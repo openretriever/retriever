@@ -96,7 +96,7 @@ class InProcessEngine(ExecutionEngine):
             except BaseException:
                 if self._recording_sink is not None:
                     recording_sink, self._recording_sink = self._recording_sink, None
-                    recording_sink._discard()
+                    self._pipeline._close_recording_sink(recording_sink, discard=True)
                 raise
 
         self._running = True
@@ -114,7 +114,7 @@ class InProcessEngine(ExecutionEngine):
             self._record_config,
             app_id=self.ir.metadata.name,
         )
-        self._recording_sink.open()
+        self._pipeline._open_recording_sink(self._recording_sink)
 
         if self._pending_rerun_config and self._rerun_manager is None:
             from retriever.lib.rerun import RerunManager, RerunConfig
@@ -165,7 +165,7 @@ class InProcessEngine(ExecutionEngine):
                     except ValueError:
                         if step_idx == 0:
                             recording_sink, self._recording_sink = self._recording_sink, None
-                            recording_sink._discard()
+                            self._pipeline._close_recording_sink(recording_sink, discard=True)
                         raise
                 result = self._pipeline.step()
                 
@@ -190,8 +190,8 @@ class InProcessEngine(ExecutionEngine):
     def stop(self) -> None:
         self._running = False
         if self._recording_sink:
-            self._recording_sink.close()
-            self._recording_sink = None
+            recording_sink, self._recording_sink = self._recording_sink, None
+            self._pipeline._close_recording_sink(recording_sink)
             logger.info("Recording saved.")
              
         if self._rerun_manager:

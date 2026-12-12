@@ -105,6 +105,9 @@ class CustomRate(Rate):
     pass
 
 
+FLOW_EDIT_ERROR = r"^Pipeline: cannot change flows while recording; close the recording first$"
+
+
 @pytest.mark.parametrize("change", ["add rate", "add trigger", "change hz", "rate subclass", "composite leaf"])
 def test_wall_recording_uses_live_clocks(tmp_path, monkeypatch, change):
     calls = []
@@ -137,33 +140,130 @@ def test_wall_recording_uses_live_clocks(tmp_path, monkeypatch, change):
             calls.clear()
             if change == "change hz":
                 other_rate.hz = 20
+                with pytest.raises(ValueError, match="flows at different rates need logical time"):
+                    pipe.step()
             else:
-                with pipe:
+                with pytest.raises(ValueError, match=FLOW_EDIT_ERROR), pipe:
                     clock = Rate(20) if change == "add rate" else Trigger("values")
                     (Work(calls) @ clock).named("added")
-            with pytest.raises(ValueError, match="flows at different rates need logical time"):
-                pipe.step()
         assert calls == []
     finally:
         pipe.close_stepper()
 
 
-def test_wall_recording_keeps_equivalent_rates_after_standalone_addition(tmp_path, monkeypatch):
+def test_wall_recording_accepts_equivalent_periodic_clocks(tmp_path, monkeypatch):
     calls = []
     with Pipeline() as pipe:
         (Work(calls) @ Rate(10)).named("rate_int")
         (Work(calls) @ Rate(10.0)).named("rate_float")
+        (Work(calls) @ Tick(10.0)).named("tick")
     path = tmp_path / "single-rate.recorded-run"
     monkeypatch.setattr(stepper, "time", SimpleNamespace(time=iter([0., .1]).__next__))
     try:
-        assert set(pipe.step(record=path).executed) == {"rate_int", "rate_float"}
-        with pipe:
-            (Work(calls) @ Tick(10.0)).named("tick")
+        assert set(pipe.step(record=path).executed) == {"rate_int", "rate_float", "tick"}
         assert set(pipe.step().executed) == {"rate_int", "rate_float", "tick"}
     finally:
         pipe.close_stepper()
-    assert len(calls) == 5
+    assert len(calls) == 6
     assert Storage.open(path).times.tolist() == [0., .1]
+
+
+@pytest.mark.parametrize("edit", ["add", "replace", "replace with new id"])
+def test_recording_refuses_flow_edit_and_preserves_next_sim_sample(tmp_path, edit):
+    box = Box(interval=.1)
+    with Pipeline() as pipe:
+        sim = (SimFlow(box) @ Rate(10)).named("sim")
+    added = Work([]) @ Rate(10)
+    path = tmp_path / "sim.recorded-run"
+    try:
+        pipe.step(now=0., record=path)
+        active_stepper = pipe._stepper
+        with pytest.raises(ValueError, match=FLOW_EDIT_ERROR):
+            if edit == "add":
+                with pipe:
+                    (Work([]) @ Rate(10)).named("added")
+            else:
+                pipe.replace(sim, added, keep_id=edit == "replace")
+        assert pipe.get_handles() == [sim]
+        assert pipe._stepper is active_stepper
+        assert sim.pipeline is pipe and added.pipeline is None
+        assert pipe.step(now=.1).outputs["sim"].t == .1
+    finally:
+        pipe.close_stepper()
+    assert box.samples == [0, 1]
+    assert Storage.open(path).times.tolist() == [0., .1]
+    pipe.replace(sim, added)
+    assert pipe.get_handles() == [added]
+
+
+@pytest.mark.parametrize("entry", ["record", "run"])
+def test_active_session_refuses_registration_from_a_flow(tmp_path, entry):
+    from retriever.rt.logging.config import LogConfig
+
+    errors = []
+
+    class Edit(Flow[None, None]):
+        def step(self, _):
+            with pytest.raises(ValueError, match=FLOW_EDIT_ERROR) as error, pipe:
+                (Work([]) @ Rate(20)).named("added")
+            errors.append(str(error.value))
+
+    with Pipeline() as pipe:
+        (Edit() @ Rate(10)).named("edit")
+    path = tmp_path / "session.recorded-run"
+    try:
+        if entry == "record":
+            pipe.record(path, steps=1, dt=.1)
+        else:
+            pipe.run(backend="in-process", blocking=True, duration=.01, record=path,
+                     log_config=LogConfig(log_dir=str(tmp_path / "logs")))
+        assert errors
+        assert [h.name for h in pipe.get_handles()] == ["edit"]
+        with pipe:
+            (Work([]) @ Rate(10)).named("added")
+    finally:
+        pipe.close_stepper()
+
+
+@pytest.mark.skip(reason="known issue: wrapper keeps a stale child stepper after child.replace()")
+def test_wrapper_steps_replacement_on_child_pipeline():
+    old_calls, new_calls = [], []
+    with Pipeline() as child:
+        old = (Work(old_calls) @ Rate(10)).named("work")
+    register_pipeline("wrapper_child_replacement", overwrite=True)(lambda: child)
+    with Pipeline() as parent:
+        (build_pipeline_flow("wrapper_child_replacement") @ Rate(10)).named("wrapper")
+    try:
+        parent.step(now=0.)
+        assert old_calls == [1]
+        child.replace(old, Work(new_calls) @ Rate(10))
+        parent.step(now=.1)
+        assert old_calls == new_calls == [1]
+    finally:
+        parent.close_stepper()
+
+
+def test_recorded_run_refuses_times_that_tie_as_float64(tmp_path):
+    class PrecisionSource(Flow[None, StepInput]):
+        n = 0
+
+        def step(self, _):
+            sample = StepInput(t=2**53 + self.n, columns={"body.x.x": self.n})
+            self.n += 1
+            return sample
+
+    with Pipeline() as pipe:
+        (PrecisionSource() @ Rate(10)).named("source")
+    path = tmp_path / "precision.recorded-run"
+    try:
+        pipe.step(now=0., record=path)
+        with pytest.raises(ValueError, match="row at tick 1.*strictly increasing rows"):
+            pipe.step(now=.1)
+    finally:
+        pipe.close_stepper()
+    store = Storage.open(path)
+    assert store.times.tolist() == [float(2**53)]
+    assert Binding.from_storage(store).body("x").x.at(store.times[0]) == 0
 
 
 def test_blocking_wall_refusal_allows_logical_retry_to_same_path(tmp_path):
@@ -345,18 +445,20 @@ def test_controller_can_use_sim_time_column_name(tmp_path):
     assert Storage.open(path)["run.sim_time_s"].tolist() == [123, 123]
 
 
-def test_active_recording_rechecks_clocks_after_replacing_a_flow(tmp_path, monkeypatch):
+def test_active_wall_recording_refuses_replacing_a_flow(tmp_path, monkeypatch):
     box = Box()
     with Pipeline() as pipe:
         sim = (SimFlow(box) @ Rate(100)).named("sim")
         reader = (Plain() @ Rate(100)).named("read")
         sim.then(reader, sync=Latest())
     monkeypatch.setattr(stepper, "time", SimpleNamespace(time=iter([0., .01]).__next__))
+    path = tmp_path / "replace.recorded-run"
     try:
-        pipe.step(record=tmp_path / "replace.recorded-run")
-        pipe.replace(reader, Plain() @ Rate(200))
-        with pytest.raises(ValueError, match="flows at different rates need logical time"):
-            pipe.step()
+        pipe.step(record=path)
+        with pytest.raises(ValueError, match=FLOW_EDIT_ERROR):
+            pipe.replace(reader, Plain() @ Rate(200))
         assert box.samples == [0]
+        assert pipe.step().outputs["sim"].t == .01
     finally:
         pipe.close_stepper()
+    assert Storage.open(path).times.tolist() == [0., .01]

@@ -151,6 +151,8 @@ class PipelineBuilder:
         on_full: Optional[str] = None,
     ) -> None:
         """Register connection from FlowHandle.then() with basic validation."""
+        if self.owner is not None:
+            self.owner._check_flow_edit()
         # Invalidate any previously-built graph cache.
         self._graph = None
 
@@ -206,6 +208,8 @@ class PipelineBuilder:
             if existing is handle:
                 return node_id
 
+        if self.owner is not None:
+            self.owner._check_flow_edit()
         node_id = self._create_node_id(handle)
         if node_id not in self._handles:
             self._handles[node_id] = handle

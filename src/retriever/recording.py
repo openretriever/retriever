@@ -19,9 +19,10 @@ import errno
 import io
 import json
 import os
+import stat
 import zlib
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, fields, is_dataclass
 from importlib import import_module
 from pathlib import Path
@@ -220,8 +221,11 @@ class _RecordedRunSink:
                     path = str(name).replace("/", ".")
                     held[f"{flow}.{path}"] = _recorded_run_value(value)
 
-        offset = self._time_offset if sample_time is None else sample_time - result.now
-        row_time = sample_time if sample_time is not None else result.now + offset
+        try:
+            row_time = float(result.now + self._time_offset if sample_time is None else sample_time)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("RowRecorder: expected a finite row time") from exc
+        offset = self._time_offset if sample_time is None else row_time - result.now
         if self._row_time is not None and row_time <= self._row_time:
             flows = ", ".join(samples)
             if sample_time is not None and row_time < self._row_time:
@@ -242,7 +246,7 @@ class _RecordedRunSink:
         self._time_offset = offset
         self._row_time = row_time
         if sample_time is not None:
-            self._sample_time = sample_time
+            self._sample_time = row_time
             self._sample_sim_flows = sim_flows
 
     def _raise_sample_clock_error(
@@ -270,7 +274,7 @@ class _RecordedRunSink:
             self._writer = None
 
     def _discard(self) -> None:
-        # The row writer buffers in memory and creates its destination on close.
+        # The row writer buffers in memory and publishes its rows on close.
         self._writer = None
 
 
@@ -300,8 +304,18 @@ def _resolve_recording_target(path: Path, *, recorded_run: bool = False) -> Path
     return path
 
 
-def _prepare_recording_target(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _prepare_recording_target(path: Path, *, claims: ExitStack | None = None) -> None:
+    if claims is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        for parent in reversed(path.parents):
+            if parent.is_dir():
+                continue
+            created = _create_recording_directory(parent)
+            if created is not None:
+                claims.callback(_remove_claimed_recording, parent, created)
+            elif not parent.is_dir():
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), parent)
     for target in (path.parent, path):
         if target.exists() and not os.access(target, os.W_OK):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
@@ -316,13 +330,27 @@ def _create_recording_file(path: Path) -> os.stat_result | None:
         return None
 
 
-def _unlink_created_recording(path: Path, created: os.stat_result | None) -> None:
+def _create_recording_directory(path: Path) -> os.stat_result | None:
+    try:
+        path.mkdir()
+    except FileExistsError:
+        return None
+    return path.lstat()
+
+
+def _remove_claimed_recording(path: Path, created: os.stat_result | None) -> None:
     if created is not None:
         try:
             if os.path.samestat(created, path.lstat()):
-                path.unlink()
-        except FileNotFoundError:
+                if stat.S_ISDIR(created.st_mode):
+                    path.rmdir()
+                else:
+                    path.unlink()
+        except (FileNotFoundError, NotADirectoryError):
             pass
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
 
 
 class CompositeRecordingSink:
@@ -331,6 +359,7 @@ class CompositeRecordingSink:
     def __init__(self, sinks: Sequence[RecordingSink]):
         self._sinks = list(sinks)
         self._active_sinks: list[RecordingSink] | None = None
+        self._claims: ExitStack | None = None
 
     def _check_step_clock(
         self, supports_wall_time: Callable[[], bool], *, now: float | None = None, dt: float | None = None
@@ -347,13 +376,11 @@ class CompositeRecordingSink:
     def open(self) -> None:
         if self._active_sinks is not None:
             return
-        new_sinks: list[RecordingSink] = []
-        existing_sinks: list[RecordingSink] = []
+        candidates: list[RecordingSink] = []
         seen: dict[Path, type] = {}
-        seen_files: dict[tuple[int, int], type] = {}
         for sink in self._sinks:
             if not isinstance(sink, (_RecordedRunSink, McapRecordingSink, RrdRecordingSink)):
-                new_sinks.append(sink)
+                candidates.append(sink)
                 continue
             recorded_run = isinstance(sink, _RecordedRunSink)
             sink.path = _resolve_recording_target(sink.path, recorded_run=recorded_run)
@@ -361,43 +388,55 @@ class CompositeRecordingSink:
                 if seen[sink.path] is not type(sink):
                     raise ValueError(f"recording: conflicting formats for destination {sink.path}")
                 continue
-            if not recorded_run:
-                try:
-                    stat = sink.path.stat()
-                except (FileNotFoundError, NotADirectoryError):
-                    pass
-                else:
-                    identity = stat.st_dev, stat.st_ino
-                    if identity in seen_files:
-                        if seen_files[identity] is not type(sink):
-                            raise ValueError(f"recording: conflicting formats for destination {sink.path}")
-                        continue
-                    seen_files[identity] = type(sink)
-                    seen[sink.path] = type(sink)
-                    existing_sinks.append(sink)
-                    continue
             seen[sink.path] = type(sink)
-            new_sinks.append(sink)
-        sinks = new_sinks + existing_sinks
-        if sum(isinstance(sink, RrdRecordingSink) for sink in sinks) > 1:
-            raise ValueError("RecordConfig: at most one .rrd destination per recording")
-        recorded_runs = [path for path, sink_type in seen.items() if issubclass(sink_type, _RecordedRunSink)]
-        for path, sink_type in seen.items():
-            if issubclass(sink_type, _RecordedRunSink):
-                continue
-            for directory in recorded_runs:
-                if path.is_relative_to(directory):
-                    raise ValueError(
-                        f"recording: file destination {path} is inside recorded-run destination {directory}"
-                    )
+            candidates.append(sink)
         for path in seen:
-            _prepare_recording_target(path)
-        with ExitStack() as opened:
+            for parent in path.parents:
+                if parent in seen:
+                    raise ValueError(f"RecordConfig: destination {path} is inside destination {parent}")
+
+        with ExitStack() as claims, ExitStack() as opened:
+            for path in seen:
+                _prepare_recording_target(path, claims=claims)
+            created_paths = set()
+            for path, sink_type in seen.items():
+                claim = _create_recording_directory if issubclass(sink_type, _RecordedRunSink) else _create_recording_file
+                created = claim(path)
+                if created is not None:
+                    claims.callback(_remove_claimed_recording, path, created)
+                    created_paths.add(path)
+            sinks = self._distinct_sinks(candidates, created_paths)
+            if sum(isinstance(sink, RrdRecordingSink) for sink in sinks) > 1:
+                raise ValueError("RecordConfig: at most one .rrd destination per recording")
             for sink in sinks:
                 sink.open()
                 opened.callback(getattr(sink, "_discard", sink.close))
             opened.pop_all()
+            self._claims = claims.pop_all()
         self._active_sinks = sinks
+
+    @staticmethod
+    def _distinct_sinks(candidates: Sequence[RecordingSink], created_paths: set[Path]) -> list[RecordingSink]:
+        new_sinks: list[RecordingSink] = []
+        existing_sinks: list[RecordingSink] = []
+        seen: dict[tuple[int, int], type] = {}
+        for sink in candidates:
+            if not isinstance(sink, (_RecordedRunSink, McapRecordingSink, RrdRecordingSink)):
+                new_sinks.append(sink)
+                continue
+            path = sink.path
+            info = path.stat()
+            identity = info.st_dev, info.st_ino
+            if identity in seen:
+                if seen[identity] is not type(sink):
+                    raise ValueError(f"recording: conflicting formats for destination {path}")
+                continue
+            seen[identity] = type(sink)
+            if path in created_paths or isinstance(sink, _RecordedRunSink):
+                new_sinks.append(sink)
+            else:
+                existing_sinks.append(sink)
+        return new_sinks + existing_sinks
 
     def write_step(self, result: Any, step_idx: int) -> None:
         if self._active_sinks is None:
@@ -413,14 +452,16 @@ class CompositeRecordingSink:
 
     def _close(self, *, discard: bool) -> None:
         sinks, self._active_sinks = self._active_sinks, None
+        claims, self._claims = self._claims, None
         first_error: Optional[BaseException] = None
-        for sink in reversed(sinks or ()):
-            try:
-                cleanup = getattr(sink, "_discard", sink.close) if discard else sink.close
-                cleanup()
-            except BaseException as exc:  # noqa: BLE001 - close every sink first
-                if first_error is None:
-                    first_error = exc
+        with claims if discard and claims is not None else nullcontext():
+            for sink in reversed(sinks or ()):
+                try:
+                    cleanup = getattr(sink, "_discard", sink.close) if discard else sink.close
+                    cleanup()
+                except BaseException as exc:  # noqa: BLE001 - close every sink first
+                    if first_error is None:
+                        first_error = exc
         if first_error is not None:
             raise first_error
 
@@ -477,7 +518,7 @@ class McapRecordingSink:
         try:
             self.close()
         finally:
-            _unlink_created_recording(self.path, created)
+            _remove_claimed_recording(self.path, created)
 
 
 class RrdRecordingSink:
@@ -545,7 +586,7 @@ class RrdRecordingSink:
         try:
             self._close(open_recording=False)
         finally:
-            _unlink_created_recording(self.path, created)
+            _remove_claimed_recording(self.path, created)
 
     def _close(self, *, open_recording: bool) -> None:
         self._created_file = None

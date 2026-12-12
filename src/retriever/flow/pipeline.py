@@ -17,7 +17,7 @@ from retriever.flow.temporal import TemporalFlow
 
 if TYPE_CHECKING:
     from retriever.config import RecordConfig
-    from retriever.recording import RecordingSink
+    from retriever.recording import CompositeRecordingSink
     from retriever.rt.stepper import StepResult
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,8 @@ class Pipeline:
         self._name = name
         self._context_token = None
         self._stepper = None
-        self._step_recording: tuple[RecordConfig, RecordingSink] | None = None
+        self._step_recording: tuple[RecordConfig, CompositeRecordingSink] | None = None
+        self._recording_sinks: set[CompositeRecordingSink] = set()
         self._recorded_steps = 0
         self._default_on_lag = on_lag
 
@@ -257,6 +258,8 @@ class Pipeline:
         """
         if other is self:
             return self
+        self._check_flow_edit()
+        other._check_flow_edit()
 
         for conn in other.get_connections():
             src = other.get_handle_for_node(conn.src_node_id)
@@ -294,6 +297,7 @@ class Pipeline:
 
         if old is new:
             return self
+        self._check_flow_edit()
         if new.pipeline is not None and new.pipeline is not self:
             raise FlowError(
                 ErrCode.FLOW_CONNECTION_INVALID,
@@ -393,6 +397,23 @@ class Pipeline:
     def _supports_wall_clock_recording(self) -> bool:
         return self._get_stepper()._supports_wall_clock_recording
 
+    def _check_flow_edit(self) -> None:
+        if self._recording_sinks:
+            raise ValueError("Pipeline: cannot change flows while recording; close the recording first")
+
+    def _open_recording_sink(self, sink: CompositeRecordingSink) -> None:
+        sink.open()
+        self._recording_sinks.add(sink)
+
+    def _close_recording_sink(self, sink: CompositeRecordingSink, *, discard: bool = False) -> None:
+        try:
+            if discard:
+                sink._discard()
+            else:
+                sink.close()
+        finally:
+            self._recording_sinks.discard(sink)
+
     def _open_step_recording(
         self, record: str | Path | RecordConfig, *, now: float | None = None, dt: float | None = None
     ) -> bool:
@@ -407,15 +428,16 @@ class Pipeline:
             return False
         sink = build_recording_sink(config, app_id=self._name)
         sink._check_step_clock(self._supports_wall_clock_recording, now=now, dt=dt)
-        sink.open()
+        self._open_recording_sink(sink)
         self._step_recording = (config, sink)
         self._recorded_steps = 0
         return True
 
     def _close_step_recording(self) -> None:
         if self._step_recording is not None:
-            self._step_recording[1].close()
+            _, sink = self._step_recording
             self._step_recording = None
+            self._close_recording_sink(sink)
 
     def run_logical(self, until: float, *, start: float = 0.0,
                     stop: Callable[[StepResult], bool] | None = None,
@@ -705,7 +727,7 @@ class Pipeline:
             recording_sink = build_recording_sink(record_cfg, app_id=self._name)
             if steps > 0:
                 recording_sink._check_step_clock(self._supports_wall_clock_recording, dt=dt)
-            recording_sink.open()
+            self._open_recording_sink(recording_sink)
 
         # Run steps and record
         # For legacy pickle recording, we need the recorder wrapper around the specific handle
@@ -733,7 +755,7 @@ class Pipeline:
                     rec.buffer.append((result.now, out))
         finally:
             if recording_sink:
-                recording_sink.close()
+                self._close_recording_sink(recording_sink)
 
             if rec:
                 rec.save(path)

@@ -143,12 +143,13 @@ def test_recording_preflights_mirror_parent_before_opening_primary(tmp_path, mon
 
 
 @pytest.mark.parametrize("existing_directory", [False, True])
-def test_recording_rolls_back_opened_sinks_when_mirror_start_fails(tmp_path, existing_directory):
+def test_recording_rolls_back_opened_sinks_when_mirror_start_fails(tmp_path, monkeypatch, existing_directory):
     from unittest.mock import Mock
 
     pytest.importorskip("pyarrow")
     mcap = tmp_path / "primary.mcap"
     path = tmp_path / "mirror.recorded-run"
+    last = tmp_path / "last.mcap"
     if existing_directory:
         path.mkdir()
     initial_entries = {path} if existing_directory else set()
@@ -161,12 +162,19 @@ def test_recording_rolls_back_opened_sinks_when_mirror_start_fails(tmp_path, exi
     sink = build_recording_sink(RecordConfig(mcap, mirrors=(path,)), app_id="test")
     broken = Mock()
     broken.open.side_effect = fail_start
-    composite = CompositeRecordingSink([*sink._sinks, broken])
+    composite = CompositeRecordingSink([*sink._sinks, broken, McapRecordingSink(last)])
+    enter = MCAPWriter.__enter__
+
+    def check_claims(writer):
+        assert set(tmp_path.iterdir()) == {mcap, path, last}
+        return enter(writer)
+
+    monkeypatch.setattr(MCAPWriter, "__enter__", check_claims)
 
     with pytest.raises(OSError, match="could not start mirror"):
         composite.open()
     assert set(tmp_path.rglob("*")) == initial_entries
-    assert entries_at_failure == initial_entries | {mcap}
+    assert entries_at_failure == {mcap, path, last}
 
 
 @pytest.mark.parametrize("existing_primary", [False, True])
@@ -287,7 +295,8 @@ def test_failed_start_removes_dangling_symlink_target(tmp_path, monkeypatch):
     assert not target.exists()
 
 
-def test_recording_to_parent_alias_publishes_once(tmp_path):
+@pytest.mark.parametrize("existing_directory", [False, True])
+def test_recording_to_parent_alias_publishes_once(tmp_path, existing_directory):
     pytest.importorskip("pyarrow")
     from retriever.storage import Storage
 
@@ -296,6 +305,8 @@ def test_recording_to_parent_alias_publishes_once(tmp_path):
     alias = tmp_path / "alias"
     alias.symlink_to(parent, target_is_directory=True)
     first = parent / "run.recorded-run"
+    if existing_directory:
+        first.mkdir()
     mirror = alias / first.name
     Pipeline().record(RecordConfig(first, mirrors=(mirror,)), steps=1)
     assert Storage.open(first)["run.tick"].tolist() == [0]
@@ -344,6 +355,64 @@ def test_recording_refuses_conflicting_formats_for_same_file(tmp_path, monkeypat
     assert primary.read_bytes() == mirror.read_bytes() == b"original"
 
 
+@pytest.fixture
+def case_insensitive_path(tmp_path):
+    with (tmp_path / "fscheck").open("xb"):
+        insensitive = (tmp_path / "FSCHECK").exists()
+    (tmp_path / "fscheck").unlink()
+    if not insensitive:
+        pytest.skip("destination filesystem is case-sensitive")
+    return tmp_path
+
+
+def test_recording_refuses_absent_case_alias_before_open(case_insensitive_path, monkeypatch):
+    root = case_insensitive_path
+
+    def unexpected_open(sink):
+        pytest.fail(f"opened {sink.path} before checking file identity")
+
+    for sink_type in (McapRecordingSink, RrdRecordingSink):
+        monkeypatch.setattr(sink_type, "open", unexpected_open)
+    config = RecordConfig(root / "CASE.mcap", format="rrd", mirrors=(root / "case.mcap",))
+    with pytest.raises(ValueError, match="conflicting formats for destination"):
+        Pipeline().record(config, steps=2, dt=.1)
+    assert list(root.iterdir()) == []
+
+
+def test_recording_deduplicates_absent_recorded_run_case_alias(case_insensitive_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import Storage
+
+    primary = case_insensitive_path / "CASE.recorded-run"
+    mirror = case_insensitive_path / "case.recorded-run"
+    Pipeline().record(RecordConfig(primary, mirrors=(mirror,)), steps=1, dt=.1)
+    assert os.path.samefile(primary, mirror)
+    assert Storage.open(primary)["run.tick"].tolist() == [0]
+
+
+def test_recording_rechecks_identity_after_claim(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    primary, mirror = tmp_path / "fresh.mcap", tmp_path / "linked.rrd"
+    open_path = Path.open
+
+    def link_on_claim(path, mode="r", *args, **kwargs):
+        handle = open_path(path, mode, *args, **kwargs)
+        if path == primary and mode == "xb":
+            os.link(primary, mirror)
+        return handle
+
+    def unexpected_writer(writer):
+        pytest.fail(f"opened {writer.path} before checking the new file identity")
+
+    monkeypatch.setattr(Path, "open", link_on_claim)
+    monkeypatch.setattr(MCAPWriter, "__enter__", unexpected_writer)
+    with pytest.raises(ValueError, match="conflicting formats for destination"):
+        Pipeline().record(RecordConfig(primary, mirrors=(mirror,)), steps=1, dt=.1)
+    assert list(tmp_path.iterdir()) == [mirror]
+    assert mirror.read_bytes() == b""
+
+
 @pytest.mark.parametrize("suffix", [".mcap", ".rrd"])
 def test_recording_deduplicates_same_format_hard_links(tmp_path, monkeypatch, suffix):
     if suffix == ".rrd":
@@ -367,14 +436,25 @@ def test_recording_deduplicates_same_format_hard_links(tmp_path, monkeypatch, su
     assert primary.stat().st_size > 0
 
 
-@pytest.mark.parametrize("run_is_primary", [True, False])
-def test_recording_refuses_file_inside_recorded_run_before_creating_parents(tmp_path, run_is_primary):
-    pytest.importorskip("pyarrow")
-    run = tmp_path / "new" / "run.recorded-run"
-    nested = run / "subdir" / "mirror.mcap"
-    primary, mirror = (run, nested) if run_is_primary else (nested, run)
-    with pytest.raises(ValueError, match="file destination .* is inside recorded-run destination"):
-        Pipeline().record(RecordConfig(primary, mirrors=(mirror,)), steps=1, dt=.1)
+@pytest.mark.parametrize("outer_is_primary", [True, False])
+@pytest.mark.parametrize(("outer_suffix", "inner_suffix"), [
+    (".recorded-run", ".mcap"), (".recorded-run", ".recorded-run"), (".mcap", ".mcap"),
+])
+def test_recording_refuses_nested_destinations(tmp_path, outer_is_primary, outer_suffix, inner_suffix):
+    calls = []
+
+    class Count(Flow[None, None]):
+        def step(self, _):
+            calls.append(1)
+
+    with Pipeline() as pipe:
+        (Count() @ Rate(10)).named("count")
+    outer = tmp_path / "new" / f"outer{outer_suffix}"
+    inner = outer / "subdir" / f"inner{inner_suffix}"
+    primary, mirror = (outer, inner) if outer_is_primary else (inner, outer)
+    with pytest.raises(ValueError, match=r"^RecordConfig: destination .* is inside destination .*$"):
+        pipe.record(RecordConfig(primary, mirrors=(mirror,)), steps=1, dt=.1)
+    assert calls == []
     assert list(tmp_path.iterdir()) == []
 
 
