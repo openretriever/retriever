@@ -246,6 +246,14 @@ from retriever.rt.step import (
 
 With `strict_inputs=True`, each tick checks leaves whose dtype is a known boolean, integer, or floating dtype. Boolean leaves accept boolean values, integer leaves accept signed or unsigned integers, and floating leaves accept finite real integers and floats. Strict mode admits a value only if it is exactly representable in the input's declared dtype. The sample shape must match exactly, with one leading row axis in a batch. Pass `None` for a missing input. In a single step, `Masked(x, known=False)` marks the sample as missing. For numeric and boolean leaves, lists and tuples can nest only up to the leaf rank, and plain array payloads can have any shape. In a batch, a masked column still needs its row axis. On numeric and boolean leaves, the runtime checks only known elements in `Masked` and NumPy masked arrays. It preserves the shape and mask and fills unknown elements with zero of the declared dtype before evaluation. Pass one masked array or `Masked` for the whole column when it contains missing elements. A known NaN or infinity is invalid for a floating leaf. Numeric and boolean leaves reject structured inputs and field masks. Leaves with unknown dtype use default admission. Examples include an empty list or event stream with no `dtype=` and an empty array series with an incompatible initial value. Pass a supported `dtype=` to enable checking. Other leaf dtypes also accept this single-step missing placeholder and use the default rules for other values. For example, a NumPy string leaf yields `None` for `Masked(x, known=False)`. A rejected tick leaves the state available for retry or for `refuse()`. Under `strict_inputs`, `refuse()` records a column that fails the strict check as missing instead of raising.
 
+Strict input checks use the dtype and shape of the discovered source leaf or the stream passed in `inputs=`.
+With automatic discovery, let `h` be a source leaf.
+
+```python
+behavior(h, dtype=bool)         # Checks the leaf against bool
+behavior(h.on([]), dtype=bool)  # Input checks ignore the view declaration
+```
+
 Strict mode checks input values; values returned by callbacks such as apply() are not checked.
 For numeric and boolean leaves, strict mode accepts exact built-in `bool`, `int`, `float`, `list`, `tuple`, and `range` values, NumPy scalars, NumPy arrays and masked arrays, supported buffers, exact `Masked` wrappers, and tensors on the Torch backend. Supported buffers include `bytes`, `bytearray`, `memoryview`, `array.array`, and `ctypes` values that expose a supported buffer.
 

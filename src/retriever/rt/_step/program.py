@@ -1501,6 +1501,14 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     Leaves with unknown dtype use default admission, for example an empty list or
     event stream with no ``dtype=``, or an empty array series with an incompatible
     initial value. Pass a supported ``dtype=`` to enable checking.
+
+    Strict input checks use the dtype and shape of the discovered source leaf
+    or the stream passed in ``inputs=``.
+    With automatic discovery, let ``h`` be a source leaf.
+
+    behavior(h, dtype=bool)         # Checks the leaf against bool
+    behavior(h.on([]), dtype=bool)  # Input checks ignore the view declaration
+
     In a single step, a false scalar mask in ``Masked`` marks a sample as missing,
     including on string leaves. On numeric and boolean leaves, lists and tuples can nest
     only up to the leaf rank, and plain array payloads can have any shape.

@@ -22,6 +22,15 @@ under "Changed" or "Breaking changes".
   exact `Masked` wrappers, and tensors on the Torch backend. Subclasses of `int`,
   `float`, `list`, and `tuple` are rejected.
   `StepInputTypeError` reports all invalid columns before a tick advances.
+
+  Strict input checks use the dtype and shape of the discovered source leaf or the stream passed in `inputs=`.
+  With automatic discovery, let `h` be a source leaf.
+
+  ```python
+  behavior(h, dtype=bool)         # Checks the leaf against bool
+  behavior(h.on([]), dtype=bool)  # Input checks ignore the view declaration
+  ```
+
 - Arrow storage supports native `list<string>` columns from one-dimensional
   object arrays of list, tuple, or one-dimensional NumPy rows with at least one
   string item. Empty lists, null rows, and null items are supported. Tuple rows
