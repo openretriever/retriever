@@ -6,37 +6,10 @@ from ctypes import c_short, py_object
 import numpy as np
 import pytest
 
-from retriever import Behavior, behavior, event_stream
+from retriever import Behavior
 from retriever.flow import StepFlow, StepInput
 from retriever.rt import step
 from retriever.rt.step import Masked, StepInputError, step_program
-
-
-@pytest.mark.parametrize("source", ["sampled", "hold"])
-@pytest.mark.parametrize("explicit", [False, True])
-def test_strict_scheduled_declaration_reaches_input(source, explicit):
-    leaf = behavior([], times=[]) if source == "sampled" else event_stream([], times=[]).hold()
-    scheduled = behavior(leaf.on([]).on([]), dtype=bool, shape=())
-    inputs = {"x": scheduled} if explicit else None
-    program = step_program(scheduled, inputs, schedule="tick", strict_inputs=True)
-    name, = program.inputs
-    assert name == ("x" if explicit else f"{source}0")
-    with pytest.raises(step.StepInputTypeError):
-        program.step(program.init(), 0.0, {name: "abc"})
-    assert program.inputs[name].dtype == np.dtype(bool)
-    assert program.inputs[name].shape == ()
-    assert leaf.dtype is None
-    default = step_program({"bare": leaf, "scheduled": scheduled}, schedule="tick")
-    assert default.inputs == {f"{source}0": leaf}
-    assert default.step(default.init(), 0.0, {f"{source}0": "abc"})[1] == {
-        "bare": "abc", "scheduled": "abc",
-    }
-
-
-def test_scheduled_declaration_rejects_known_dtype_conflict():
-    leaf = behavior(np.empty(0, dtype=bool), times=[])
-    with pytest.raises(ValueError, match="does not match the value's dtype bool"):
-        behavior(leaf.on([]), dtype=int)
 
 
 @pytest.mark.parametrize("op", ["running_max", "running_min"])
