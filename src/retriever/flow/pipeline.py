@@ -355,9 +355,9 @@ class Pipeline:
     def step(self, *, now: Optional[float] = None, dt: Optional[float] = None,
              honor_rates: bool = False, record: str | Path | RecordConfig | None = None) -> StepResult:
         """
-        By default a manual step runs every periodic flow once per call, whatever its rate.
-
         Execute one discrete step in-process for interactive debugging or unit tests.
+
+        By default a manual step runs every periodic flow once per call, whatever its rate.
         For full execution on backends, use `run(...)`.
 
         Args:

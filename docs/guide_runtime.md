@@ -82,10 +82,7 @@ for honor_rates in (True, False):
     with Pipeline("counter") as pipe:
         counter @ Rate(hz=100)
     for k in range(3):
-        if honor_rates:
-            pipe.step(now=k * 0.001, honor_rates=True)
-        else:
-            pipe.step(now=k * 0.001)
+        pipe.step(now=k * 0.001, honor_rates=honor_rates)
     pipe.close_stepper()
     label = "honor_rates=True" if honor_rates else "default"
     print(f"{label}: {counter.count}")
