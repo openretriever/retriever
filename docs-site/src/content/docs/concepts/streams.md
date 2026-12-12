@@ -646,11 +646,12 @@ A refused row updates that memory exactly as an ordinary step with the refused
 columns missing. Memory outside that closure is unchanged.
 Reducers receive the existing accumulator and must return their
 result without mutating it. A same-time retry uses the refused row's committed state, with
-pre-refusal state for any memory that read a strict-invalid column. Memory that
-depends only on time or the event log updates once per time, so a corrected step
-at the refused time does not advance it again.
-An input event used only as a schedule (`.on(event)`) does not make
-memory input-backed, and such memory updates once per time.
+pre-refusal state for any memory that read a strict-invalid column.
+Value operands determine per-time caching. Memory that depends only on time or
+the event log updates once per time, and a same-time retry reuses its cached output.
+Declared schedules count toward observer eligibility and the refusal closure.
+For example, `.on(start.rising())` can supply the input-backed rising-edge
+memory that makes an observer eligible.
 
 `step_parity()` compares once per distinct tick. Its `first_mismatch` entries contain `(t, actual, expected)`, and `refused` identifies compile, step, or tick errors.
 

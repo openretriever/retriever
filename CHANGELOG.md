@@ -45,9 +45,10 @@ under "Changed" or "Breaking changes".
   motivated the refusal API. Observers require `schedule="tick"` and batch
   refusal is unsupported. Refusal times must increase strictly, and a
   step can retry at the latest refusal time using the refused row's committed
-  state as prior state. Memory that depends only on time or the event log updates
-  once per time, so a corrected step at the refused time does not advance it again.
-  Per-sample accumulators that read inputs count the retried row again.
+  state. The retry restores the pre-refusal slot, including its update time,
+  for each memory node that read a strict-invalid column. Memory that depends
+  only on time or the event log updates once per time. Per-sample accumulators
+  that read inputs count the retried row again when they reuse the committed slot.
   `StepInputError` reports
   every missing required key and can be caught as either `KeyError` or
   `ValueError`.

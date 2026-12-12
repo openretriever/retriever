@@ -876,10 +876,11 @@ class StepProgram:
         Refusal times must strictly increase and follow the last admitted time.
         A corrected step at the latest refusal time uses the refused row's committed state
         and reruns memory that read a strict-invalid column from before the refusal.
-        Memory that depends only on time or the event log updates once per time,
-        so a corrected step at the refused time does not advance it again.
-        An input event used only as a schedule (``.on(event)``) does not make memory
-        input-backed, and such memory updates once per time.
+        Value operands determine per-time caching. Memory that depends only on time
+        or the event log updates once per time, and a same-time retry reuses its cached output.
+        Declared schedules count toward observer eligibility and the refusal closure.
+        For example, ``.on(start.rising())`` can supply the input-backed rising-edge
+        memory that makes an observer eligible.
         Batch refusal is unsupported.
         """
         if isinstance(state, BatchState):

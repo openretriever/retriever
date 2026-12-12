@@ -232,13 +232,16 @@ Batch refusal is unsupported.
 `refuse` emits no outputs and leaves `state.t` at the last admitted time.
 
 The next `step` can use the latest refusal time or a later time. A same-time
-retry uses the refused row's committed state as prior state.
-Memory that depends only on time or the event log updates once per time, so a
-corrected step at the refused time does not advance it again.
-For example, if the observer
-already saw a rising start, the same start signal on the retry yields no second
-edge. Time integrators see zero elapsed time at that observer on the retry.
-Per-sample accumulators that read inputs count the retried row again.
+retry uses the refused row's committed state and restores the pre-refusal slot,
+including its update time, for each memory node that read a strict-invalid column.
+Value operands determine per-time caching. Memory that depends only on time or
+the event log updates once per time, and a same-time retry reuses its cached output.
+Declared schedules count toward observer eligibility and the refusal closure.
+For example, `.on(start.rising())` can supply the input-backed rising-edge
+memory that makes an observer eligible.
+When an input-backed observer reuses its committed slot, a start signal it
+already saw produces no second edge, a time integrator sees zero elapsed time,
+and a per-sample accumulator counts the retried row again.
 One benchmark corpus of 158 traces motivated the refusal API.
 
 ## 3. Binding Recorded Series and Arrow `Storage`
