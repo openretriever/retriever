@@ -1,8 +1,9 @@
 import math
 from sys import float_info
 
-import numpy as np
 import pytest
+
+np = pytest.importorskip("numpy")
 
 
 def test_row_recorder_keeps_trailing_rows_events_and_masks(tmp_path):
