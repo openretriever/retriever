@@ -263,6 +263,7 @@ class StepProgram:
         self._ids: Dict[int, int] = {}
         self._keep: List[Any] = []
         self._consts: Dict[int, _V] = {}
+        self._torch_clock_meta: dict[int, _bv.Meta] = {}
         self._weak_int_checks: dict[int, tuple[tuple[int, int], ...]] = {}
         self._large_int_constants: dict[int, int] = {}
         self._input_nodes: Dict[str, int] = {}
@@ -528,6 +529,8 @@ class StepProgram:
                     self._consts[idx] = constant
             return
         if op == "time":
+            if self._torch is not None:
+                self._torch_clock_meta[idx] = _bv.Meta(_np().dtype("float64"), ())
             return
         if op == "fold":
             stream = e.params["stream"]
@@ -561,6 +564,13 @@ class StepProgram:
                 f"step_program: {_describe(s)} at {path} is a data source; list it in inputs= "
                 "(or pass inputs=None to take every sampled and held source)")
         if op in _POINTWISE:
+            if self._torch is not None and any(arg in self._torch_clock_meta for arg in args):
+                metas = [self._torch_clock_meta[arg] if arg in self._torch_clock_meta else _meta(operand)
+                         for arg, operand in zip(args, e.operands)]
+                if op == "on":
+                    self._torch_clock_meta[idx] = metas[0]
+                else:
+                    self._torch_clock_meta[idx] = _bv.Meta(*_bv.pointwise_meta(op, metas, e.params))
             if self._torch is None and all(a in self._consts for a in args):
                 # A constant subgraph: evaluate it once.
                 self._consts[idx] = _ingest(s.at(0.0))
@@ -616,7 +626,7 @@ class StepProgram:
             if op in ("scan",):
                 self.host_nodes.append(f"scan at {path}")
             if self._torch is not None and op == "prev" and e.params["initial"] is not None:
-                sample = e.operands[0]
+                sample = self._torch_clock_meta.get(args[0], e.operands[0])
                 initial = self._torch.ingest(e.params["initial"], self._torch.torch.device("cpu"))
                 dtype = self._torch._numpy_dtype(initial.data.dtype)
                 if (sample.shape != initial.data.shape or sample.dtype is None
