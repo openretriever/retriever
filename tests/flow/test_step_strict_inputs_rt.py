@@ -633,11 +633,23 @@ def test_strict_batch_output_can_feed_the_next_step(batch_backend):
     ids = [0, 1, 2]
     state, out = program.step_batch(None, 0.0, {"x": Masked(values, [True, True, False])}, row_ids=ids)
     _, fed_back = program.step_batch(state, 1.0, {"x": out}, row_ids=ids)
+    if options["backend"] == "torch":
+        assert all(isinstance(result, Masked) for result in expected)
+        assert [result.known.item() for result in expected] == [True, True, False]
+        expected = [result.data.item() if result.known.item() else None for result in expected]
     assert expected == [-1, 2**63 - 1, None]
     for result in (out, fed_back):
         assert str(result.data.dtype).split(".")[-1] == "int64"
         assert result.known.tolist() == [True, True, False]
         assert result.data.tolist() == [-1, 2**63 - 1, 0]
+
+
+def test_strict_batch_rejects_masked_foreign_type_before_shape(batch_backend):
+    options, _ = batch_backend
+    x = Behavior.sampled([0.0], [0.0])
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True, **options)
+    with pytest.raises(step.StepInputTypeError, match="unsupported input type PretendArray"):
+        program.step_batch(None, 0.0, {"x": Masked(PretendArray(), True)}, row_ids=[0])
 
 
 @pytest.mark.parametrize("dtype, value, reason", [

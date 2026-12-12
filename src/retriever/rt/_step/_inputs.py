@@ -357,7 +357,7 @@ def admit_input(value: Any, dtype: Any, shape: tuple[int, ...] | None,
         elif data is None:
             data = _as_array(value, np)
             if data is None:
-                if known is None and not _is_scalar(value, np):
+                if not _is_scalar(value, np) and (known is None or bool(known.any())):
                     return original, _unsupported_type(value)
                 data = np.empty((), dtype=object)
                 data[()] = value
