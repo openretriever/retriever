@@ -18,12 +18,13 @@ import base64
 import errno
 import io
 import json
+import math
 import os
 import stat
 import zlib
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType
@@ -136,39 +137,21 @@ class RecordingReader(Protocol):
         ...
 
 
-class _RecordedRunSink:
-    """Translate step results into rows for the Arrow recorder."""
+@dataclass
+class _RecordedRunRows:
+    """Prepare and validate one row for all recorded-run destinations."""
 
-    def __init__(self, path: Path):
-        self.path = path
-        self._writer = None
-        self._held: dict[str, Any] = {}
-        self._epoch: int | None = None
-        self._time_offset = 0.
-        self._row_time: float | None = None
-        self._sample_time: float | None = None
-        self._sample_sim_flows: set[str] = set()
+    held: dict[str, Any] = field(default_factory=dict)
+    epoch: int | None = None
+    time_offset: float = 0.
+    row_time: float | None = None
+    sample_time: float | None = None
+    sample_sim_flows: set[str] = field(default_factory=set)
 
-    def open(self) -> None:
-        from retriever.storage import RowRecorder, arrow_module
-
-        if self._writer is None:
-            writer = RowRecorder(self.path)
-            arrow_module()
-            self._writer = writer
-            self._held.clear()
-            self._epoch = None
-            self._time_offset = 0.
-            self._row_time = None
-            self._sample_time = None
-            self._sample_sim_flows.clear()
-
-    def write_step(self, result: Any, step_idx: int) -> None:
+    def prepare_step(self, result: Any, step_idx: int) -> tuple[dict[str, Any], _RecordedRunRows]:
         from retriever.flow.step_flow import StepInput, StepOutput
         from retriever.rt.step import IOView
 
-        if self._writer is None:
-            raise RuntimeError("recorded-run sink must be open")
         executed = set(result.executed)
         flows = getattr(result, "_flow_ids", ()) or tuple(result.executed)
         row = {"run.tick": step_idx, **{f"{name}.fired": name in executed for name in flows}}
@@ -179,7 +162,7 @@ class _RecordedRunSink:
             row[path] = value
 
         sample_time = None
-        epoch = self._epoch
+        epoch = self.epoch
         sim_flows: set[str] = set()
         samples = {name: output for name, output in result.outputs.items()
                    if name in executed and isinstance(output, StepInput)}
@@ -207,7 +190,7 @@ class _RecordedRunSink:
             for name, value in dict(getattr(sample, "_sim_writes", ())).items():
                 put(f"effect.{name.replace('/', '.')}", _recorded_run_value(value))
 
-        held = self._held.copy()
+        held = self.held.copy()
         for flow, output in result.outputs.items():
             if isinstance(output, StepOutput):
                 values = output.values
@@ -222,43 +205,45 @@ class _RecordedRunSink:
                     held[f"{flow}.{path}"] = _recorded_run_value(value)
 
         try:
-            row_time = float(result.now + self._time_offset if sample_time is None else sample_time)
+            row_time = float(result.now + self.time_offset if sample_time is None else sample_time)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("RowRecorder: expected a finite row time") from exc
-        offset = self._time_offset if sample_time is None else row_time - result.now
-        if self._row_time is not None and row_time <= self._row_time:
+        if not math.isfinite(row_time):
+            raise ValueError("RowRecorder: expected finite, nondecreasing row times")
+        offset = self.time_offset if sample_time is None else row_time - result.now
+        if self.row_time is not None and row_time <= self.row_time:
             flows = ", ".join(samples)
-            if sample_time is not None and row_time < self._row_time:
-                self._raise_sample_clock_error(row_time, self._row_time, flows, sim_flows, epoch, step_idx)
+            if sample_time is not None and row_time < self.row_time:
+                self._raise_sample_clock_error(row_time, self.row_time, flows, sim_flows, epoch, step_idx)
             sample_note = f" (sample from {flows})" if samples else ""
             raise ValueError(
                 f"recorded-run: row at tick {step_idx} has t={row_time} which does not advance past "
-                f"t={self._row_time}; replay by time needs strictly increasing rows{sample_note}"
+                f"t={self.row_time}; replay by time needs strictly increasing rows{sample_note}"
             )
         put("time_s", row_time)
         if epoch is not None:
             put("run.epoch", epoch)
         for path, value in held.items():
             put(path, value)
-        self._writer.append(row)
-        self._held = held
-        self._epoch = epoch
-        self._time_offset = offset
-        self._row_time = row_time
-        if sample_time is not None:
-            self._sample_time = row_time
-            self._sample_sim_flows = sim_flows
+        return row, _RecordedRunRows(
+            held=held,
+            epoch=epoch,
+            time_offset=offset,
+            row_time=row_time,
+            sample_time=self.sample_time if sample_time is None else row_time,
+            sample_sim_flows=self.sample_sim_flows if sample_time is None else sim_flows,
+        )
 
     def _raise_sample_clock_error(
         self, time: float, previous_row_time: float, flows: str, sim_flows: set[str], epoch: int | None, tick: int
     ) -> None:
-        if self._sample_time is not None and time < self._sample_time:
-            if sim_flows & self._sample_sim_flows:
+        if self.sample_time is not None and time < self.sample_time:
+            if sim_flows & self.sample_sim_flows:
                 raise ValueError(
                     f"recorded-run: simulator time went backward within epoch {epoch} at tick {tick} "
-                    f"(t={time} after t={self._sample_time}); a reset must start a new epoch"
+                    f"(t={time} after t={self.sample_time}); a reset must start a new epoch"
                 )
-        elif self._sample_time is not None:
+        elif self.sample_time is not None:
             raise ValueError(
                 f"recorded-run: {flows} sample clock fell behind the scheduler clock at tick {tick} "
                 f"(t={time} after t={previous_row_time})"
@@ -267,6 +252,27 @@ class _RecordedRunSink:
             f"recorded-run: input samples from {flows} (t={time}) are behind the recording's time axis "
             f"(t={previous_row_time}); one recorded run holds one sample clock"
         )
+
+
+class _RecordedRunSink:
+    """Persist prepared step rows with the Arrow recorder."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._writer = None
+
+    def open(self) -> None:
+        from retriever.storage import RowRecorder, arrow_module
+
+        if self._writer is None:
+            writer = RowRecorder(self.path)
+            arrow_module()
+            self._writer = writer
+
+    def write_step(self, result: Any, step_idx: int) -> None:
+        if self._writer is None:
+            raise RuntimeError("recorded-run sink must be open")
+        self._writer.append(result)
 
     def close(self) -> None:
         if self._writer is not None:
@@ -360,6 +366,7 @@ class CompositeRecordingSink:
         self._sinks = list(sinks)
         self._active_sinks: list[RecordingSink] | None = None
         self._claims: ExitStack | None = None
+        self._recorded_run_rows: _RecordedRunRows | None = None
 
     def _check_step_clock(
         self, supports_wall_time: Callable[[], bool], *, now: float | None = None, dt: float | None = None
@@ -414,6 +421,8 @@ class CompositeRecordingSink:
             opened.pop_all()
             self._claims = claims.pop_all()
         self._active_sinks = sinks
+        if any(isinstance(sink, _RecordedRunSink) for sink in sinks):
+            self._recorded_run_rows = _RecordedRunRows()
 
     @staticmethod
     def _distinct_sinks(
@@ -458,8 +467,16 @@ class CompositeRecordingSink:
     def write_step(self, result: Any, step_idx: int) -> None:
         if self._active_sinks is None:
             raise RuntimeError("recording sinks must be open")
+        prepared = None
+        if self._recorded_run_rows is not None:
+            prepared = self._recorded_run_rows.prepare_step(result, step_idx)
         for sink in self._active_sinks:
-            sink.write_step(result, step_idx)
+            if prepared is not None and isinstance(sink, _RecordedRunSink):
+                row, next_rows = prepared
+                sink.write_step(row, step_idx)
+                self._recorded_run_rows = next_rows
+            else:
+                sink.write_step(result, step_idx)
 
     def close(self) -> None:
         self._close(discard=False)
@@ -470,6 +487,7 @@ class CompositeRecordingSink:
     def _close(self, *, discard: bool) -> None:
         sinks, self._active_sinks = self._active_sinks, None
         claims, self._claims = self._claims, None
+        self._recorded_run_rows = None
         first_error: Optional[BaseException] = None
         with claims if discard and claims is not None else nullcontext():
             for sink in reversed(sinks or ()):

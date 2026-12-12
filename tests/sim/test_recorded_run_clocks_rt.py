@@ -243,7 +243,10 @@ def test_wrapper_steps_replacement_on_child_pipeline():
         parent.close_stepper()
 
 
-def test_recorded_run_refuses_times_that_tie_as_float64(tmp_path):
+@pytest.mark.parametrize("mcap_position", [None, "primary", "mirror"])
+def test_recorded_run_refuses_times_that_tie_as_float64(tmp_path, mcap_position):
+    from retriever.recording import read_node_stream_from_recording
+
     class PrecisionSource(Flow[None, StepInput]):
         n = 0
 
@@ -255,8 +258,14 @@ def test_recorded_run_refuses_times_that_tie_as_float64(tmp_path):
     with Pipeline() as pipe:
         (PrecisionSource() @ Rate(10)).named("source")
     path = tmp_path / "precision.recorded-run"
+    mcap = tmp_path / "precision.mcap"
+    config = path
+    if mcap_position is not None:
+        pytest.importorskip("mcap")
+        primary, mirror = (mcap, path) if mcap_position == "primary" else (path, mcap)
+        config = RecordConfig(primary, mirrors=(mirror,))
     try:
-        pipe.step(now=0., record=path)
+        pipe.step(now=0., record=config)
         with pytest.raises(ValueError, match="row at tick 1.*strictly increasing rows"):
             pipe.step(now=.1)
     finally:
@@ -264,6 +273,9 @@ def test_recorded_run_refuses_times_that_tie_as_float64(tmp_path):
     store = Storage.open(path)
     assert store.times.tolist() == [float(2**53)]
     assert Binding.from_storage(store).body("x").x.at(store.times[0]) == 0
+    if mcap_position is not None:
+        rows = read_node_stream_from_recording(mcap, "source")
+        assert [row["columns"]["body.x.x"] for _, row in rows] == [0]
 
 
 def test_blocking_wall_refusal_allows_logical_retry_to_same_path(tmp_path):
