@@ -646,8 +646,11 @@ A refused row updates that memory exactly as an ordinary step with the refused
 columns missing. Memory outside that closure is unchanged.
 Reducers receive the existing accumulator and must return their
 result without mutating it. A same-time retry uses the refused row's committed state, with
-pre-refusal state for any memory that read a strict-invalid column. Memory that depends only on time or the event log updates once per
-time, so a corrected step at the refused time does not advance it again.
+pre-refusal state for any memory that read a strict-invalid column. Memory that
+depends only on time or the event log updates once per time, so a corrected step
+at the refused time does not advance it again.
+An input event used only as a schedule (`.on(event)`) does not make
+memory input-backed, and such memory updates once per time.
 
 `step_parity()` compares once per distinct tick. Its `first_mismatch` entries contain `(t, actual, expected)`, and `refused` identifies compile, step, or tick errors.
 
@@ -674,10 +677,10 @@ assert out == {"warm": True, "steady": False}
 
 #### Strict input admission
 
-Set `strict_inputs=True` to check boolean, integer, and floating input columns against the leaf's type and sample shape before advancing a tick. Strict mode admits a value only if it is exactly representable in the input's declared dtype. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` for a missing input. In a single step, `Masked(anything, known=False)` represents a missing sample of any shape. In a batch, a masked column still needs its row axis. On numeric and boolean leaves, the runtime checks only known elements in `Masked` and NumPy masked arrays. It preserves the shape and mask and fills unknown elements with zero of the declared dtype before evaluation. Pass one masked array or `Masked` for the whole column when it contains missing elements. Other leaf dtypes use default input semantics. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time. Under `strict_inputs`, `refuse()` records a column that fails the strict check as missing instead of raising.
+Set `strict_inputs=True` to check boolean, integer, and floating input columns against the leaf's type and sample shape before advancing a tick. Strict mode admits a value only if it is exactly representable in the input's declared dtype. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` for a missing input. In a single step, `Masked(x, known=False)` marks the sample as missing. For numeric and boolean leaves, lists and tuples can nest only up to the leaf rank, and plain array payloads can have any shape. In a batch, a masked column still needs its row axis. On numeric and boolean leaves, the runtime checks only known elements in `Masked` and NumPy masked arrays. It preserves the shape and mask and fills unknown elements with zero of the declared dtype before evaluation. Pass one masked array or `Masked` for the whole column when it contains missing elements. Other leaf dtypes also accept this single-step missing placeholder and use the default rules for other values. For example, a NumPy string leaf yields `None` for `Masked(x, known=False)`. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time. Under `strict_inputs`, `refuse()` records a column that fails the strict check as missing instead of raising.
 
 Strict mode checks input values; values returned by callbacks such as apply() are not checked.
-Strict mode accepts built-in numbers, lists, tuples, arrays, buffers and Masked; other types, including subclasses of int, float, list and tuple, are rejected.
+For numeric and boolean leaves, strict mode accepts exact built-in `bool`, `int`, `float`, `list`, `tuple`, and `range` values, NumPy scalars, NumPy arrays and masked arrays, supported buffers, exact `Masked` wrappers, and tensors on the Torch backend. Supported buffers include `bytes`, `bytearray`, `memoryview`, `array.array`, and `ctypes` values that expose a supported buffer.
 
 ```python
 from retriever import Behavior

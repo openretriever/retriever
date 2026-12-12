@@ -275,8 +275,8 @@ class TemporalFlow:
             connect = pipeline.connect
 
         connect(
-            src=self,
-            dst=next,
+            self,
+            next,
             map=map,
             sync=sync,
             qsize=qsize,

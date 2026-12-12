@@ -868,6 +868,8 @@ class StepProgram:
         and reruns memory that read a strict-invalid column from before the refusal.
         Memory that depends only on time or the event log updates once per time,
         so a corrected step at the refused time does not advance it again.
+        An input event used only as a schedule (``.on(event)``) does not make memory
+        input-backed, and such memory updates once per time.
         Batch refusal is unsupported.
         """
         if isinstance(state, BatchState):
@@ -1485,7 +1487,9 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     ``schedule="tick"`` updates every memory node at every step.
     ``strict_inputs=True`` checks the shape of boolean, integer, and floating input columns and
     admits known values only if they are exactly representable in the input's declared dtype.
-    For a single step, a false scalar mask in ``Masked`` represents a missing sample of any shape.
+    In a single step, a false scalar mask in ``Masked`` marks a sample as missing,
+    including on string leaves. On numeric and boolean leaves, lists and tuples can nest
+    only up to the leaf rank, and plain array payloads can have any shape.
     Known floating values must be finite. Invalid columns raise
     :class:`StepInputTypeError` together after required input names have been checked.
     ``refusal_observers`` requires ``schedule="tick"`` and declares Behavior subgraphs used

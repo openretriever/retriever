@@ -13,7 +13,11 @@ under "Changed" or "Breaking changes".
   representation of known values on numeric and boolean leaves in NumPy and
   Torch. Known floating values must be finite. For these leaves, the runtime
   preserves input masks and fills unknown elements with zero of the declared
-  dtype. Other leaf dtypes use default input semantics.
+  dtype. All leaf dtypes accept the single-step missing placeholder.
+  Numeric and boolean leaves accept exact built-in `bool`, `int`, `float`, `list`,
+  `tuple`, and `range` types, NumPy scalars, supported NumPy arrays and buffers,
+  exact `Masked` wrappers, and tensors on the Torch backend. Subclasses of `int`,
+  `float`, `list`, and `tuple` are rejected.
   `StepInputTypeError` reports all invalid columns before a tick advances.
 - Arrow storage supports native `list<string>` columns from one-dimensional
   object arrays of list, tuple, or one-dimensional NumPy rows with at least one
