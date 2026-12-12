@@ -6,10 +6,65 @@ from ctypes import c_short, py_object
 import numpy as np
 import pytest
 
-from retriever import Behavior
+from retriever import Behavior, behavior, event_stream
 from retriever.flow import StepFlow, StepInput
 from retriever.rt import step
 from retriever.rt.step import Masked, StepInputError, step_program
+
+
+@pytest.mark.parametrize("source", ["sampled", "hold"])
+def test_strict_scheduled_declaration_applies_when_bound(source):
+    leaf = behavior([], times=[]) if source == "sampled" else event_stream([], times=[]).hold()
+    view = behavior(leaf.on([]).on([]), dtype=bool, shape=())
+    discovered = step_program(view, schedule="tick", strict_inputs=True)
+    name = f"{source}0"
+    assert discovered.inputs[name] is leaf
+    assert discovered.step(discovered.init(), 0.0, {name: "abc"})[1] == "abc"
+
+    explicit = step_program(view, inputs={"x": view}, schedule="tick", strict_inputs=True)
+    with pytest.raises(step.StepInputTypeError):
+        explicit.step(explicit.init(), 0.0, {"x": "abc"})
+
+
+def test_strict_discovered_input_uses_shape_declared_on_leaf():
+    leaf = Behavior.sampled([], np.empty((0, 2), dtype=bool), initial=np.array([True]))
+    program = step_program(behavior(leaf.on([]), shape=(2,)), schedule="tick", strict_inputs=True)
+    assert program.inputs["sampled0"] is leaf
+    assert leaf.dtype == np.dtype(bool)
+    assert leaf.shape is None
+    np.testing.assert_array_equal(program.step(program.init(), 0.0, {"sampled0": [True]})[1], [True])
+    _, batch = program.step_batch(None, 0.0, {"sampled0": [[True], [False]]}, row_ids=[10, 20])
+    np.testing.assert_array_equal(batch.data, [[True], [False]])
+    assert np.all(batch.known)
+
+    declared = behavior(leaf, shape=(2,))
+    program = step_program(declared.on([]), schedule="tick", strict_inputs=True)
+    assert program.inputs["sampled0"] is declared
+    with pytest.raises(step.StepInputTypeError, match="expected sample shape"):
+        program.step(program.init(), 0.0, {"sampled0": [True]})
+    with pytest.raises(step.StepInputTypeError, match="expected .*shape"):
+        program.step_batch(None, 0.0, {"sampled0": [[True], [False]]}, row_ids=[10, 20])
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_strict_named_hold_uses_its_own_metadata(declared):
+    hold = event_stream([], times=[]).hold()
+    if declared:
+        hold = behavior(hold, dtype=bool)
+    view = behavior(hold.on([]).on([]), dtype=bool)
+    outputs = {"plain": hold, "view": view}
+    program = step_program(outputs, inputs={"x": hold}, schedule="tick", strict_inputs=True)
+    assert program.inputs["x"] is hold
+    if declared:
+        with pytest.raises(step.StepInputTypeError):
+            program.step(program.init(), 0.0, {"x": "abc"})
+        discovered = step_program(view, schedule="tick", strict_inputs=True)
+        with pytest.raises(step.StepInputTypeError):
+            discovered.step(discovered.init(), 0.0, {"hold0": "abc"})
+    else:
+        assert program.step(program.init(), 0.0, {"x": "abc"})[1] == {
+            "plain": "abc", "view": "abc",
+        }
 
 
 @pytest.mark.parametrize("op", ["running_max", "running_min"])
