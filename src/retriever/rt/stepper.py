@@ -612,7 +612,7 @@ class PipelineStepper:
             the arrival state independently.
 
         Args:
-            now: Optional wall-clock timestamp to associate with this step.
+            now: The step's logical time when supplied.
             dt: If provided, advance an internal logical clock by `dt` seconds.
 
         Returns:

@@ -198,7 +198,9 @@ each flow's `.fired` flag, the base tick index in `run.tick`, the simulator
 epoch in `run.epoch`, and the current tick's applied writes in `effect.*`.
 The `time_s` column uses the current input sample's time when available.
 Between samples it advances on the scheduler clock, using the offset from the
-last sample. Each recorded run has one sample clock. Start a new recording
+last sample. Rows must have strictly increasing stored times. On a tie or a
+backward time, the step raises and the rows written so far stay readable.
+Each recorded run has one sample clock. Start a new recording
 when a simulator reset starts a new epoch. Pipelines with different rates or
 triggered flows require logical time for recorded runs. Use `run_logical()`
 or manual steps with `dt=` or `now=`. Slashes in input paths and output names

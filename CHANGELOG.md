@@ -137,9 +137,11 @@ under "Changed" or "Breaking changes".
   run holds one sample clock and ends at a simulator epoch change. Wall-clock
   recorded runs refuse pipelines with different rates or triggered flows.
   Use `run_logical()` or pass `dt=` or `now=` when stepping.
-- Opening an MCAP or RRD writer replaces an existing destination, even if a
-  later startup action or step fails. Failed startup removes new recording
-  files. Recorded-run destinations must be new paths or empty directories.
+- A recording supports at most one `.rrd` destination across the primary and
+  mirrors. Opening an MCAP or RRD writer replaces an existing destination,
+  even if a later startup action or step fails. Failed startup removes the
+  new recording destinations it claimed. A `.recorded-run` destination can
+  be a new path or an existing empty directory.
 - Reject occupied `.recorded-run` targets before stepping and preserve their
   contents.
 - Refusing a row requires declared observers. `StepInputError` accepts an
