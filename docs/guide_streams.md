@@ -636,6 +636,8 @@ Torch supports `between`, `default`, `norm`, fixed-shape indexing and `prev`, so
 
 Set `strict_inputs=True` to check boolean, integer, and floating input columns against the leaf's type and sample shape before advancing a tick. Strict mode admits a value only if it is exactly representable in the input's declared dtype. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` for a missing input. In a single step, `Masked(anything, known=False)` represents a missing sample of any shape. In a batch, a masked column still needs its row axis. On numeric and boolean leaves, the runtime checks only known elements in `Masked` and NumPy masked arrays. It preserves the shape and mask and fills unknown elements with zero of the declared dtype before evaluation. Pass one masked array or `Masked` for the whole column when it contains missing elements. Other leaf dtypes use default input semantics. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time.
 
+Strict mode checks input values; values returned by callbacks such as apply() are not checked.
+
 ```python
 from retriever import Behavior
 from retriever.rt.step import StepInputTypeError, step_program

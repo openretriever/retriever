@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
-from retriever.rt._step._inputs import is_missing_mask
+from retriever.rt._step._inputs import has_nested_mask, is_missing_mask
 from retriever.rt._step._types import Masked, StepCompileError, _row_id_tuple
 
 if TYPE_CHECKING:
@@ -72,6 +72,9 @@ class TorchKernels:
                 if missing_placeholders:
                     known = self._import(v.known)
                     if is_missing_mask(known, self.torch):
+                        if has_nested_mask(v.data, np_module()):
+                            # Leave malformed wrappers for admission without importing their payload.
+                            return Masked(v.data, False)
                         return None
                     return Masked(self._import(v.data), known)
                 return Masked(self._import(v.data), self._import(v.known))

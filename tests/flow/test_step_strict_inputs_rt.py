@@ -1,6 +1,7 @@
 import pickle
 from array import array
 from collections import deque
+from ctypes import c_short
 
 import numpy as np
 import pytest
@@ -29,7 +30,6 @@ def test_strict_running_extrema_keep_uint64_on_batch_feedback(op):
 
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(("container", "reason"), [
-    ("masked-row", "nested masked arrays are not supported; pass one masked array or Masked"),
     ("deque", "unsupported container deque; pass a list, tuple or array"),
     ("generator", "unsupported container generator; pass a list, tuple or array"),
     ("set", "unsupported container set; pass a list, tuple or array"),
@@ -37,22 +37,84 @@ def test_strict_running_extrema_keep_uint64_on_batch_feedback(op):
 def test_strict_rejects_unsupported_containers(batched, container, reason):
     x = Behavior.sampled([0.0], [[0.0, 0.0]])
     program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
-    if container == "masked-row":
-        value = [np.ma.array([1.5, 99.0], mask=[False, True])]
-        if not batched:
-            x = Behavior.sampled([0.0], [[[0.0, 0.0]]])
-            program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
-    else:
-        make = {"deque": deque, "generator": lambda values: (v for v in values), "set": set}[container]
-        value = make([2**53 + 1, 1.0])
-        if batched:
-            value = [value] if container == "set" else make([value])
+    make = {"deque": deque, "generator": lambda values: (v for v in values), "set": set}[container]
+    value = make([2**53 + 1, 1.0])
+    if batched:
+        value = [value] if container == "set" else make([value])
     with pytest.raises(step.StepInputTypeError) as error:
         if batched:
             program.step_batch(None, 0.0, {"x": value}, row_ids=[0])
         else:
             program.step(program.init(), 0.0, {"x": value})
     assert error.value.invalid == {"x": reason}
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("case", ["masked-in-list", "masked-array-in-tuple", "wrapped-array", "wrapped-masked"])
+def test_strict_rejects_nested_masks(batched, case):
+    row = np.ma.array([1., 99.], mask=[False, True])
+    if case == "masked-in-list":
+        dtype, shape = np.bool_, (1, 2, 2)
+        value = [Masked([False, True], [True, False])]
+        column = [value] if batched else value
+    elif case == "masked-array-in-tuple":
+        dtype, shape = np.float64, (1, 2)
+        column = [(row,)] if batched else (row,)
+    elif case == "wrapped-array":
+        dtype, shape = np.float64, (2,)
+        column = Masked(row[None] if batched else row, True)
+    else:
+        dtype, shape = np.float64, (2,)
+        inner = Masked([[1., 99.]] if batched else [1., 99.], [True, False])
+        column = Masked(inner, False)
+    x = Behavior(lambda _: None, dtype=dtype, shape=shape)
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    with pytest.raises(step.StepInputTypeError) as error:
+        if batched:
+            program.step_batch(None, 0.0, {"x": column}, row_ids=[0])
+        else:
+            program.step(program.init(), 0.0, {"x": column})
+    assert error.value.invalid == {"x": "one mask per column; pass one Masked or one masked array"}
+
+
+@pytest.mark.parametrize(("dtype", "shape", "raw", "expected"), [
+    (np.uint8, (2,), b"\x01\x02", [1, 2]),
+    (np.uint8, (2,), bytearray(b"\x01\x02"), [1, 2]),
+    (np.int16, (), c_short(12), 12),
+])
+def test_strict_buffer_exporters_match_memoryview(dtype, shape, raw, expected):
+    x = Behavior(lambda _: None, dtype=dtype, shape=shape)
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    for value in (memoryview(raw), raw):
+        _, single = program.step(program.init(), 0.0, {"x": value})
+        _, batch = program.step_batch(None, 0.0, {"x": [value]}, row_ids=[0])
+        assert np.asarray(single).tolist() == expected
+        assert batch.data.tolist() == [expected]
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("batched", [False, True])
+def test_strict_integer_overflow_reports_column_error(batched):
+    dtype = np.dtype(np.longdouble)
+    x = Behavior(lambda _: None, dtype=dtype, shape=())
+    program = step_program(x, {"x": x}, schedule="tick", strict_inputs=True)
+    value = 2 ** np.finfo(dtype).maxexp
+    with pytest.raises(step.StepInputTypeError) as error:
+        if batched:
+            program.step_batch(None, 0.0, {"x": [value]}, row_ids=[0])
+        else:
+            program.step(program.init(), 0.0, {"x": value})
+    assert error.value.invalid == {"x": f"integer not exactly representable as {dtype.name}"}
+
+
+def test_strict_inputs_do_not_check_apply_return_dtype():
+    x = Behavior.sampled([0.0], [False])
+    output = x.apply(lambda _: np.array([-1], dtype=np.int8), dtype=np.uint64, shape=(1,))
+    program = step_program(output, {"x": x}, schedule="tick", strict_inputs=True)
+    _, single = program.step(program.init(), 0.0, {"x": True})
+    _, batch = program.step_batch(None, 0.0, {"x": [True]}, row_ids=[0])
+    assert single.tolist() == [-1]
+    assert batch.data.tolist() == [[-1]]
 
 
 @pytest.mark.parametrize("batched", [False, True])

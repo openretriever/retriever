@@ -998,11 +998,11 @@ class StepProgram:
         return {name: columns[name] for name in names}
 
     def _check_input_types(self, t: float, inputs: dict[str, Any], batch_size: int | None,
-                           *, refusing: bool = False) -> None:
+                           *, device: Any = None, refusing: bool = False) -> None:
         invalid = {}
         for name, value in inputs.items():
             stream = self._nodes[self._input_nodes[name]].stream
-            admitted, reason = admit_input(value, stream.dtype, stream.shape, batch_size, self._torch)
+            admitted, reason = admit_input(value, stream.dtype, stream.shape, batch_size, self._torch, device=device)
             if admitted is not value:
                 inputs[name] = admitted
             if reason is not None:
@@ -1032,7 +1032,7 @@ class StepProgram:
             inputs, device = tensor.prepare(
                 inputs, previous, missing_placeholders=self._strict_inputs and batch_size is None)
         if self._strict_inputs and not numpy_row:
-            self._check_input_types(t, inputs, batch_size, refusing=refusing)
+            self._check_input_types(t, inputs, batch_size, device=device, refusing=refusing)
         slots = list(previous_slots)
         values: List[Any] = [None] * len(self._nodes)
         tick = None
