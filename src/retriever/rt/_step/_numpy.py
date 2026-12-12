@@ -46,6 +46,9 @@ class _V:
     def __init__(self, d: Any, k: Any, p: bool, sel: Any = None, raw: Any = _NORAW):
         self.d, self.k, self.p, self.sel, self.raw = d, k, p, sel, raw
 
+    def __reduce__(self) -> tuple:
+        return _V, (self.d, self.k, self.p, self.sel, self.raw)
+
 
 _CACHE: Dict[str, Any] = {}
 

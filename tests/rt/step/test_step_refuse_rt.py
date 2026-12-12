@@ -594,6 +594,21 @@ def _pickle_round_trip(state):
     return pickle.loads(pickle.dumps(state))
 
 
+@pytest.mark.parametrize("protocol", range(6))
+@pytest.mark.parametrize("refused", [False, True], ids=["admitted", "refused"])
+def test_refusal_state_round_trips_through_pickle_protocols(protocol, refused):
+    x = Behavior.sampled([0.], [False])
+    clock = (Behavior.time().on(x) >= 1.).rising().fold(0, operator.add).on(x)
+    observer = x.rising().fold(0, operator.add).on(x) + clock
+    prog = step_program(observer, {"x": x}, schedule="tick", refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 0., {"x": False})
+    if refused:
+        state = prog.refuse(state, 1., {"x": None})
+    restored = pickle.loads(pickle.dumps(state, protocol=protocol))
+    _, out = prog.step(restored, 1., {"x": True})
+    assert out == 2
+
+
 @pytest.mark.parametrize("restore", [deepcopy, _pickle_round_trip], ids=["deepcopy", "pickle"])
 @pytest.mark.parametrize("case", ["public", "callback", "rising"])
 def test_refusal_clock_cache_survives_state_round_trip(restore, case):
