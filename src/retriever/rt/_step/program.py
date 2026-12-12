@@ -91,7 +91,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, 
 
 from retriever.flow import _behavior_values as _bv
 from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE, _built_events, _is_source_leaf
-from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
+from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta, behavior
 from retriever.rt._step import _numpy
 from retriever.rt._step._inputs import admit_input, checks_dtype
 from retriever.rt._step._numpy import (
@@ -285,6 +285,8 @@ class StepProgram:
                 raise StepCompileError(f"step_program: refusal_observers[{i}] is not reachable from the outputs")
             observer_roots.append(index)
         if self._auto_inputs:
+            if self._strict_inputs:
+                self._declare_scheduled_inputs()
             nodes = [node for node in self._nodes if node.op == "input"]
             reserved = {node.run for node in nodes if node.run is not None}
             for ordinal, node in enumerate(nodes):
@@ -312,6 +314,19 @@ class StepProgram:
             n.op in ("time", "held_time", "held_for", "accumulated_when") for n in self._nodes)
 
     # compile --------------------------------------------------------------------------------
+
+    def _declare_scheduled_inputs(self) -> None:
+        """Apply declarations on schedule wrappers to the inputs they expose."""
+        for node in self._nodes:
+            if node.op != "on" or node.stream.dtype is None:
+                continue
+            if node.stream.expr.operands[0].dtype is not None:
+                continue
+            operand = self._nodes[node.args[0]]
+            while operand.op == "on":
+                operand = self._nodes[operand.args[0]]
+            if operand.op == "input":
+                operand.stream = behavior(operand.stream, dtype=node.stream.dtype, shape=node.stream.shape)
 
     def _compile_refusal_dependencies(self, roots: list[int]) -> tuple[set[int], list[int]]:
         """Find the declared observers' dependencies and their input-less memory nodes."""
