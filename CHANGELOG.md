@@ -97,6 +97,8 @@ under "Changed" or "Breaking changes".
 
 ### Changed
 
+- Stream graph equality now compares operation parameter types and contents. Different container types (such as `dict` and `OrderedDict`) or different `OrderedDict` entry orders make graphs unequal.
+
 - `RecordConfig.format` now chooses the primary artifact's format. Paths ending in `.recorded-run` always select the Arrow recorded-run format.
 
 - During forward sampling of a growing log, `EventStream.fold(initial, fn)`
