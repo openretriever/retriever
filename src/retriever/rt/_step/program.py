@@ -320,7 +320,8 @@ class StepProgram:
         ]
         reads_input: list[bool] = []
         for node in self._nodes:
-            reads_input.append(node.op == "input" or any(reads_input[i] for i in deps[node.index]))
+            # Refusal observers run in tick mode, so schedules do not supply values.
+            reads_input.append(node.op == "input" or any(reads_input[i] for i in node.args))
 
         def subgraph(todo: list[int]) -> set[int]:
             seen: set[int] = set()

@@ -208,8 +208,27 @@ def test_same_time_retry_keeps_inputless_memory_slot(kind):
     assert len(admitted.slots) == prog._n_slots
 
 
-@pytest.mark.parametrize("seed", range(8))
-def test_inputless_observer_memory_matches_single_tick_history(seed):
+@pytest.mark.parametrize("event_schedule", [False, True], ids=["sample-schedule", "event-schedule"])
+def test_same_time_retry_reuses_scan_with_input_schedule(event_schedule):
+    x = Behavior.sampled([0.], [False])
+    clock = Behavior.time().on(x.rising() if event_schedule else x)
+    memory = clock.scan(0., lambda acc, t, dt, value: acc + value)
+    observer = memory + x.prev(False).default(False)
+    prog = step_program(dict(clock=memory, observer=observer), {"x": x}, schedule="tick",
+                        refusal_observers=[observer])
+    ordinary, _ = prog.step(prog.init(), 1., {"x": False})
+    retried = prog.refuse(ordinary, 2., {"x": None})
+    for t in (2., 3.):
+        ordinary, expected = prog.step(ordinary, t, {"x": True})
+        retried, out = prog.step(retried, t, {"x": True})
+        assert out == expected, f"t={t}"
+
+
+@pytest.mark.parametrize(("seed", "event_schedule"), [
+    *((seed, False) for seed in range(8)),
+    pytest.param(0, True, id="event-schedule"),
+])
+def test_inputless_observer_memory_matches_single_tick_history(seed, event_schedule):
     rng = Random(seed)
     x = Behavior.sampled([0.], [0.])
     time = Behavior.time().on(x)
@@ -219,6 +238,9 @@ def test_inputless_observer_memory_matches_single_tick_history(seed):
         elapsed=(time >= 3.).accumulated_when(),
         log=event_stream([(i, rng.randint(1, 5)) for i in range(1, 100)]).fold(0, operator.add).on(x),
     )
+    if event_schedule:
+        event_time = Behavior.time().on((x > 0).rising())
+        memory["event_count"] = event_time.scan(0, lambda acc, t, dt, v: acc + 1)
     observer = x.prev(0.).default(0.) + sum(memory.values())
     prog = step_program(dict(observer=observer, **memory), {"x": x}, schedule="tick",
                         refusal_observers=[observer])
@@ -484,6 +506,17 @@ def test_refusal_observer_must_be_reachable_and_have_input_memory(case):
     output = x if case == "unreachable" else observer
     with pytest.raises(StepCompileError, match=r"refusal_observers\[0\]"):
         step_program(output, inputs={"x": x}, schedule="tick", refusal_observers=[observer])
+
+
+def test_schedule_only_observer_reaches_input_backed_rising_memory():
+    x = Behavior.sampled([0.], [False])
+    rises = x.rising()
+    observer = Behavior.time().on(rises).scan(0., lambda acc, t, dt, value: acc + value)
+    prog = step_program(observer, {"x": x}, schedule="tick", refusal_observers=[observer])
+    state, _ = prog.step(prog.init(), 1., {"x": False})
+    refused = prog.refuse(state, 2., {"x": None})
+    _, out = prog.step(refused, 2., {"x": True})
+    assert out == 3.
 
 
 def test_refusals_and_admissions_reject_earlier_times():
