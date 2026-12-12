@@ -1500,7 +1500,8 @@ def step_program(outputs: Any, inputs: Any = None, *, schedule: str = "own",
     of known values for leaves with a known boolean, integer, or floating dtype.
     Leaves with unknown dtype use default admission, for example an empty list or
     event stream with no ``dtype=``, or an empty array series with an incompatible
-    initial value. Pass a supported ``dtype=`` to enable checking.
+    initial value. Their shape is not checked either, even with ``shape=``.
+    Pass a supported ``dtype=`` to enable checking.
 
     Strict input checks use the dtype and shape of the discovered source leaf
     or the stream passed in ``inputs=``.
