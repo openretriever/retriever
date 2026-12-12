@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from retriever import Behavior, event_stream
-from retriever.rt.step import Masked, StepCompileError, StepInputError, step_program
+from retriever.rt.step import Masked, StepCompileError, StepInputError, StepInputTypeError, step_program
 from retriever.sim import Binding
 from retriever.sim.clock import frozen_after_reset, window_start
 
@@ -299,6 +299,37 @@ def test_refused_missing_rows_match_ordinary_observer_steps(seed):
         else:
             refused, actual = prog.step(refused, t, row)
             assert actual == expected, f"seed={seed}, tick={tick}, t={t}"
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_strict_refusal_matches_observer_step_with_missing_value(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    x = Behavior.sampled([0.], [True])
+    signal = Behavior.sampled([0.], [False])
+    outputs = {"previous": x.prev(), "edge": signal & ~signal.prev(False)}
+    program = step_program(outputs, {"x": x, "signal": signal}, schedule="tick",
+                           backend=backend, strict_inputs=True, refusal_observers=outputs.values())
+    before, _ = program.step(program.init(), 0., {"x": True, "signal": False})
+    invalid = {"x": "true", "signal": True}
+    with pytest.raises(StepInputTypeError) as error:
+        program.step(before, 1., invalid)
+    assert set(error.value.invalid) == {"x"}
+
+    ordinary, _ = program.step(before, 1., {"x": None, "signal": True})
+    refused = program.refuse(before, 1., invalid)
+    next_row = {"x": True, "signal": True}
+    _, expected = program.step(ordinary, 2., next_row)
+    _, actual = program.step(refused, 2., next_row)
+    assert {name: _scalar(value) for name, value in actual.items()} == {
+        name: _scalar(value) for name, value in expected.items()
+    } == {
+        "previous": None, "edge": False,
+    }
+    _, corrected = program.step(refused, 1., next_row)
+    assert {name: _scalar(value) for name, value in corrected.items()} == {
+        "previous": True, "edge": False,
+    }
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch"])

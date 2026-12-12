@@ -645,8 +645,8 @@ A [refusal observer](/concepts/simulators/#refused-rows) covers all memory its d
 A refused row updates that memory exactly as an ordinary step with the refused
 columns missing. Memory outside that closure is unchanged.
 Reducers receive the existing accumulator and must return their
-result without mutating it. A same-time retry uses the refused row's committed state
-as prior state. Memory that depends only on time or the event log updates once per
+result without mutating it. A same-time retry uses the refused row's committed state, with
+pre-refusal state for any memory that read a strict-invalid column. Memory that depends only on time or the event log updates once per
 time, so a corrected step at the refused time does not advance it again.
 
 `step_parity()` compares once per distinct tick. Its `first_mismatch` entries contain `(t, actual, expected)`, and `refused` identifies compile, step, or tick errors.
@@ -671,6 +671,32 @@ assert out == {"warm": True, "steady": False}
 - `StepCompileError` (a subclass of `TypeError`) is raised when a node cannot be compiled—for example, an opaque node (`Behavior(fn)`, `.map()`, `.lift2()`) not listed in `inputs=`, a memory node with no schedule, a non-constant `default` fill, `frozen_after` reading `Behavior.time()`, or an expression graph mutated in place into a cycle. The message names the failing node and its path from the output.
 - `Behavior.select(control, a, b)` compiles on the NumPy and Torch backends. Torch requires numeric or boolean branches. A missing control gives a missing result.
 - `StepFlow(prog)` from `retriever.flow` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
+
+#### Strict input admission
+
+Set `strict_inputs=True` to check boolean, integer, and floating input columns against the leaf's type and sample shape before advancing a tick. Strict mode admits a value only if it is exactly representable in the input's declared dtype. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` for a missing input. In a single step, `Masked(anything, known=False)` represents a missing sample of any shape. In a batch, a masked column still needs its row axis. On numeric and boolean leaves, the runtime checks only known elements in `Masked` and NumPy masked arrays. It preserves the shape and mask and fills unknown elements with zero of the declared dtype before evaluation. Pass one masked array or `Masked` for the whole column when it contains missing elements. Other leaf dtypes use default input semantics. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time. Under `strict_inputs`, `refuse()` records a column that fails the strict check as missing instead of raising.
+
+Strict mode checks input values; values returned by callbacks such as apply() are not checked.
+Strict mode accepts built-in numbers, lists, tuples, arrays, buffers and Masked; other types, including subclasses of int, float, list and tuple, are rejected.
+
+```python
+from retriever import Behavior
+from retriever.rt.step import StepInputTypeError, step_program
+
+door = Behavior.sampled([0.0], [False])
+program = step_program(door, inputs={"door": door}, schedule="tick", strict_inputs=True)
+state = program.init()
+
+try:
+    program.step(state, 1.0, {"door": "0"})
+except StepInputTypeError as error:
+    assert error.invalid == {"door": "unsupported input type str; pass a built-in number, list, tuple or array"}
+else:
+    raise AssertionError("expected the string to be rejected")
+
+state, is_open = program.step(state, 1.0, {"door": False})
+assert is_open is False
+```
 
 #### Live Torch batches
 

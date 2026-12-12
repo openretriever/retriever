@@ -9,6 +9,12 @@ under "Changed" or "Breaking changes".
 
 ### Added
 
+- Add `step_program(..., strict_inputs=True)` to check sample shapes and exact
+  representation of known values on numeric and boolean leaves in NumPy and
+  Torch. Known floating values must be finite. For these leaves, the runtime
+  preserves input masks and fills unknown elements with zero of the declared
+  dtype. Other leaf dtypes use default input semantics.
+  `StepInputTypeError` reports all invalid columns before a tick advances.
 - Arrow storage supports native `list<string>` columns from one-dimensional
   object arrays of list, tuple, or one-dimensional NumPy rows with at least one
   string item. Empty lists, null rows, and null items are supported. Tuple rows

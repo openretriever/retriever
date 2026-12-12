@@ -611,8 +611,8 @@ A [refusal observer](guide_sim.md#refused-rows) covers all memory its declared B
 A refused row updates that memory exactly as an ordinary step with the refused
 columns missing. Memory outside that closure is unchanged.
 Reducers receive the existing accumulator and must return their
-result without mutating it. A same-time retry uses the refused row's committed state
-as prior state. Memory that depends only on time or the event log updates once per
+result without mutating it. A same-time retry uses the refused row's committed state, with
+pre-refusal state for any memory that read a strict-invalid column. Memory that depends only on time or the event log updates once per
 time, so a corrected step at the refused time does not advance it again.
 
 ```python
@@ -639,6 +639,32 @@ assert out == {"warm": True, "steady": False}
 Torch division by zero marks each affected element unknown. NumPy `step()` raises `ZeroDivisionError` for zero divisors in scalar pairs. An out-of-range weak Python integer constant raises `OverflowError` when combined with an integer array. Runtime tensor integer arithmetic wraps on overflow. Complex arithmetic on CPU and CUDA and integer scalar division on CUDA can differ from NumPy by a few units in the last place. For finite, well-scaled results, use a relative tolerance of four machine epsilons at the result precision.
 
 Torch supports `between`, `default`, `norm`, fixed-shape indexing and `prev`, so `sequence(...)` also works in a live batch. Indexing and norm axes refer to each row's sample. Use the NumPy backend for boolean masks and Behavior-valued keys. A nonmissing `prev(initial)` must match the sample shape and safely cast to the sample dtype.
+
+#### Strict input admission
+
+Set `strict_inputs=True` to check boolean, integer, and floating input columns against the leaf's type and sample shape before advancing a tick. Strict mode admits a value only if it is exactly representable in the input's declared dtype. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` for a missing input. In a single step, `Masked(anything, known=False)` represents a missing sample of any shape. In a batch, a masked column still needs its row axis. On numeric and boolean leaves, the runtime checks only known elements in `Masked` and NumPy masked arrays. It preserves the shape and mask and fills unknown elements with zero of the declared dtype before evaluation. Pass one masked array or `Masked` for the whole column when it contains missing elements. Other leaf dtypes use default input semantics. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time. Under `strict_inputs`, `refuse()` records a column that fails the strict check as missing instead of raising.
+
+Strict mode checks input values; values returned by callbacks such as apply() are not checked.
+Strict mode accepts built-in numbers, lists, tuples, arrays, buffers and Masked; other types, including subclasses of int, float, list and tuple, are rejected.
+
+```python
+from retriever import Behavior
+from retriever.rt.step import StepInputTypeError, step_program
+
+door = Behavior.sampled([0.0], [False])
+program = step_program(door, inputs={"door": door}, schedule="tick", strict_inputs=True)
+state = program.init()
+
+try:
+    program.step(state, 1.0, {"door": "0"})
+except StepInputTypeError as error:
+    assert error.invalid == {"door": "unsupported input type str; pass a built-in number, list, tuple or array"}
+else:
+    raise AssertionError("expected the string to be rejected")
+
+state, is_open = program.step(state, 1.0, {"door": False})
+assert is_open is False
+```
 
 #### Finding when a check first failed
 

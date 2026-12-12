@@ -98,6 +98,7 @@ assert namespace == {
     "Masked": step.Masked,
     "StepCompileError": step.StepCompileError,
     "StepInputError": step.StepInputError,
+    "StepInputTypeError": step.StepInputTypeError,
     "step_parity": step.step_parity,
     "StepParity": step.StepParity,
 }

@@ -10,7 +10,9 @@ from retriever import Behavior, event_stream
 from retriever.flow import always, sequence
 from retriever.flow.types import TimedBuffer
 from retriever.rt._step._torch import TorchKernels
-from retriever.rt.step import FirstTicks, Masked, StepCompileError, StepProgram, step_parity, step_program
+from retriever.rt.step import (
+    FirstTicks, Masked, StepCompileError, StepInputTypeError, StepProgram, step_parity, step_program,
+)
 
 
 @pytest.fixture(params=["cpu", "cuda"])
@@ -36,6 +38,28 @@ class ForeignArray:
         self.exports += 1
         assert self.exports == 1
         return self.tensor.__dlpack__(stream=stream)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_strict_inputs_reject_foreign_producers_without_importing(tensor_device, batched):
+    torch, device = tensor_device
+    x = Behavior.sampled([0.0], [1.0])
+    program = step_program(x, {"x": x}, schedule="tick", backend="torch", strict_inputs=True)
+    data = torch.tensor([1.0] if batched else 1.0, dtype=torch.float64, device=device)
+    foreign = ForeignArray(data)
+
+    def run(value):
+        if batched:
+            return program.step_batch(None, 0.0, {"x": value}, row_ids=[0])[1]
+        return program.step(program.init(), 0.0, {"x": value})[1]
+
+    for value in (foreign, Masked(foreign, True)):
+        with pytest.raises(StepInputTypeError, match="unsupported input type ForeignArray"):
+            run(value)
+    assert foreign.exports == 0
+    result = run(Masked(data, torch.ones_like(data, dtype=torch.bool)))
+    assert result.data.device == device
+    assert result.data.tolist() == ([1.0] if batched else 1.0)
 
 
 def assert_same_value(result, expected, device, *, relative_eps=0):
