@@ -89,7 +89,38 @@ retriever run ir-validation   # prints the full IR as JSON
 
 ## Local `step()` is a debugger-friendly graph tick
 
-`pipe.step(dt=...)` advances the graph in one process: it samples each edge, calls each `Flow.step()`, and publishes outputs. This is intentionally a local debug tick, not a full backend scheduler: `Rate(...)` flows execute once per `step()` call, while `Trigger(...)` flows still wait for new inputs. Breakpoints inside `step()` fire in your own process, and the trace is reproducible. Use an async backend when you want wall-clock `Rate(...)` scheduling.
+`pipe.step(dt=...)` advances the graph in one process. The stepper samples inputs, runs the flows that are due, and publishes outputs. By default a manual step runs every periodic flow once per call, whatever its rate. `Trigger(...)` flows still wait for new inputs. Breakpoints inside `step()` fire in your own process, and the trace is reproducible. Use an async backend when you want wall-clock `Rate(...)` scheduling.
+
+With `honor_rates=True`, the 100 Hz counter runs at 0 ms and is due again at 10 ms.
+
+```python
+from retriever import Flow, Pipeline, Rate
+
+class Counter(Flow[None, None]):
+    def reset(self):
+        self.count = 0
+
+    def step(self, _):
+        self.count += 1
+
+for honor_rates in (True, False):
+    counter = Counter()
+    with Pipeline("counter") as pipe:
+        counter @ Rate(hz=100)
+    for k in range(3):
+        if honor_rates:
+            pipe.step(now=k * 0.001, honor_rates=True)
+        else:
+            pipe.step(now=k * 0.001)
+    pipe.close_stepper()
+    label = "honor_rates=True" if honor_rates else "default"
+    print(f"{label}: {counter.count}")
+```
+
+```text
+honor_rates=True: 1
+default: 3
+```
 
 ```python
 from retriever import Flow, Latest, Pipeline, Rate, Trigger, connect, io

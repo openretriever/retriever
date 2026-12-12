@@ -112,7 +112,7 @@ Architecture: `docs/architecture.md`.
 
 Preferred entry points:
 
-- `Pipeline.step(*, now=None, dt=None, honor_rates=False, record=None) -> StepResult` runs one in-process step. With `honor_rates=True`, a manual step that crosses one or more ticks of a periodic flow runs that flow once at the supplied time. Use `run_logical()` to execute every tick. `record` starts recording until `close_stepper()`.
+- `Pipeline.step(*, now=None, dt=None, honor_rates=False, record=None) -> StepResult` runs one in-process step. By default a manual step runs every periodic flow once per call, whatever its rate. With `honor_rates=True`, a manual step that crosses one or more ticks of a periodic flow runs that flow once at the supplied time. Use `run_logical()` to execute every tick. `record` starts recording until `close_stepper()`.
   Registering, replacing, removing, or renaming a flow while recording raises `ValueError`.
 - `Pipeline.run_logical(until, *, start=0.0, stop=None, record=None) -> list[StepResult]` runs on the combined Rate clock in `[start, until)`. It returns all results through the first tick for which `stop(result)` is true, inclusive.
 - `Pipeline.record(arg1, arg2=None, *, steps, dt=None, sleep_s=0.0, name="stream", visualize=False)` records manual steps. Pass a session path or a `RecordConfig` as `arg1`. For a legacy pickle stream, pass a handle followed by the output path.

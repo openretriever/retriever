@@ -64,6 +64,38 @@ print(res.executed)
 pipe.close_stepper()
 ```
 
+By default a manual step runs every periodic flow once per call, whatever its rate.
+With `honor_rates=True`, the 100 Hz counter runs at 0 ms and is due again at 10 ms.
+
+```python
+from retriever import Flow, Pipeline, Rate
+
+class Counter(Flow[None, None]):
+    def reset(self):
+        self.count = 0
+
+    def step(self, _):
+        self.count += 1
+
+for honor_rates in (True, False):
+    counter = Counter()
+    with Pipeline("counter") as pipe:
+        counter @ Rate(hz=100)
+    for k in range(3):
+        if honor_rates:
+            pipe.step(now=k * 0.001, honor_rates=True)
+        else:
+            pipe.step(now=k * 0.001)
+    pipe.close_stepper()
+    label = "honor_rates=True" if honor_rates else "default"
+    print(f"{label}: {counter.count}")
+```
+
+```text
+honor_rates=True: 1
+default: 3
+```
+
 More details: `docs/guides/debugging.md`.
 
 ### Record + replay (stepper-first)
