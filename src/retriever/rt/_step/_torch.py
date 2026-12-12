@@ -145,6 +145,25 @@ class TorchKernels:
         shape = (size, *value.data.shape)
         return Masked(value.data.expand(shape), value.known.expand(shape))
 
+    @staticmethod
+    def move_sample(value: Masked, device: torch.device) -> Masked:
+        return Masked(value.data.to(device, non_blocking=device.type == "cuda"),
+                      value.known.to(device, non_blocking=device.type == "cuda"))
+
+    def move_slot(self, slot: tuple, device: torch.device, *, logged_fold: bool) -> tuple:
+        if logged_fold:
+            _, acc, cursor, winner = slot
+            acc = self.move_fold_value(acc, device)
+            return acc[0].data, acc, cursor, winner
+        moved = []
+        for item in slot:
+            if isinstance(item, Masked):
+                item = self.move_sample(item, device)
+            elif isinstance(item, self.torch.Tensor):
+                item = item.to(device, non_blocking=device.type == "cuda")
+            moved.append(item)
+        return tuple(moved)
+
     def normalize_row_ids(self, row_ids: Any) -> tuple[int | str, ...] | torch.Tensor:
         torch, np = self.torch, np_module()
         if isinstance(row_ids, (torch.Tensor, np.ndarray)):

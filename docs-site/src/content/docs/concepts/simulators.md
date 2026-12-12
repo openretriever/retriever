@@ -221,17 +221,25 @@ when observation state must follow a refused row. Pass the row to
 Each observer must be reachable from an output and contain
 a memory node with an input leaf. Supply every required column key and a finite
 time strictly later than both the last admitted time and the latest refusal.
-A declared memory node updates when it reads at least one input leaf and every
-element of every input leaf is known. Other memory keeps its state. Batch
-refusal is unsupported.
+Pass `None` for unavailable values.
+A refusal observer covers all memory its declared Behavior reads.
+A refused row updates that memory exactly as an ordinary step with the refused
+columns missing.
+Memory outside that closure is unchanged.
+Reducers receive the existing accumulator and must return their result without
+mutating it.
+Batch refusal is unsupported.
 `refuse` emits no outputs and leaves `state.t` at the last admitted time.
 
 The next `step` can use the latest refusal time or a later time. A same-time
-retry uses the observer state from the refused row. For example, if the observer
+retry uses the refused row's committed state as prior state.
+Memory that depends only on time or the event log updates once per time, so a
+corrected step at the refused time does not advance it again.
+For example, if the observer
 already saw a rising start, the same start signal on the retry yields no second
 edge. Time integrators see zero elapsed time at that observer on the retry.
-Per-sample accumulators in a declared observer count the retried row again.
-The rule was derived from one benchmark corpus of 158 traces.
+Per-sample accumulators that read inputs count the retried row again.
+One benchmark corpus of 158 traces motivated the refusal API.
 
 ## 3. Binding Recorded Series and Arrow `Storage`
 

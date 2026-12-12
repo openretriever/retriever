@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 
 import math
 import operator
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from retriever._internal import sample_values as _samples
@@ -21,7 +21,14 @@ if TYPE_CHECKING:
 # Values: data, known, present, dense selection, and the public form (raw)
 # ---------------------------------------------------------------------------
 
-_NORAW = object()
+class _Marker(Enum):
+    """Identity markers carried by copied and serialized step states."""
+
+    NORAW = "noraw"
+    START = "start"
+
+
+_NORAW = _Marker.NORAW
 
 
 class _V:
@@ -38,6 +45,9 @@ class _V:
 
     def __init__(self, d: Any, k: Any, p: bool, sel: Any = None, raw: Any = _NORAW):
         self.d, self.k, self.p, self.sel, self.raw = d, k, p, sel, raw
+
+    def __reduce__(self) -> tuple:
+        return _V, (self.d, self.k, self.p, self.sel, self.raw)
 
 
 _CACHE: Dict[str, Any] = {}
@@ -548,7 +558,7 @@ def _fold_output(acc: Any) -> _V:
     return _ingest(_bv.nan_as_missing(acc))
 
 
-_START = ("start",)
+_START = _Marker.START
 
 
 def _record_first(value: _V, t: float, slot: tuple, dtype: Any, path: str) -> tuple:
@@ -801,7 +811,7 @@ def _k_hold(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tup
     return held, held
 
 
-def _k_scan(node: _Node, t: float, args: List[_V], slot: Any, fire: bool, *, copy_acc: bool = False) -> Tuple[_V, Any]:
+def _k_scan(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tuple[_V, Any]:
     initial = node.params.get("initial")
     if slot is _START:
         if not fire:
@@ -811,8 +821,6 @@ def _k_scan(node: _Node, t: float, args: List[_V], slot: Any, fire: bool, *, cop
         t_prev, acc, out = slot
         if not fire:
             return out, slot
-    if copy_acc:
-        acc = deepcopy(acc)
     acc = node.params["fn"](acc, t, _dt(t_prev, t), _bv.nan_as_missing(_host(args[0])))
     out = _ingest(acc)
     return out, (t, acc, out)
