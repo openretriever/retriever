@@ -379,6 +379,37 @@ def test_recording_refuses_absent_case_alias_before_open(case_insensitive_path, 
     assert list(root.iterdir()) == []
 
 
+@pytest.mark.parametrize("alias", ["case", "symlink"])
+def test_recording_refuses_nested_alias_before_open(tmp_path, monkeypatch, request, alias):
+    if alias == "case":
+        request.getfixturevalue("case_insensitive_path")
+        outer = tmp_path / "OUTER.mcap"
+        parent = tmp_path / "outer.mcap"
+    else:
+        outer = tmp_path / "outer.mcap"
+        parent = tmp_path / "directory"
+        parent.mkdir()
+        outer.symlink_to(parent, target_is_directory=True)
+    keep = tmp_path / "keep.mcap"
+    keep.write_bytes(b"original")
+    before = set(tmp_path.rglob("*"))
+    opened = []
+    open_sink = McapRecordingSink.open
+
+    def track_open(sink):
+        opened.append(sink.path)
+        return open_sink(sink)
+
+    monkeypatch.setattr(McapRecordingSink, "open", track_open)
+    inner = parent / "inner.mcap"
+    config = RecordConfig(keep, mirrors=(outer, inner))
+    with pytest.raises(ValueError, match=r"^RecordConfig: destination .* is inside destination .*$"):
+        Pipeline().record(config, steps=1, dt=.1)
+    assert opened == []
+    assert keep.read_bytes() == b"original"
+    assert set(tmp_path.rglob("*")) == before
+
+
 def test_recording_deduplicates_absent_recorded_run_case_alias(case_insensitive_path):
     pytest.importorskip("pyarrow")
     from retriever.storage import Storage

@@ -298,14 +298,14 @@ def _resolve_recording_target(path: Path, *, recorded_run: bool = False) -> Path
         _validate_recorded_run_target(path)
     path = path.resolve()
     if not recorded_run:
-        if path.is_dir():
-            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
         _reject_recorded_run_suffix(path, writer="recording")
     return path
 
 
 def _prepare_recording_target(path: Path, *, claims: ExitStack | None = None) -> None:
     if claims is None:
+        if path.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
         path.parent.mkdir(parents=True, exist_ok=True)
     else:
         for parent in reversed(path.parents):
@@ -405,7 +405,7 @@ class CompositeRecordingSink:
                 if created is not None:
                     claims.callback(_remove_claimed_recording, path, created)
                     created_paths.add(path)
-            sinks = self._distinct_sinks(candidates, created_paths)
+            sinks = self._distinct_sinks(candidates, seen, created_paths)
             if sum(isinstance(sink, RrdRecordingSink) for sink in sinks) > 1:
                 raise ValueError("RecordConfig: at most one .rrd destination per recording")
             for sink in sinks:
@@ -416,7 +416,20 @@ class CompositeRecordingSink:
         self._active_sinks = sinks
 
     @staticmethod
-    def _distinct_sinks(candidates: Sequence[RecordingSink], created_paths: set[Path]) -> list[RecordingSink]:
+    def _distinct_sinks(
+        candidates: Sequence[RecordingSink], destinations: Mapping[Path, type], created_paths: set[Path]
+    ) -> list[RecordingSink]:
+        targets = {path: path.stat() for path in destinations}
+        directories = {(info.st_dev, info.st_ino): path for path, info in targets.items()
+                       if stat.S_ISDIR(info.st_mode)}
+        if directories:
+            for path in targets:
+                for parent in path.parents:
+                    info = parent.stat()
+                    outer = directories.get((info.st_dev, info.st_ino))
+                    if outer is not None:
+                        raise ValueError(f"RecordConfig: destination {path} is inside destination {outer}")
+
         new_sinks: list[RecordingSink] = []
         existing_sinks: list[RecordingSink] = []
         seen: dict[tuple[int, int], type] = {}
@@ -425,13 +438,17 @@ class CompositeRecordingSink:
                 new_sinks.append(sink)
                 continue
             path = sink.path
-            info = path.stat()
+            info = targets[path]
             identity = info.st_dev, info.st_ino
             if identity in seen:
                 if seen[identity] is not type(sink):
                     raise ValueError(f"recording: conflicting formats for destination {path}")
                 continue
             seen[identity] = type(sink)
+            if isinstance(sink, _RecordedRunSink):
+                _validate_recorded_run_target(path)
+            elif stat.S_ISDIR(info.st_mode):
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
             if path in created_paths or isinstance(sink, _RecordedRunSink):
                 new_sinks.append(sink)
             else:
