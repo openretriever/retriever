@@ -419,6 +419,24 @@ def not3(a: Any) -> Any:
     return pack(~va & ka, ka)
 
 
+def select_value(control: Any, a: Any, b: Any) -> Any:
+    """Select branch values wherever the control is known."""
+    choose_a, known = truth(control)
+    if choose_a.ndim == 0:
+        return norm(a if choose_a else b) if known else None
+
+    np = np_module()
+    a, b = norm(a), norm(b)
+    # A wholly missing branch contributes a mask without changing the other dtype.
+    ad = np.ma.getdata(a if a is not None else b)
+    bd = np.ma.getdata(b if b is not None else a)
+    am = True if a is None else np.ma.getmaskarray(a)
+    bm = True if b is None else np.ma.getmaskarray(b)
+    data = np.where(choose_a, ad, bd)
+    mask = ~known | np.where(choose_a, am, bm)
+    return np.ma.array(data, mask=mask) if mask.any() else data
+
+
 def known_true(a: Any) -> Any:
     """True where the value is known, missing where it is missing."""
     np = np_module()
@@ -1596,6 +1614,12 @@ def pointwise_meta(op: str, metas: Sequence[Meta], params: Mapping[str, Any]) ->
         return dtype, broadcast_shape(*(m.shape for m in metas))
     if op in _BOOL_RESULT:
         return np.dtype(bool), logic_shape(op, [m.shape for m in metas])
+    if op == "select":
+        control, a, b = metas
+        dtype = a.dtype if a.dtype == b.dtype else None
+        if control.shape == ():
+            return dtype, a.shape if a.shape == b.shape else None
+        return dtype, broadcast_shape(control.shape, a.shape, b.shape)
     if op in ("is_set", "is_missing"):
         # A wholly missing value gives a scalar (False / True) whatever its shape.
         return np.dtype(bool), (() if metas[0].shape == () else None)
