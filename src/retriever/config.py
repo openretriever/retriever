@@ -168,3 +168,6 @@ def set_global_config(
 
 def get_global_config():
     return _global_config
+
+
+init = set_global_config
