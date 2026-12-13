@@ -14,7 +14,7 @@ import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, Iterable, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
 from retriever._internal.optional import arrow_module, np_module, np_or_none
 from retriever._internal.sample_values import merge_initial, out, sampled_meta, uniform_meta
@@ -363,7 +363,7 @@ class Column:
         return self._encode_arrow()[0]
 
     def _encode_arrow(self) -> Any:
-        # Row views retain their parent schema even when the visible cells are all text.
+        # Row views retain fixed object shapes and encodings from their parent.
         fixed_object = self.shape is not None and self.dtype == np_module().dtype(object)
         return _arrow.numpy_to_column(self.numpy(), encoding=self.encoding, allow_string_tensor=fixed_object)
 
@@ -542,6 +542,55 @@ class Storage:
         meta[time] = ColumnMeta(np.dtype(float) if np is not None else None, (), False)
         store = cls(backend="python", base=base, meta=meta, time=time, length=len(t), metadata=metadata)
         return store if chosen == "python" else store._convert(chosen)
+
+    @classmethod
+    def from_records(cls, records: Iterable[Mapping[str, Any]], *, time: str = "time_s", sep: str = ".",
+                     metadata: Optional[Mapping[str, str]] = None, backend: Optional[str] = None) -> "Storage":
+        """Build columns from row mappings and delegate conversion to :meth:`from_pylists`.
+
+        Each row must be a mapping with string keys and a non-None value
+        for the top-level ``time`` key. Nested mappings flatten with ``sep``.
+        Lists stay as values. An empty mapping adds no column, and its
+        row is masked in any columns under that key. Data columns follow
+        first appearance, and missing keys contribute ``None``. Distinct paths
+        that produce the same column name raise ``ValueError``.
+        """
+        def leaves(row: Mapping[str, Any], index: int,
+                   prefix: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Any]]:
+            for key, value in row.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"Storage.from_records: record {index} must have string keys")
+                if not prefix and key == time:
+                    continue
+                path = (*prefix, key)
+                if isinstance(value, Mapping):
+                    yield from leaves(value, index, path)
+                else:
+                    yield path, value
+
+        times = []
+        columns: dict[str, list[Any]] = {}
+        paths = {time: (time,)}
+        for i, row in enumerate(records):
+            if not isinstance(row, Mapping):
+                raise ValueError(f"Storage.from_records: record {i} must be a mapping")
+            timestamp = row[time] if time in row else None
+            if timestamp is None:
+                raise ValueError(f"Storage.from_records: record {i} requires a non-None value for time key {time!r}")
+            times.append(timestamp)
+            for column in columns.values():
+                column.append(None)
+            for path, value in leaves(row, i):
+                name = sep.join(path)
+                if paths.setdefault(name, path) != path:
+                    raise ValueError(f"Storage.from_records: column name collision for {name!r}")
+                if name in columns:
+                    columns[name][-1] = value
+                else:
+                    columns[name] = [None] * i + [value]
+        if not times:
+            raise ValueError("Storage.from_records: expected at least one record")
+        return cls.from_pylists(times, columns, time=time, metadata=metadata, backend=backend)
 
     @classmethod
     def from_arrow(cls, table: Any, *, time: Optional[str] = None, backend: Optional[str] = None,
@@ -869,7 +918,7 @@ class Storage:
                 base[name] = list(self._base[name][self._start:self._stop])
         out = Storage(backend=self.backend, base=base, meta=self._view_meta(), time=self._time,
                       length=self.num_rows, metadata=self.metadata, check=False)
-        out._encodings = {n: self._encodings.get(n) for n in self._names}
+        out._encodings = {n: self._encoding(n) for n in self._names}
         out._fieldmeta = {n: self._fieldmeta[n] for n in self._names if n in self._fieldmeta}
         out._writeable = self.backend == "numpy"
         return out
@@ -889,7 +938,7 @@ class Storage:
         """This view on another backend; column metadata, encodings and field metadata carry over."""
         if backend == self.backend:
             return self
-        encodings = {n: self._encodings.get(n) for n in self._names}
+        encodings = {n: self._encoding(n) for n in self._names}
         if backend == "python":
             base = {n: self.column(n).tolist() for n in self._names}
         elif backend == "numpy":
@@ -906,6 +955,11 @@ class Storage:
         return out
 
     def _encoding(self, name: str) -> Optional[str]:
+        if name not in self._encodings and self.backend != "arrow":
+            meta = self._meta[name]
+            if (meta.dtype is None or meta.dtype == object) and not (meta.shape and meta.dtype == object):
+                self._encodings[name] = _arrow.infer_object_encoding(self._base[name])
+                return self._encodings[name]
         return self._encodings.get(name)
 
     def _arrow_slice(self, name: str) -> Any:

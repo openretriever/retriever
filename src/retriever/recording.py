@@ -33,18 +33,15 @@ import numpy as np
 from retriever.types.schema import ClockDomain, SchemaRef, StreamId
 from retriever.registry.types import resolve_schema_ref
 
-RecordingFormat = Literal["mcap", "rrd"]
+from retriever.config import _detect_session_recording_format
+
+RecordingFormat = Literal["mcap", "rrd", "recorded-run"]
 _RRD_REPLAY_CODEC = "retriever.json-zlib-v1"
 _RRD_REPLAY_ROOT = "retriever_recording"
 
 
 def detect_recording_format(path: str | Path) -> Optional[RecordingFormat]:
-    suffix = Path(path).suffix.lower()
-    if suffix == ".mcap":
-        return "mcap"
-    if suffix == ".rrd":
-        return "rrd"
-    return None
+    return _detect_session_recording_format(Path(path))
 
 
 @dataclass(frozen=True)

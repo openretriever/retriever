@@ -114,6 +114,80 @@ def test_numpy_to_arrow_is_zero_copy_for_contiguous_input():
     assert np.shares_memory(column_to_numpy(arr), tensor)
 
 
+@pytest.mark.parametrize("encoding", [None, "json"])
+def test_arrow_string_lists_round_trip(encoding):
+    rows = [["red", None], None, [], ["blue"], [None]]
+    values = np.empty(len(rows), dtype=object)
+    values[:] = rows
+    arr, _ = numpy_to_column(values, encoding=encoding)
+    assert arr.type == (pa.list_(pa.string()) if encoding is None else pa.string())
+    restored = column_to_numpy(arr, encoding=encoding)
+    assert restored.shape == values.shape and restored.dtype == object
+    assert restored.tolist() == rows
+    assert column_to_numpy(arr.slice(1, 3), encoding=encoding).tolist() == rows[1:4]
+
+
+def test_arrow_string_list_mixed_items_require_json():
+    values = np.empty(2, dtype=object)
+    values[:] = [["text", 8], []]
+    with pytest.raises(TypeError, match="pass encoding='json'"):
+        numpy_to_column(values)
+    arr, _ = numpy_to_column(values, encoding="json")
+    assert column_to_numpy(arr, encoding="json").tolist() == values.tolist()
+
+
+def test_storage_saves_and_opens_arrow_string_lists(tmp_path):
+    rows = [["red", None], None, [], ["blue"]]
+    values = np.empty(len(rows), dtype=object)
+    values[:] = rows
+    path = tmp_path / "labels.arrow"
+    Storage.from_numpy(np.arange(len(rows)), {"labels": values}).save(path, compression=None)
+    col = Storage.open(path)["labels"]
+    assert col.arrow().type == pa.list_(pa.string())
+    assert col.numpy().tolist() == col.tolist() == rows
+    assert col.row_mask().tolist() == [False, True, False, False]
+
+
+@pytest.mark.parametrize("backend,start,stop", [
+    ("numpy", 1, 3), ("python", 1, 3), ("numpy", 1, 2), ("python", 1, 2),
+])
+def test_storage_preserves_string_list_type_when_resaving_a_view(tmp_path, backend, start, stop):
+    rows = [["red", None], None, [], ["blue"]]
+    values = np.empty(len(rows), dtype=object)
+    values[:] = rows
+    path = tmp_path / "labels.arrow"
+    Storage.from_numpy(np.arange(len(rows)), {"labels": values}).save(path, compression=None)
+    field = pa.ipc.open_file(str(path)).schema.field("labels")
+    assert field.type == pa.list_(pa.string())
+    view = Storage.open(path, backend=backend).rows(start, stop)
+    sliced = tmp_path / "sliced.arrow"
+    view.save(sliced, compression=None)
+    restored = Storage.open(sliced)["labels"]
+    assert restored.arrow().type == field.type
+    assert field.metadata[b"retriever.encoding"] == b"string_list"
+    assert restored.dtype is None
+    assert restored.tolist() == rows[start:stop]
+
+
+def test_storage_preserves_unmarked_arrow_string_lists():
+    array = pa.array([[], None], type=pa.list_(pa.string()))
+    table = pa.table({"labels": array})
+    store = Storage.from_arrow(table, backend="numpy")
+    restored = store.to_arrow()
+    assert restored.schema.field("labels").type == array.type
+    assert restored["labels"].to_pylist() == [[], None]
+
+
+def test_arrow_string_list_accepts_one_dimensional_numpy_rows_and_tuples():
+    values = np.empty(4, dtype=object)
+    values[:] = [np.array(["red"], dtype="U"), np.array(["blue", None], dtype=object), ("green",), []]
+    arr, meta = numpy_to_column(values)
+    assert arr.type == pa.list_(pa.string())
+    assert column_to_numpy(arr, encoding=meta["retriever.encoding"]).tolist() == [
+        ["red"], ["blue", None], ["green"], [],
+    ]
+
+
 def test_share_maps_the_same_file_in_another_process(tmp_path):
     times, columns = _sample()
     store = Storage.from_numpy(times, columns)
