@@ -34,7 +34,7 @@ def _snapshot(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(_snapshot(item) for item in value)
     if np_module().ma.isMaskedArray(value):
-        return value.tolist()
+        return _snapshot(value.tolist())
     return deepcopy(value)
 
 

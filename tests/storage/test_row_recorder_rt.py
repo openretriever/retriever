@@ -152,3 +152,33 @@ def test_finite_retention_window_handles_overflowing_elapsed_time(tmp_path, late
     for t in (-latest, latest):
         writer.append({"time_s": t})
     assert writer.close().rows == rows
+
+
+def test_record_config_rejects_recorded_run_while_format_detection_keeps_it(tmp_path):
+    from pathlib import Path
+    from retriever.config import RecordConfig, _detect_session_recording_format
+
+    assert _detect_session_recording_format(Path("x.recorded-run")) == "recorded-run"
+    assert RecordConfig(tmp_path / "x.mcap").format == "mcap"
+    assert RecordConfig(tmp_path / "x.rrd").format == "rrd"
+    with pytest.raises(ValueError, match="Unsupported persisted recording path"):
+        RecordConfig(tmp_path / "x.recorded-run")
+    with pytest.raises(ValueError, match="Unsupported persisted recording path"):
+        RecordConfig(tmp_path / "x.mcap", mirrors=(tmp_path / "y.recorded-run",))
+
+
+def test_row_recorder_event_snapshots_mutable_elements_in_masked_object_array(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    payload = {"v": [1]}
+    masked = np.ma.array([payload, None], mask=[False, True], dtype=object)
+    path = tmp_path / "masked-event"
+    with RowRecorder(path) as writer:
+        writer.append({"time_s": 0.})
+        writer.event(masked)
+        payload["v"].append(2)
+        payload["extra"] = "mutated"
+
+    trace = open_arrow_trace(path)
+    assert trace.events["item"].tolist() == [[{"v": [1]}, None]]

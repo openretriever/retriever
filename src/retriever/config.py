@@ -25,7 +25,7 @@ def _detect_session_recording_format(path: Path) -> Optional[str]:
 
 def _validate_session_recording_path(path: Path) -> str:
     fmt = _detect_session_recording_format(path)
-    if fmt is None:
+    if fmt not in _SESSION_RECORDING_FORMATS:
         raise ValueError(
             f"Unsupported persisted recording path: {path}. "
             "Use a .mcap or .rrd path for RecordConfig/session recording."

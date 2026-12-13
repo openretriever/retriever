@@ -37,7 +37,7 @@ import json
 import math
 from typing import Any, Dict, Optional, Tuple
 
-from retriever._internal.optional import arrow_module, np_module
+from retriever._internal.optional import arrow_module, np_module, np_or_none
 
 META_DTYPE = "retriever.dtype"
 META_SHAPE = "retriever.shape"
@@ -442,6 +442,37 @@ def numpy_to_column(
     return arr, make_metadata(data.dtype, shape)
 
 
+def _is_string_list_rows(present: list, np: Any) -> Tuple[bool, set]:
+    string_rows = all(
+        isinstance(v, (list, tuple))
+        or (np is not None and isinstance(v, np.ndarray) and v.ndim == 1 and (v.dtype.kind in "OU" or not v.size))
+        for v in present
+    )
+    if not string_rows:
+        return False, set()
+    norm_present = [v.tolist() if np is not None and isinstance(v, np.ndarray) else v for v in present]
+    string_items = {isinstance(item, str) for row in norm_present for item in row if item is not None}
+    return True, string_items
+
+
+def infer_object_encoding(values: Any) -> Optional[str]:
+    """Infer ``ENCODING_STRING_LIST`` for a full 1-D object/list column when it has string items."""
+    np = np_or_none()
+    if np is not None and isinstance(values, np.ndarray):
+        if values.ndim != 1:
+            return None
+        if np.ma.isMaskedArray(values):
+            mask = np.ma.getmaskarray(values)
+            data = np.ma.getdata(values)
+            present = [data[i] for i in range(len(data)) if not mask[i] and data[i] is not None]
+        else:
+            present = [v for v in values if v is not None]
+    else:
+        present = [v for v in values if v is not None]
+    string_rows, string_items = _is_string_list_rows(present, np)
+    return ENCODING_STRING_LIST if string_rows and string_items == {True} else None
+
+
 def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[str]) -> Tuple[Any, Dict[str, str]]:
     np = np_module()
     pa = arrow_module()
@@ -455,14 +486,10 @@ def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[s
         texts = [None if v is None else json.dumps(v, default=_json_default) for v in items]
         return pa.array(texts, type=pa.string()), make_metadata(None, None, ENCODING_JSON)
     present = [v for v in items if v is not None]
-    string_rows = all(isinstance(v, (list, tuple)) or
-                      (isinstance(v, np.ndarray) and v.ndim == 1 and (v.dtype.kind in "OU" or not v.size))
-                      for v in present)
-    if string_rows:
-        string_items = {isinstance(item, str) for row in present for item in row if item is not None}
-        if string_items == {True} or (encoding == ENCODING_STRING_LIST and not string_items):
-            rows = [v.tolist() if isinstance(v, np.ndarray) else v for v in items]
-            return pa.array(rows, type=pa.list_(pa.string())), make_metadata(None, None, ENCODING_STRING_LIST)
+    string_rows, string_items = _is_string_list_rows(present, np)
+    if string_rows and (string_items == {True} or (encoding == ENCODING_STRING_LIST and not string_items)):
+        rows = [v.tolist() if isinstance(v, np.ndarray) else v for v in items]
+        return pa.array(rows, type=pa.list_(pa.string())), make_metadata(None, None, ENCODING_STRING_LIST)
     if encoding == ENCODING_STRING_LIST:
         raise TypeError("string_list column values must be 1-D sequences of strings or None")
     if all(isinstance(v, str) for v in present):
