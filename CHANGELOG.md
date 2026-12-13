@@ -5,68 +5,211 @@ under "Changed" or "Breaking changes".
 
 ## [Unreleased]
 
+## [0.2.0] — Unreleased
+
 ### Added
 
+- Add `step_program(..., strict_inputs=True)` to check each tick's sample shapes
+  and exact representation for leaves with a known boolean, integer, or
+  floating dtype in NumPy and Torch. Leaves with unknown dtype use default
+  admission, for example an empty list or event stream with no `dtype=`, or an
+  empty array series with an incompatible initial value. Their shape is not
+  checked either, even with `shape=`. Pass a supported `dtype=` to enable
+  checking. Known floating values must be finite. For these leaves, the runtime
+  preserves input masks and fills unknown elements with zero of the declared
+  dtype. All leaf dtypes accept the single-step missing placeholder.
+  Numeric and boolean leaves accept exact built-in `bool`, `int`, `float`, `list`,
+  `tuple`, and `range` types, NumPy scalars, supported NumPy arrays and buffers,
+  exact `Masked` wrappers, and tensors on the Torch backend. Subclasses of `int`,
+  `float`, `list`, and `tuple` are rejected.
+  `StepInputTypeError` reports all invalid columns before a tick advances.
+
+  Strict input checks use the dtype and shape of the discovered source leaf or the stream passed in `inputs=`.
+  With automatic discovery, let `h` be a source leaf.
+
+  ```python
+  behavior(h, dtype=bool)         # Checks the leaf against bool
+  behavior(h.on([]), dtype=bool)  # Input checks ignore the view declaration
+  ```
+
+- Arrow storage supports native `list<string>` columns from one-dimensional
+  object arrays of list, tuple, or one-dimensional NumPy rows with at least one
+  string item. Empty lists, null rows, and null items are supported. Tuple rows
+  read back as lists. The Arrow type survives re-encoding when all visible
+  rows are empty or null.
+- `Storage.from_records()` builds columns from parsed row mappings with
+  flattened keys, first-seen column order, and masks for missing values.
+- `retriever.sim.clock.window_start(like, *, period=None, ticks=None, origin=0.0)`
+  marks the first fast sample in each slow clock window for reductions such as
+  a resettable latch.
+- Add `SimAdapter` and `SimFlow` for closed simulator loops using existing
+  Pipeline clocks and feedback edges. `SimFlow` checks the adapter interval
+  during logical steps. `StepProgram.schedule_mode` reports the compiled
+  schedule, and `StepFlow` detects exhausted finite memory schedules.
+- Record simulator and controller ticks as an Arrow recorded run with
+  `RowRecorder` or Pipeline `record=`. `Pipeline.run_logical(..., stop=...)`
+  can end the run after a result satisfies the stop condition.
+- Add `StepProgram.refuse()` and `step_program(..., refusal_observers=...)` for
+  updating observation state. A refusal observer covers all memory its declared
+  Behavior reads. A refused row updates that memory exactly as an ordinary step
+  with the refused columns missing. Memory outside that closure is unchanged.
+  Reducers receive the existing accumulator and must
+  return their result without mutating it. One benchmark corpus of 158 traces
+  motivated the refusal API. Observers require `schedule="tick"` and batch
+  refusal is unsupported. Refusal times must increase strictly, and a
+  step can retry at the latest refusal time using the refused row's committed
+  state. The retry restores the pre-refusal slot, including its update time,
+  for each memory node that read a strict-invalid column. Memory that depends
+  only on time or the event log updates once per time. Per-sample accumulators
+  that read inputs count the retried row again when they reuse the committed slot.
+  `StepInputError` reports
+  every missing required key and can be caught as either `KeyError` or
+  `ValueError`.
 - Ship `py.typed` in the distribution and document `retriever.flow.always()`
   and `retriever.flow.sequence()` with runnable examples.
 - **Streams as values (`Stream`, `Behavior`, `EventStream`)** for defining semantic state and rules over time:
   - Top-level exports on `retriever`: `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, and `event_stream` (`Stream`, `Behavior`, and `EventStream` are also exported on `retriever.rt`, with full classes and `TimedBuffer`/`StreamExpr` in `retriever.flow.types`).
   - Pointwise operators (`+`, `-`, `*`, `/`, unary `-`, `abs`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `.eq()`, `.ne()`, three-valued `&`, `|`, `~`), dynamic masking and indexing (`b[key]`), reductions (`all`, `any`, `sum`, `max`, `min`, `mean`, `norm`), `between`, `clip`, `maximum`, `minimum`, `stack`, `single`, `is_set`, `is_missing`, and `default`.
   - Sampling schedules (`.schedule`, `.on()`), incremental time-aware folds (`EventStream.fold_timed`, `Behavior.scan`), memory methods (`prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min`, `latch`, `accumulated_when`, `held_time`, `held_for`, `rising`), `Behavior.apply`, static `dtype`/`shape` metadata (weak scalars matching NumPy 2 / NEP 50), and inspectable expression nodes (`StreamExpr` on `.expr`).
+  - `Behavior.select()` records a `select` expression and compiles on the NumPy
+    and Torch backends. Torch requires numeric or boolean branches.
 - **Per-step stream compilation**: `retriever.rt.step` exports `step_program()`, `StepProgram`, `StepState`, `BatchState`, `FirstTicks`, `Masked`, and `StepCompileError` (a subclass of `TypeError`). The compiler evaluates `Stream` expression graphs causally one step at a time (`step()` and `replay()`), with cycle detection and NumPy host callbacks (`apply`, `scan`). `retriever.flow` provides `StepFlow`, `StepInput`, and `StepOutput`.
-- **Torch step evaluation**: `step_program(..., backend="torch", device=...)` evaluates supported predicates and timed holds on a tensor device. `StepProgram.step_batch()` returns a `BatchState` that follows live rows by ID. Pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. Refilling a row with a new ID starts fresh, and an ID absent for one tick loses its state.
+- **NumPy or Torch step evaluation**: `step_program(..., backend="torch", device=...)` evaluates supported predicates and timed holds on a tensor device. With NumPy or Torch, `StepProgram.step_batch()` returns a `BatchState` that follows live rows by ID. Pass a one-dimensional sequence of integer or string IDs, or a one-dimensional integer NumPy array or Torch tensor. Duplicate IDs raise `ValueError`. Refilling a row with a new ID starts fresh, and an ID absent for one tick loses its state.
 - **Torch row kernels**: added `prev`, `between`, `norm`, fixed-shape `getitem`, and `default`, including live batches for `sequence`. `retriever.rt.step.step_parity` accepts `backend=` and `device=`.
-- **First-tick records**: optional `record_first` tracks the first false and unknown step times for each row in a live Torch batch. Read them with `StepProgram.first_ticks()` and find their keys and aliases with `StepProgram.node_keys()`.
+- **First-tick records**: optional `record_first` tracks the first false and unknown step times for each row in a live NumPy or Torch batch. Read them with `StepProgram.first_ticks()` and find their keys and aliases with `StepProgram.node_keys()`.
 - **Columnar storage (`retriever.storage`)**: added `Storage`, `Column`, `ColumnMeta`, `EventTable`, `sources()`, `resolve_backend()`, `recorded_run_metadata()`, `column_to_numpy()`, `numpy_to_column()`, and zero-copy slice/column/time views (`select()`, `rows()`, `between()`, `Column[...]`) across `"arrow"` (`pyarrow>=18` via `pip install "retriever-core[arrow]"`), `"numpy"`, and `"python"` backends.
 - **Arrow trace loading (`retriever.storage`)** adds `open_arrow_trace()` to read a recording's row and optional event tables as an `ArrowTrace`.
 - **Simulator stream bindings and helpers (`retriever.sim`)** for semantic transitions from physics state to stream rules without simulator dependencies in `retriever-core` (imports `numpy`):
   - `Binding` (`Binding.from_series`, `Binding.from_storage`, named accessors `device`/`object`/`body`/`group`/`joint`/`contact`/`observer`/`value`, `Group`, `Sparse`, `Constant`, `EventLog`, `LogEvent`, `UnknownName`, `InputNotAvailable`, `pos`/`quat`/`lin`/`ang`, `reads_frames`/`reads_sparse`). `EventLog` is distinct from `retriever.Events`; `unavailable=` and `Binding.events(*, devices=..., kinds=...)` reject bare strings.
   - `retriever.sim.clock`: `Reference`, `rate_ticks(*, period=...)`, `elapsed(..., *, hz=...)`, `reference(..., *, after=..., hz=...)`, `previous_sample`, `frozen_after_reset(..., *, hz=...)`, and `Binding.clock(*, period=...)` using explicit keyword-only `period=` (seconds) and `hz=` (ticks/s).
-  - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `overall`, `payload_diff`, and status constants (`AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`, `FAIL`, `BLOCKED`, `ABSENT`).
+  - `retriever.sim.events`: `Rule`, `Pair`, `KindSummary`, `align`, `pair_events`, `summarize`, `payload_diff`, the missing-field marker `ABSENT`, and pair statuses `AGREE`, `DIFFER`, `MISSING_DERIVED`, and `MISSING_REFERENCE`.
   - `Binding.from_storage()` accepts `paths=` to select and rename columns, `extra_series=` to add series, and `sep=` to set the path separator.
-- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode`, `StreamEdge`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
-
+- **Stream evaluation (`retriever.flow.evaluation`)** adds `evaluate()` to sample named streams and `graph()` to inspect their dependencies (`StreamGraph`, `StreamNode` with `kind` and read-only `params`, and `StreamEdge` with `role`). `retriever.rt.step` adds `step_parity()` to compare sampled and compiled results (`StepParity`).
+  The report includes the first `(t, actual, expected)` mismatch per output
+  and indicates compile, step, and tick refusals. Tied times count once, and
+  invalid compiler options raise.
+  With `inputs=None`, `step_program()` also infers sparse and unavailable
+  Binding inputs. Reading an unavailable leaf still raises `InputNotAvailable`.
 - `Pipeline.run_logical(until, *, start=0.0)` runs the pipeline in logical
   time and returns a list of `StepResult` objects, one per tick of the
   combined Rate clocks in `[start, until)`. It raises `ValueError` if
   either bound is non-finite or the pipeline has no Rate clock.
 - `Pipeline.step()` and `PipelineStepper.step()` accept the keyword
-  `honor_rates=False`. Set it to `True` to run periodic flows only when
-  their own clocks tick.
+  `honor_rates=False`. With `honor_rates=True`, a manual step that crosses
+  one or more ticks of a periodic flow runs that flow once at the supplied
+  time. Use `run_logical()` to execute every tick (closes #4).
+- `Prev(initial=...)` adds a previous-tick feedback edge. Same-tick cycles
+  warn by default and can be rejected with `Pipeline(cycles="strict")`.
+  The IR also exposes clock algebra for combining periodic tick grids.
+- Opt-in lossless MCAP recording through `RecordConfig(mcap_lossless=True)`.
+- Add a live simulator tutorial and six tested stream recipes.
+- `Latest(max_age=...)` optionally expires a sample in seconds.
 
 ### Changed
 
-- `EventStream.fold(initial, fn)` raises `ValueError` when sampling reaches a decreasing event timestamp. Earlier samples fold only the leading events with `ts <= t`. Unknown (missing) event sequences now raise `ValueError` (previously `TypeError`). During forward sampling of a growing log, `fold` calls `fn(acc, value)` exactly once per event. It records a `"fold"` stream expression that the NumPy backend of `step_program()` can compile. The six numeric reducers supported by the Torch backend use `fold`. `EventStream.fold_timed(initial, fn)` calls `fn(acc, t, value)`.
+- Stream graph equality now compares operation parameter types and contents. Different container types (such as `dict` and `OrderedDict`) or different `OrderedDict` entry orders make graphs unequal.
+
+- `RecordConfig.format` now chooses the primary artifact's format. Paths ending in `.recorded-run` always select the Arrow recorded-run format.
+
+- During forward sampling of a growing log, `EventStream.fold(initial, fn)`
+  calls `fn(acc, value)` once per event. Its recorded expression compiles on
+  NumPy. Torch supports six numeric reducers. `EventStream.fold_timed(initial,
+  fn)` calls `fn(acc, t, value)`.
 
 - Eager `Behavior` indexing follows NumPy for tuple keys containing `None`,
   integer arrays, or lists of integers, and for the empty tuple. Previously,
   a tuple containing `None` gave a missing sample, and the other cases
   raised `IndexError`.
 
-- Breaking: use `EventStream.events()` to read events and `Behavior.at(t)` to sample a value. The alternate accessors have been removed.
-
 - **Missing values and `NaN` handling**: a missing scalar is `None` and missing array elements are masked in `numpy.ma.MaskedArray`. Built-in `Behavior` operators, `Behavior.apply()`, and `Behavior.scan()` treat `NaN` scalars as `None` and `NaN` array elements as masked (`Behavior.map()`, `EventStream.map()`, `EventStream.fold()`, and `EventStream.fold_timed()` pass raw values unchanged, including `NaN`).
 
-- **Causal sync reads**: runtime samples at an explicit time see only events stamped up to that time. Future-only histories give no signal. In-process trigger arrivals for causal adapters wait until their timestamps are visible. Ordinary `Latest()` steps keep their existing arrival policy. `Prev` keeps its strict cutoff and initial value.
-- `Latest(max_age=...)` optionally expires a sample in seconds. The default has no age limit.
-- `Exact` matches only the newest event within its past tolerance. With an explicit read time, `Linear` now holds the newest visible sample. `Hold` drops cached values from a later time after a rewind, open-ended `Events` excludes future events, and `Chunking` raises `IndexError` when no chunk is visible.
-- A direct `Exact` call with an explicit read time raises `IndexError` when
-  no event is visible. It raises `FlowError` when the newest visible event
-  falls outside the tolerance.
 - `Window` still defaults to `agg="last"` and falls back to the newest visible value when no event is in its window. In-process reset now clears adapter state along with the buffers.
+- Runtime transforms cache the optional tracing provider lookup.
 
-### Breaking
+- NumPy `step_batch` raises `ValueError("step_batch: output precision: ...")`
+  when promoting integer rows with float or complex rows, or promoting signed
+  and unsigned integer rows together,
+  would round a known value. For example, step
+  `select(choose, constant(2**53 + 1), constant(0.5))` with
+  `choose=[True, False]`. Batches whose known values fit the common dtype
+  are unchanged.
+- Torch `step_batch` raises `ValueError` when a scalar-control `select`
+  has branches with different shapes or no lossless common dtype, preventing
+  broadcasting or rounding. For example, step
+  `select(choose, constant(7), constant([1, 2]))` with `choose=[True, False]`.
+
+### Breaking changes
+
+- `Behavior.select()` now returns missing when the control is missing.
+  Previously, a missing control took the false branch. For array controls,
+  it samples both branches and selects element by element.
 
 - **`Behavior` equality, hashing, truthiness, and iteration**: `Behavior` no longer uses dataclass field equality. `==`, `!=`, `<`, `<=`, `>`, and `>=` now return a `Behavior` (or an `EventStream` when combined with an `EventStream`) instead of a `bool`. `Behavior` hashes by object identity, while `bool(b)` and `iter(b)` raise `TypeError`. Existing list searches (`b in items`, `items.index(b)`, `items.remove(b)`) raise `TypeError` when comparing unequal `Behavior` instances; use a `dict`, a `set`, or `any(x is b for x in items)`. `Behavior(fn)`, `.at(t)`, and `.sample(t)` are unchanged.
 - **Lazy `EventStream` truthiness and `TimedBuffer` operators**: `bool(stream)` raises `TypeError` on a lazy `EventStream` (so `if b == stream:` fails loudly instead of silently taking the branch); check `stream.events()` (`TimedBuffer`) instead. `TimedBuffer` keeps plain Python `list` operators and truthiness (`bool(buf)`) except when paired with a `Behavior` or lazy `EventStream`.
 
-### Removed
+- Replace `EventStream.stream()` with `EventStream.events()` and
+  `Behavior.at_time(t)` with `Behavior.at(t)`.
+- `EventStream.fold()` raises `ValueError` when sampling reaches a decreasing
+  event timestamp or the event sequence is missing. Earlier samples fold
+  only the leading events with timestamps at or before the sample time.
+
+- **Causal sync reads**: runtime samples at an explicit time see only events stamped up to that time. Future-only histories give no signal. In-process trigger arrivals for causal adapters wait until their timestamps are visible. Ordinary `Latest()` steps keep their existing arrival policy. `Prev` keeps its strict cutoff and initial value.
+- `Exact` matches only the newest event within its past tolerance. With an explicit read time, `Linear` now holds the newest visible sample. `Hold` drops cached values from a later time after a rewind, open-ended `Events` excludes future events, and `Chunking` raises `IndexError` when no chunk is visible.
+- `Hold(debounce=...)` caches `None` and starts the debounce interval when
+  it accepts that sample. An optional input can therefore remain missing
+  until the interval expires (`8143d52`).
+- A direct `Exact` call with an explicit read time raises `IndexError` when
+  no event is visible. It raises `FlowError` when the newest visible event
+  falls outside the tolerance.
 
 - Remove the unused `retriever.flow.functional`, `retriever.ir.resources`,
   and `retriever.ir.temporal` modules. Resource labels for placement are
   planned again; see "Deferred features (TODO)" in `docs/architecture.md`.
 - Move `retriever.rt.backend.dora.benchmarks` out of the package to
   `scripts/benchmarks/dora_benchmarks.py`.
+
+### Fixed
+
+- Live `StepFlow` ticks can continue while any memory schedule still has work.
+- Scalar `Behavior.select` samples only the chosen branch. Torch single steps
+  preserve the chosen value's shape and dtype, including a scalar mask for a
+  missing scalar branch.
+- Compiling first-tick records resolves explicit keys without expanding all
+  aliases. `node_keys()` still lists aliases on request.
+- Pipeline recordings reject resolved destinations that overlap an active
+  recording in the same process, including recordings on other Pipeline
+  instances. Recordings retain injected samples alongside simulator samples
+  and can retry saving buffered Arrow rows after a filesystem error. A failed
+  MCAP finalizer continues to report its error on subsequent close calls.
+
+- Simulator `reference()` and `previous_sample()` track live ticks even when
+  the binding contains only schema rows. With a gap-free tick grid,
+  `frozen_after_reset(..., hz=...)` freezes at the last eligible live tick.
+  The combination `kept=...` and `hz=...` is offline-only.
+- SimFlow accepts manual wall-clock stepping and accounts for epoch-scale
+  floating-point precision when comparing logical intervals.
+- Recorded-run rows use the current input sample's time, and follow the
+  scheduler clock between samples using the last sample's offset. A recorded
+  run holds one sample clock and ends at a simulator epoch change. Wall-clock
+  recorded runs refuse pipelines with different rates or triggered flows.
+  Use `run_logical()` or pass `dt=` or `now=` when stepping.
+- A recording supports at most one `.rrd` destination across the primary and
+  mirrors. Opening an MCAP or RRD writer replaces an existing destination,
+  even if a later startup action or step fails. Failed startup removes the
+  new recording destinations it claimed. A `.recorded-run` destination can
+  be a new path or an existing empty directory.
+- Reject occupied `.recorded-run` targets before stepping and preserve their
+  contents.
+- Registering, replacing, removing, or renaming a flow while recording raises
+  `ValueError`.
+- Refusing a row requires declared observers. `StepInputError` accepts an
+  empty list of missing names.
+- Real floating NaNs in stream graph parameters compare equal after pickle and
+  deepcopy. Stream nodes support pickle and deep copy.
+- Preserve array shapes for empty values replayed from MCAP, and reject
+  non-finite timestamps consistently across synchronization backends.
+
+**Known limitations.** The schedulers still reject `AdaptiveRate`, `EventClock`, and `TimelineClock` (#5, deferred).
 
 ## [0.1.0] — 2026-12-06
 

@@ -34,7 +34,7 @@ Because `retriever-core` depends on neither a physics engine nor a simulator run
 To run Retriever rules inside any step-based physics loop without importing simulator packages into `retriever-core`:
 
 1. Build the rule graph once using a schema `Binding` (for example, a 1-row `Binding.from_series(...)` declaring the paths your simulator publishes).
-2. Compile the outputs with `step_program(..., inputs=..., schedule="tick")`. Use `schedule="tick"` because a live rollout's future timestamps are not known ahead of time; every memory node updates on each step.
+2. Compile the outputs with `step_program(..., inputs=..., schedule="tick")`. Every step is a tick of every clock. To step a slower named clock live, pass `fires=` to `program.step()`.
 3. On each physics step, extract plain NumPy/Python values from your simulator (`mjData`, Isaac tensor views, Gymnasium `obs`/`info`, or your custom loop) and pass them into `prog.step(state, sim_time, columns)`.
 
 The rotation example below requires SciPy in addition to NumPy.
@@ -91,8 +91,158 @@ Notes for live loops:
 - **Strictly increasing time:** `StepProgram.step` expects `t` to be a finite `float` strictly greater than the previous `state.t` (to reset between episodes, call `state = prog.init()`).
 - **Masked / NaN readings:** pass `None` for a missing scalar, a `numpy.ma.MaskedArray` or `Masked(data, known)` for partially missing arrays, or let `NaN` values enter and be handled as missing by operators and `apply()`.
 - For offline replay, build `task_done` from the leaves of a `Binding.from_storage(...)` binding and compile a new `StepProgram`. Call `replay` on that program. `replay` samples the compiled program's inputs, so replaying the live program would still read its schema values.
+- **Inferred inputs and live clock helpers:** with `inputs=None`, `step_program()` takes the Binding paths as inputs (`program.inputs` lists them). `sim.reference()`, `sim.previous_sample()` and `sim.frozen_after_reset()` on a schema Binding follow the live steps. A runnable example is `examples/tutorial/d_closed_loop_state_feedback/20_simulator_live_loop.py`.
 
 ---
+
+### Run, record, and replay a closed loop
+
+Put the simulator and controller in a strict Pipeline. Use `Latest()` to
+read the current sample and `Prev()` to apply a controller command from the
+next tick onward. The adapter can advance several physics substeps in one
+interval. Set `Rate` to the reciprocal of the full adapter interval. During
+`run_logical()` and manual steps with `dt=` or `now=`, `SimFlow` checks that
+the sample and scheduler advance by the same interval on consecutive logical
+steps. Wall-clock `pipe.step()` uses the sample clock and skips this interval
+check. Reset the simulator before the run. `SimFlow.reset()` clears its own clock history.
+
+This example runs a 100 Hz plant and a 10 Hz controller. It saves one Arrow
+row per plant tick and compares both controller outputs on the ticks when the
+controller fired. Install the Arrow extra for recordings.
+
+```python
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
+from retriever.flow import Latest, Pipeline, Prev, Rate, StepFlow
+from retriever.rt.step import step_program
+from retriever.sim import Binding, SimEffects, SimFlow, SimSample
+from retriever.storage import Storage
+
+
+class Box:
+    def __init__(self):
+        self.tick = 0
+        self.x = self.v = self.force = 0.0
+
+    def sample(self):
+        return SimSample(0, self.tick, self.tick / 100, {
+            "body/box/x": self.x, "body/box/v": self.v,
+        })
+
+    def advance(self):
+        self.tick += 1
+        self.v += 0.01 * self.force
+        self.x += 0.01 * self.v
+
+    def apply(self, effects):
+        self.force = dict(effects.writes)["force"]
+
+
+def command(sample, cmd):
+    if cmd is None:
+        return None
+    return SimEffects(sample.epoch, sample.tick, sample.time, sample.tick + 1,
+                      (("force", cmd.values["force"]),))
+
+
+def rules(binding):
+    box = binding.body("box")
+    return {"force": 2 * (1 - box.x) - 0.5 * box.v,
+            "ready": (box.x >= 0).held_for(0.2, eps=1e-9)}
+
+
+schema = Binding.from_series([0.0], {"body/box/x": [0.0], "body/box/v": [0.0]})
+program = step_program(rules(schema), schedule="tick")
+plant = SimFlow(Box(), command)
+plant.check_inputs(program)
+physical = (plant @ Rate(hz=100)).named("plant")
+control = (StepFlow(program) @ Rate(hz=10)).named("control")
+pipe = Pipeline("box", cycles="strict")
+pipe.connect(physical, control, sync=Latest())
+pipe.connect(control, physical, sync=Prev())
+
+
+def done(result):
+    return "control" in result.executed and result.outputs["control"].values["ready"]
+
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "box.recorded-run"
+    pipe.run_logical(1.0, record=path, stop=done)
+    store = Storage.open(path)
+    fired = store["control.fired"].numpy()
+    times = store.times[fired]
+    recorded = Binding.from_storage(store, on=times)
+    _, replayed = step_program(rules(recorded), schedule="tick").replay(times)
+    for name in ("force", "ready"):
+        expected = store[f"control.{name}"].numpy()[fired]
+        assert [row[name] for row in replayed] == expected.tolist()
+    assert len(replayed) == 3
+```
+
+`SimFlow.check_inputs(program)` checks the first sample for required paths.
+Use `optional=(...)` for paths the adapter can omit. Missing optional paths
+are supplied as `None`. The callback receives the previous simulator sample
+and the held `StepOutput`, or `None` before a command is available. Use
+`cmd.t` for the time the controller observed its input.
+
+Use `schedule="tick"` in live loops, including when calling `program.step`
+directly, so memory nodes advance with each controller step. With
+`schedule="own"`, `StepFlow` raises once a step goes past the last time of a
+finite memory schedule. The simulator live-loop tutorial uses `SimFlow` with
+explicit `dt=` steps and a tick-scheduled controller.
+
+The recording holds each controller output between firings. It also stores
+each flow's `.fired` flag, the base tick index in `run.tick`, the simulator
+epoch in `run.epoch`, and the current tick's applied writes in `effect.*`.
+The `time_s` column uses the current input sample's time when available.
+Between samples it advances on the scheduler clock, using the offset from the
+last sample. Rows must have strictly increasing stored times. On a tie or a
+backward time, the step raises and the rows written so far stay readable.
+Each recorded run has one sample clock. Start a new recording
+when a simulator reset starts a new epoch. Pipelines with different rates or
+triggered flows require logical time for recorded runs. Use `run_logical()`
+or manual steps with `dt=` or `now=`. Slashes in input paths and output names
+become dots. Bare input names are stored as `input.<name>`.
+
+For a manual loop, pass `record=path` on the first `pipe.step()` call and
+call `pipe.close_stepper()` to save the recording. The destination must be a
+new path or an empty directory. Rows and events are buffered in memory until
+close and are lost if the process crashes. For long recordings, use
+`RowRecorder(..., keep_last_s=...)` to retain a trailing time window.
+
+### Refused rows
+
+Use `step_program(..., schedule="tick", refusal_observers=[start_edge, arm_latch, start_window])`
+when observation state must follow a refused row. Pass the row to
+`state = program.refuse(state, t, columns)`. Declaring observers requires
+`schedule="tick"`. Calling `refuse()` without observers raises `ValueError`.
+Each observer must be reachable from an output and contain
+a memory node with an input leaf. Supply every required column key and a finite
+time strictly later than both the last admitted time and the latest refusal.
+Pass `None` for unavailable values.
+A refusal observer covers all memory its declared Behavior reads.
+A refused row updates that memory exactly as an ordinary step with the refused
+columns missing.
+Memory outside that closure is unchanged.
+Reducers receive the existing accumulator and must return their result without
+mutating it.
+Batch refusal is unsupported.
+`refuse` emits no outputs and leaves `state.t` at the last admitted time.
+
+The next `step` can use the latest refusal time or a later time. A same-time
+retry uses the refused row's committed state and restores the pre-refusal slot,
+including its update time, for each memory node that read a strict-invalid column.
+Value operands determine per-time caching. Memory that depends only on time or
+the event log updates once per time, and a same-time retry reuses its cached output.
+Declared schedules count toward observer eligibility and the refusal closure.
+For example, `.on(start.rising())` can supply the input-backed rising-edge
+memory that makes an observer eligible.
+When an input-backed observer reuses its committed slot, a start signal it
+already saw produces no second edge, a time integrator sees zero elapsed time,
+and a per-sample accumulator counts the retried row again.
+One benchmark corpus of 158 traces motivated the refusal API.
 
 ## 3. Binding Recorded Series and Arrow `Storage`
 
@@ -160,6 +310,35 @@ Use `sim.device(name).events(kind)` or `sim.events()` for the reserved events ki
 - `sim.reference(value, *, after, eps=0.0, clock=None)` / `reference(value, ticks, *, after, origin=0.0, eps=0.0, hz=None)`: returns `Reference(value, ready)` captured at the first tick whose elapsed time is at least `after - eps`.
 - `sim.previous_sample(value, *, clock=None)` / `previous_sample(value, ticks)`: returns `Reference(value, ready)` holding the prior distinct tick (`ready` is `False` until the second distinct tick).
 - `sim.frozen_after_reset(value, seconds, *, clock=None)` / `frozen_after_reset(value, seconds, *, origin=0.0, ticks=None, kept=None, hz=None)`: freezes `value` at `seconds` after reset (`ready` tracks whether the cutoff tick holds data for every read sparse leaf).
+  With `hz=`, a gap-free tick grid supports live freezing. Use the `kept=` and `hz=` combination or a recorded clock with gaps for offline evaluation.
+
+### Reduce fast samples into slow windows
+
+Use `window_start(fast, period=T)` to reset a fast boolean latch. When each
+slow window contains at least one fast sample,
+`fast.latch(reset=window_start(fast, period=T))` read at slow tick `t`
+reports whether any fast sample was True in `(t - T, t]`. A True at the
+first fast sample sets the latch at the same tick as the reset. A sample
+exactly on a slow tick counts in the window ending at that tick.
+
+```python
+from retriever import Behavior
+from retriever.sim.clock import window_start
+
+fast = Behavior.sampled([0.0, 1.0, 1.25, 2.0, 3.0], [False, True, None, False, True])
+any_in_window = fast.latch(reset=window_start(fast, period=1.0))
+assert [any_in_window.at(t) for t in (1.0, 2.0, 3.0)] == [True, False, True]
+```
+
+With `period=`, the slow ticks form the fixed grid `origin + k * period`.
+`rate_ticks(period=...)` and `Binding.clock(period=...)` keep a row once
+a period has passed since the last kept row.
+
+Pass sorted `ticks=` for an irregular slow clock and leave `origin` at 0.0.
+The first listed tick closes the initial window and the last listed tick ends
+the clock. Missing fast values still count as samples when choosing the reset
+tick. A window with no fast samples has no reset tick. In a NumPy
+`schedule="tick"` step program, step on the fast sampling times.
 
 ---
 
@@ -178,7 +357,7 @@ For 3D rotations, frame transforms, or kinematics inside `Behavior.apply(...)`, 
 When a check re-derives discrete semantic transitions (for example, grasp/release or threshold crossings) from simulator state, `retriever.sim.events` compares the derived `EventLog` / `EventStream` / event list against a recorded reference event log:
 
 ```python
-from retriever.sim.events import Rule, align, overall, summarize
+from retriever.sim.events import Rule, align, summarize
 
 pairs = align(
     reference={"grasp": [(1.00, {"closed": True})]},
@@ -186,9 +365,23 @@ pairs = align(
     rules={"grasp": Rule(latency=0.0, tol=0.02, fields=("closed",))},
 )
 summary = summarize(pairs, kinds=["grasp"])
-verdict = overall(summary)  # "AGREE" (or "FAIL" / "BLOCKED")
+assert summary["grasp"].agree == 1
 ```
 
 - Statuses per pair: `AGREE`, `DIFFER`, `MISSING_DERIVED`, `MISSING_REFERENCE`.
-- Kind and overall verdicts are `AGREE`, `FAIL`, and `BLOCKED`. A reported kind with no events on either side is `BLOCKED`. A kind with events only in the derived log is `FAIL` unless explicitly blocked with `summarize(..., blocked=...)`.
+- `summarize(pairs, kinds=None)` counts reference events, derived events, and pairs by status for each kind. A listed kind with no pairs has all counts set to zero.
 - `payload_diff(reference, derived, fields, tol=0.0)` compares nested mappings, booleans, exact integers vs tolerance-checked reals, arrays/masked arrays, datetimes/timedeltas, and strings/bytes (`ABSENT` marks missing fields).
+
+The pass/fail rule belongs to the evaluator. This example fails on any
+difference or missing partner and requires reference events for every kind.
+
+```python
+def verdict(counts):
+    if any(row.differ or row.missing_derived or row.missing_reference for row in counts.values()):
+        return "FAIL"
+    if not counts or any(row.n_reference == 0 for row in counts.values()):
+        return "BLOCKED"
+    return "AGREE"
+
+assert verdict(summary) == "AGREE"
+```

@@ -89,7 +89,35 @@ retriever run ir-validation   # prints the full IR as JSON
 
 ## Local `step()` is a debugger-friendly graph tick
 
-`pipe.step(dt=...)` advances the graph in one process: it samples each edge, calls each `Flow.step()`, and publishes outputs. This is intentionally a local debug tick, not a full backend scheduler: `Rate(...)` flows execute once per `step()` call, while `Trigger(...)` flows still wait for new inputs. Breakpoints inside `step()` fire in your own process, and the trace is reproducible. Use an async backend when you want wall-clock `Rate(...)` scheduling.
+`pipe.step(dt=...)` advances the graph in one process. The stepper samples inputs, runs the flows that are due, and publishes outputs. By default a manual step runs every periodic flow once per call, whatever its rate. `Trigger(...)` flows still wait for new inputs. Breakpoints inside `step()` fire in your own process, and the trace is reproducible. Use an async backend when you want wall-clock `Rate(...)` scheduling.
+
+With `honor_rates=True`, the 100 Hz counter runs at 0 ms and is due again at 10 ms.
+
+```python
+from retriever import Flow, Pipeline, Rate
+
+class Counter(Flow[None, None]):
+    def reset(self):
+        self.count = 0
+
+    def step(self, _):
+        self.count += 1
+
+for honor_rates in (True, False):
+    counter = Counter()
+    with Pipeline("counter") as pipe:
+        counter @ Rate(hz=100)
+    for k in range(3):
+        pipe.step(now=k * 0.001, honor_rates=honor_rates)
+    pipe.close_stepper()
+    label = "honor_rates=True" if honor_rates else "default"
+    print(f"{label}: {counter.count}")
+```
+
+```text
+honor_rates=True: 1
+default: 3
+```
 
 ```python
 from retriever import Flow, Latest, Pipeline, Rate, Trigger, connect, io
@@ -196,6 +224,12 @@ retriever run incident-replay   # replay a captured incident and diff the diagno
 ```
 
 Record with `pipe.record(...)` (in-process) to MCAP or RRD; replay drives the same graph from the recording instead of live inputs. See [Debug and Visualize](/tutorials/debug-and-visualize/) for the full record/replay walkthrough.
+
+An existing MCAP or RRD destination is replaced when its writer opens. It stays
+replaced if startup or a later step fails. A failed startup removes any new
+recording file it created. A recorded-run destination must be a new path
+or an empty directory. A recording supports at most one `.rrd` destination
+across the primary and mirrors.
 
 To preserve bytes, tuples and array shapes in MCAP, use `RecordConfig(path="session.mcap", mcap_lossless=True)` or `MCAPWriter("session.mcap", lossless=True)`. The opt-in format requires string keys in mappings and a reader that supports it.
 
