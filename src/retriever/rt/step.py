@@ -33,7 +33,9 @@ from retriever.rt.buffer_engine import visible_for
 from retriever.error import ErrCode, FlowError
 from dataclasses import fields, is_dataclass
 
-from retriever.rt._step._types import BatchState, FirstTicks, Masked, StepCompileError, StepState
+from retriever.rt._step._types import (
+    BatchState, FirstTicks, Masked, StepCompileError, StepInputError, StepInputTypeError, StepState,
+)
 from retriever.rt._step.parity import StepParity, step_parity
 from retriever.rt._step.program import StepProgram, step_program
 
@@ -50,6 +52,8 @@ __all__ = [
     "FirstTicks",
     "Masked",
     "StepCompileError",
+    "StepInputError",
+    "StepInputTypeError",
     "step_parity",
     "StepParity",
     "IOStep",
