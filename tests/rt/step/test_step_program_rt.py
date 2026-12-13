@@ -51,6 +51,40 @@ def same(a, b):
     return bool(np.array_equal(np.asarray(MA.getdata(a))[~ma], np.asarray(MA.getdata(b))[~mb]))
 
 
+@pytest.mark.parametrize("schedule", ["own", "tick"])
+def test_select_compiles_string_phases_and_preserves_missing_control(schedule):
+    times = [0.0, 1.0, 2.0]
+    grant = Behavior.sampled(times, [False, True, None])
+    reach = Behavior.sampled(times, [None, "reach", "reach"])
+    wait = Behavior.sampled(times, ["wait", None, "wait"])
+    phase = Behavior.select(grant, reach, wait)
+    program = step_program({"phase": phase}, schedule=schedule)
+    expected = ["wait", "reach", None]
+    assert phase.expr.op == "select"
+    assert any(node.path == "phase" and node.op == "select" for node in program._nodes)
+    assert not program.host_nodes
+    assert [phase.at(t) for t in times] == expected
+    assert [out["phase"] for out in program.replay(times)[1]] == expected
+
+
+@pytest.mark.parametrize("dtype", ["U8", object])
+def test_select_broadcasts_array_values_and_masks_only_the_chosen_branch(dtype):
+    control = Behavior.constant(MA.array([[True], [False], [True]], mask=[[0], [0], [1]]))
+    a = Behavior.constant(MA.array(["reach", "missing"], mask=[0, 1], dtype=dtype))
+    b = Behavior.constant(np.array(["wait", "hold"], dtype=dtype))
+    phase = Behavior.select(control, a, b)
+    actual = phase.at(0.0)
+    assert actual.tolist() == [["reach", None], ["wait", "hold"], [None, None]]
+    assert actual.dtype == np.dtype(dtype)
+    if dtype is object:  # String arrays do not advertise static shape metadata.
+        assert phase.shape == (3, 2)
+    assert same(step_program(phase, inputs={"control": control}).replay([0.0])[1][0], actual)
+
+    missing = Behavior.select(control, Behavior.constant(None), b)
+    assert missing.at(0.0).tolist() == [[None, None], ["wait", "hold"], [None, None]]
+    assert same(step_program(missing, inputs={"control": control}).replay([0.0])[1][0], missing.at(0.0))
+
+
 def parity(outputs, times, *, program_outputs=None, schedule="own"):
     """Step the outputs over ``times`` and count mismatches with offline sampling per output."""
     prog = step_program(program_outputs if program_outputs is not None else outputs, schedule=schedule)
