@@ -326,7 +326,7 @@ class Column:
 
     @property
     def encoding(self) -> Optional[str]:
-        """``"json"`` for a column of JSON texts (field metadata ``retriever.encoding``), else ``None``."""
+        """``"json"`` for JSON texts, ``"string_list"`` for lists of strings, else ``None``."""
         return None if self._key else self._storage._encoding(self.name)
 
     def __len__(self) -> int:
@@ -958,8 +958,10 @@ class Storage:
         if name not in self._encodings and self.backend != "arrow":
             meta = self._meta[name]
             if (meta.dtype is None or meta.dtype == object) and not (meta.shape and meta.dtype == object):
-                self._encodings[name] = _arrow.infer_object_encoding(self._base[name])
-                return self._encodings[name]
+                val = _arrow.infer_object_encoding(self._base[name])
+                if not self._writeable:
+                    self._encodings[name] = val
+                return val
         return self._encodings.get(name)
 
     def _arrow_slice(self, name: str) -> Any:
