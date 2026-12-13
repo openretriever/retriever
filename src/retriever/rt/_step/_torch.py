@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
-from retriever.rt._step._types import Masked, StepCompileError
+from retriever.rt._step._types import Masked, StepCompileError, _row_id_tuple
 
 if TYPE_CHECKING:
     import torch
@@ -27,7 +27,7 @@ _SCALAR_PROBES = {"b": False, "i": 0, "u": 0, "f": 0.0, "c": 0j}
 _FOLD_SCALARS = (bool, int, float, complex)
 BINARY_ARITH = frozenset(_BINARY_ARITH)
 POINTWISE = frozenset(_COMPARE | _BINARY_ARITH | _UNARY_ARITH) | {
-    "on", "and", "or", "not", "is_set", "is_missing", "all", "any", "between", "norm", "getitem", "default",
+    "on", "and", "or", "not", "is_set", "is_missing", "all", "any", "between", "norm", "getitem", "default", "select",
 }
 FOLDS = frozenset({"held_time", "held_for", "latch", "captured_at", "accumulated_when", "rising", "fold", "prev"})
 TEMPORAL = FOLDS | {"frozen_after"}
@@ -165,17 +165,7 @@ class TorchKernels:
                         array = array.copy()
                     return torch.from_numpy(array)
             row_ids = row_ids.tolist()
-        if isinstance(row_ids, (str, bytes)):
-            raise TypeError("step_batch: row IDs must be a sequence of integer or string values")
-        ids: list[int | str] = []
-        for row in row_ids:
-            if isinstance(row, str):
-                ids.append(str(row))
-            elif isinstance(row, Integral) and not isinstance(row, bool):
-                ids.append(int(row))
-            else:
-                raise TypeError("step_batch: each row ID must be an integer or string")
-        return tuple(ids)
+        return _row_id_tuple(row_ids)
 
     def batch_rows(self, row_ids: Any, previous: tuple[int | str, ...] | torch.Tensor | None,
                    state_device: torch.device | None) -> tuple[tuple[int | str, ...] | torch.Tensor,
@@ -423,6 +413,63 @@ class TorchKernels:
             return Masked(~false, false | ~missing)
         true = torch.any(true, dim=dim)
         return Masked(true, true | ~missing)
+
+    @staticmethod
+    def check_select_dtype(dtype: Any, path: str) -> None:
+        if dtype.kind not in "biufc":
+            raise StepCompileError(
+                f"step_program: select at {path} requires numeric or bool branches on Torch, got {dtype}")
+
+    def check_select_sample(self, value: Any, path: str) -> None:
+        if isinstance(value, Masked):
+            value = value.data
+        np = np_module()
+        if not isinstance(value, np.ndarray):
+            if isinstance(value, self.torch.Tensor) or hasattr(value, "__dlpack__"):
+                return
+            value = _bv.norm(value)
+        if value is not None:
+            self.check_select_dtype(np.asarray(value).dtype, path)
+
+    def select(self, control: Masked, a: Masked, b: Masked, *,
+               missing_a: bool, missing_b: bool, batched: bool, path: str) -> Masked:
+        if control.data.ndim == int(batched) and (
+            a.data.shape != b.data.shape or a.data.dtype != b.data.dtype
+        ):
+            if not batched:
+                selected = a if control.data.item() else b
+                return Masked(selected.data, control.known & selected.known)
+            if not (missing_a or missing_b):
+                if a.data.shape != b.data.shape:
+                    raise ValueError(f"step_batch: select at {path} needs matching branch shapes")
+                np = np_module()
+                dtypes = [self._numpy_dtype(v.data.dtype) for v in (a, b)]
+                common = np.result_type(*dtypes)
+                if common.kind in "fc":
+                    precision = np.finfo(common).nmant + 1
+                    if any(d.kind in "iu" and d.itemsize * 8 - (d.kind == "i") > precision
+                           for d in dtypes):
+                        raise ValueError(f"step_batch: select at {path} needs a lossless common branch dtype")
+        if batched:
+            ndim = max(control.data.ndim, a.data.ndim, b.data.ndim)
+            control, a, b = (
+                Masked(self._pad_sample_axes(v.data, ndim), self._pad_sample_axes(v.known, ndim))
+                for v in (control, a, b)
+            )
+
+        # A wholly missing operand has no value to contribute to promotion.
+        if missing_a:
+            dtype = b.data.dtype
+        elif missing_b or a.data.dtype == b.data.dtype:
+            dtype = a.data.dtype
+        else:
+            np = np_module()
+            promoted = np.promote_types(self._numpy_dtype(a.data.dtype), self._numpy_dtype(b.data.dtype))
+            dtype = self.torch.from_numpy(np.empty(0, dtype=promoted)).dtype
+        choose_a = control.data.bool()
+        data = self._fold_where(choose_a, a.data.to(dtype), b.data.to(dtype))
+        known = control.known & self.torch.where(choose_a, a.known, b.known)
+        return Masked(data, known)
 
     def between(self, args: list[Masked], tolerance: Masked, *, has_lo: bool, batched: bool) -> Masked:
         x = args[0]
