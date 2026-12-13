@@ -918,7 +918,7 @@ class Storage:
                 base[name] = list(self._base[name][self._start:self._stop])
         out = Storage(backend=self.backend, base=base, meta=self._view_meta(), time=self._time,
                       length=self.num_rows, metadata=self.metadata, check=False)
-        out._encodings = {n: self._encoding(n) for n in self._names}
+        out._encodings = {n: self._encodings[n] for n in self._names if n in self._encodings}
         out._fieldmeta = {n: self._fieldmeta[n] for n in self._names if n in self._fieldmeta}
         out._writeable = self.backend == "numpy"
         return out
@@ -938,7 +938,7 @@ class Storage:
         """This view on another backend; column metadata, encodings and field metadata carry over."""
         if backend == self.backend:
             return self
-        encodings = {n: self._encoding(n) for n in self._names}
+        encodings = {n: self._encodings[n] for n in self._names if n in self._encodings}
         if backend == "python":
             base = {n: self.column(n).tolist() for n in self._names}
         elif backend == "numpy":

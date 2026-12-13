@@ -145,6 +145,26 @@ def test_copy_writeability():
     assert not arrow.copy().column("x").numpy().flags.writeable  # Arrow arrays are immutable
     assert arrow.copy(backend="numpy").column("x").numpy().flags.writeable
 
+    # Regression test for writable storage copy encoding caching:
+    store = Storage.from_records([{"time_s": 0.0, "vals": ["red"]}])
+    copied = store.copy()
+    copied._base["vals"] = [[123]]
+    copied._encodings.clear()
+    assert copied.column("vals").encoding is None
+    tbl = copied.to_arrow()
+    assert "int" in str(tbl["vals"].type) or str(tbl["vals"].type) == "list<item: int64>"
+
+    # Controls: ['blue'] and []
+    control_blue = store.copy()
+    control_blue._base["vals"] = [["blue"]]
+    assert control_blue.column("vals").encoding == "string_list"
+
+    empty_store = Storage.from_records([{"time_s": 0.0, "vals": []}])
+    copied_empty = empty_store.copy()
+    assert copied_empty.column("vals").encoding is None
+    tbl_empty = copied_empty.to_arrow()
+    assert tbl_empty is not None
+
 
 def test_column_index_takes_sample_dims_only():
     store = Storage.from_numpy(np.arange(3.0), {"pose": np.arange(21.0).reshape(3, 7)})
