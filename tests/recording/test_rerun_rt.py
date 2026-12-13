@@ -20,6 +20,38 @@ from retriever.rt.backend.multiprocessing.channel import MPChannel
 from retriever.rt.runtime import execute_ir
 
 
+@pytest.mark.parametrize("field", ["rrd_path", "inputs_path"])
+def test_record_session_rejects_reserved_recorded_run_paths(tmp_path, field):
+    from retriever.rt.stepper import PipelineStepper
+
+    pytest.importorskip("rerun")
+    target = tmp_path / "occupied.recorded-run"
+    target.write_bytes(b"occupied")
+    normal = tmp_path / "normal.rrd"
+    stepper = PipelineStepper(Pipeline())
+    with pytest.raises(ValueError, match=r"RowRecorder.*\.recorded-run"):
+        with rerun_lib.record_session(
+            stepper,
+            rrd_path=str(target if field == "rrd_path" else normal),
+            inputs_path=str(target) if field == "inputs_path" else None,
+            auto_open=False,
+        ):
+            stepper.step(now=0.)
+    assert target.read_bytes() == b"occupied"
+    assert not normal.exists()
+
+
+def test_rerun_manager_rejects_reserved_path_before_sdk_init(tmp_path, monkeypatch):
+    target = tmp_path / "occupied.RECORDED-RUN"
+    target.write_bytes(b"occupied")
+    config = rerun_lib.RerunConfig(mode="record", recording_path=str(target))
+    monkeypatch.setattr(rerun_lib, "_ensure_rerun", lambda: pytest.fail("Rerun initialized"))
+
+    with pytest.raises(ValueError, match=r"RowRecorder.*\.recorded-run"):
+        rerun_lib.RerunManager(config).init()
+    assert target.read_bytes() == b"occupied"
+
+
 @io
 @dataclass
 class SampleOut:

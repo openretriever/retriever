@@ -20,10 +20,11 @@ import pickle
 import time
 import types
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Generic, List, Mapping, Optional, Type, TypeVar
+from typing import Any, Dict, FrozenSet, Generic, Iterator, List, Mapping, Optional, Sequence, Type, TypeVar
 
+from retriever.config import _reject_recorded_run_suffix
 from retriever.error import FlowError, RTError, ErrCode
 from retriever.flow.adapter import Adapter, Hold, Latest, Prev, tick_key
 from retriever.flow.types import TimedBuffer
@@ -32,7 +33,7 @@ from retriever.flow.clock import Clock, Hybrid, Rate, Trigger
 from retriever.flow.builder import PipelineBuilder
 from retriever.flow.temporal import TemporalFlow
 from retriever.ir.core import IR, IREdge
-from retriever.rt.buffer_engine import PythonBufferEngine
+from retriever.rt.buffer_engine import PythonBufferEngine, visible_for
 from retriever.rt.step import IOStep, IOView
 from retriever.rt.lifecycle import initialize_flow_runtime
 
@@ -43,14 +44,37 @@ _CURRENT_STEP_TIME: ContextVar[Optional[float]] = ContextVar(
 )
 
 
+_CURRENT_LOGICAL_CLOCK: ContextVar[bool | None] = ContextVar(
+    "retriever_current_logical_clock", default=None,
+)
+
+
 _CURRENT_HONOR_RATES: ContextVar[bool] = ContextVar(
     "retriever_current_honor_rates", default=False,
 )
 
 
-def _periodic_tick_due(clock: Rate | Hybrid, previous: float | None, now: float) -> bool:
+def _clock_schedule(clock: Clock) -> tuple[float | None, Sequence[str]]:
+    """Return the current periodic rate and trigger fields used by the stepper."""
+    if isinstance(clock, Rate):
+        return clock.hz, ()
+    if isinstance(clock, Trigger):
+        return None, clock.fields
+    if isinstance(clock, Hybrid):
+        return clock.hz, clock.trigger_fields
+    raise FlowError(ErrCode.FLOW_CLOCK_INVALID, f"Unknown clock type: {type(clock).__name__}")
+
+
+def _leaf_clocks(ctx: PipelineBuilder) -> Iterator[Clock]:
+    for handle in ctx.get_handles():
+        if PipelineBuilder._is_composite_flow_wrapper(handle.flow):
+            yield from _leaf_clocks(handle.flow._pipeline_flow_context)
+        else:
+            yield handle.clock
+
+
+def _periodic_tick_due(hz: float, previous: float | None, now: float) -> bool:
     """Check the phase-zero grid using the tolerance for merged covering ticks."""
-    hz = clock.hz
     if previous is None:
         return abs(round(now * hz) / hz - now) <= 1e-9
     return math.floor((now + 1e-9) * hz) > math.floor((previous + 1e-9) * hz)
@@ -59,6 +83,16 @@ def _periodic_tick_due(clock: Rate | Hybrid, previous: float | None, now: float)
 def current_step_time() -> Optional[float]:
     """Return the logical time of the active in-process step, if any."""
     return _CURRENT_STEP_TIME.get()
+
+
+def _current_logical_step_time() -> float | None:
+    """Return the active step time when its outermost caller supplied a clock."""
+    return current_step_time() if _CURRENT_LOGICAL_CLOCK.get() else None
+
+
+def _step_uses_logical_time(now: float | None, dt: float | None) -> bool:
+    logical = _CURRENT_LOGICAL_CLOCK.get()
+    return (now is not None or dt is not None) if logical is None else logical
 
 
 @dataclass(frozen=True)
@@ -101,15 +135,26 @@ class InMemoryChannel:
         # independent arrival state.
         self._pending_stamps: dict[int, float] = {}
         self._discarded_arrival: float | None = None
+        self._injections: set[int] = set()
+        self._sampled_injection: int | None = None
 
     def put_one(self, value: Any, timestamp: float, block: bool = True) -> None:  # noqa: ARG002
-        event = (timestamp, value)
+        self._put_event((timestamp, value))
+
+    def _inject(self, value: Any, timestamp: float) -> None:
+        self._put_event((timestamp, value), injected=True)
+
+    def _put_event(self, event: tuple[float, Any], *, injected: bool = False) -> None:
         evicted = self._engine.push_event(event)
+        timestamp = event[0]
         if evicted is event:
             self.note_arrival(timestamp)
             return
         if evicted is not None:
             self._pending_stamps.pop(id(evicted), None)
+            self._injections.discard(id(evicted))
+        if injected:
+            self._injections.add(id(event))
         self._pending_stamps[id(event)] = timestamp
         self._arrival_flag = True
 
@@ -121,6 +166,34 @@ class InMemoryChannel:
 
     def get_all(self):
         return self._engine.events()
+
+    def sample(self, adapter: Adapter, *, now: float | None = None) -> Any:
+        self._sampled_injection = None
+        events = self.get_all()
+        value = adapter.sample(visible_for(adapter, events, now), now=now)
+        if self._injections and value is not None:
+            # For the single-event adapters, identify the selected tuple even
+            # when a publisher and an injection supplied the same object.
+            single_event = type(adapter) in (Latest, Prev)
+            for event in reversed(events):
+                if now is not None:
+                    if isinstance(adapter, Prev):
+                        if tick_key(event[0]) >= tick_key(now):
+                            continue
+                    elif event[0] > now:
+                        continue
+                if single_event or event[1] is value:
+                    if event[1] is value and id(event) in self._injections:
+                        self._sampled_injection = id(event)
+                    break
+        return value
+
+    def _take_sampled_injection(self) -> bool:
+        event, self._sampled_injection = self._sampled_injection, None
+        if event not in self._injections:
+            return False
+        self._injections.remove(event)
+        return True
 
     def new_arrival(self) -> bool:
         result = self._arrival_flag
@@ -158,6 +231,8 @@ class InMemoryChannel:
 
     def clear(self) -> None:
         self._engine.clear()
+        self._injections.clear()
+        self._sampled_injection = None
         self._arrival_flag = False
         self._pending_stamps.clear()
         self._discarded_arrival = None
@@ -169,7 +244,7 @@ class _PreviousTickChannel(InMemoryChannel):
     def __init__(self, adapter: Prev):
         super().__init__(adapter.buffer_size)
         self._has_initial = adapter.initial is not None
-        self._pending: dict[int, tuple[float, Any]] = {}
+        self._pending: dict[int, tuple[tuple[float, Any], bool]] = {}
         self._release_keys: list[int] = []
         self._tick: Optional[int] = None
 
@@ -178,19 +253,24 @@ class _PreviousTickChannel(InMemoryChannel):
         if self._tick is not None and key < self._tick:
             raise ValueError("Prev() requires nondecreasing step times; reset before rewinding")
         while self._release_keys and self._release_keys[0] < key:
-            timestamp, value = self._pending.pop(heapq.heappop(self._release_keys))
-            self._engine.push(timestamp, value)
+            event, injected = self._pending.pop(heapq.heappop(self._release_keys))
+            evicted = self._engine.push_event(event)
+            if evicted is not None:
+                self._injections.discard(id(evicted))
+            if injected and evicted is not event:
+                self._injections.add(id(event))
         self._tick = key
 
-    def put_one(self, value: Any, timestamp: float, block: bool = True) -> None:
+    def _put_event(self, event: tuple[float, Any], *, injected: bool = False) -> None:
+        timestamp, value = event
         stamp = tick_key(timestamp)
         # Before the first step an injection has no prior local commit tick.
         release = stamp if self._tick is None else max(stamp, self._tick)
         if release not in self._pending:
             heapq.heappush(self._release_keys, release)
-        elif tick_key(self._pending[release][0]) > stamp:
+        elif tick_key(self._pending[release][0][0]) > stamp:
             return
-        self._pending[release] = (stamp / 1_000_000_000, value)
+        self._pending[release] = ((stamp / 1_000_000_000, value), injected)
 
     def empty(self) -> bool:
         return not self._has_initial and super().empty()
@@ -242,6 +322,8 @@ class StepResult:
     executed: List[str]
     inputs: Dict[str, Any]
     outputs: Dict[str, Any]
+    _flow_ids: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
+    _injected_nodes: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
 
 
 class PipelineStepper:
@@ -265,12 +347,12 @@ class PipelineStepper:
         self._outputs: Dict[str, Dict[str, List[InMemoryChannel]]] = {}
         self._adapters: Dict[str, Dict[str, Adapter]] = {}
 
-        self._node_order: List[str] = [nid for group in self._ir.topology.groups for nid in group]
+        self._node_order = tuple(nid for group in self._ir.topology.groups for nid in group)
         # Nested Pipeline-Flow wrappers stand for their inner flows. They run on every
         # step (their own attached clock is ignored, as it is when backends lower them),
         # and they learn which inputs are new so held values do not re-trigger inner flows.
         self._composite_nodes: FrozenSet[str] = frozenset(
-            nid for nid, handle in self._flows.items() if getattr(handle.flow, "_pipeline_flow_wrapper", False)
+            nid for nid, handle in self._flows.items() if PipelineBuilder._is_composite_flow_wrapper(handle.flow)
         )
 
         self._initialized = False
@@ -283,6 +365,18 @@ class PipelineStepper:
     @property
     def ir(self) -> IR:
         return self._ir
+
+    @property
+    def _supports_wall_clock_recording(self) -> bool:
+        rates: set[float] = set()
+        for clock in _leaf_clocks(self._ctx):
+            hz, triggers = _clock_schedule(clock)
+            if hz is None or triggers:
+                return False
+            rates.add(hz)
+            if len(rates) > 1:
+                return False
+        return True
 
     def close(self) -> None:
         """Finalize all flows and clear buffers."""
@@ -443,7 +537,7 @@ class PipelineStepper:
         if ts is None:
             ts = time.time()
 
-        self._inputs[node_id][logical_port].put_one(value, ts)
+        self._inputs[node_id][logical_port]._inject(value, ts)
 
     def inject_inputs(
         self,
@@ -546,7 +640,7 @@ class PipelineStepper:
             the arrival state independently.
 
         Args:
-            now: Optional wall-clock timestamp to associate with this step.
+            now: The step's logical time when supplied.
             dt: If provided, advance an internal logical clock by `dt` seconds.
 
         Returns:
@@ -567,6 +661,7 @@ class PipelineStepper:
         for channel in self._delayed:
             channel.advance(step_now)
         step_token = _CURRENT_STEP_TIME.set(step_now)
+        logical_token = _CURRENT_LOGICAL_CLOCK.set(_step_uses_logical_time(now, dt))
         honor_rates = honor_rates or _CURRENT_HONOR_RATES.get()
         rate_token = _CURRENT_HONOR_RATES.set(honor_rates)
         previous = self._prev_rate_now
@@ -575,12 +670,12 @@ class PipelineStepper:
 
         try:
             executed: List[str] = []
+            injected_nodes: list[str] = []
             inputs_snapshot: Dict[str, Any] = {}
             outputs_snapshot: Dict[str, Any] = {}
 
             for node_id in self._node_order:
                 handle = self._flows[node_id]
-                clock = handle.config.clock
                 node_channels = self._inputs[node_id]
                 sampled = self._sampled_inputs.get(node_id)
                 inputs = node_channels | sampled if sampled else node_channels
@@ -597,15 +692,13 @@ class PipelineStepper:
                             (port, sample.take_wrapper_input()) for port, sample in sampled.items()
                         )
                 else:
+                    hz, triggers = _clock_schedule(handle.clock)
                     should_execute, fields = self._should_execute(
-                        clock, inputs, now=step_now,
+                        hz, triggers, inputs, now=step_now,
                         manual_adapters=None if honor_rates else self._adapters[node_id],
                     )
-                    periodic = isinstance(clock, Rate) or (
-                        isinstance(clock, Hybrid) and fields == ["..."]
-                    )
-                    if honor_rates and periodic:
-                        should_execute = _periodic_tick_due(clock, previous, step_now)
+                    if honor_rates and hz is not None and fields == ["..."]:
+                        should_execute = _periodic_tick_due(hz, previous, step_now)
                 if not should_execute:
                     continue
 
@@ -644,20 +737,27 @@ class PipelineStepper:
                 signal.publish(self._outputs[node_id])
 
                 executed.append(node_id)
+                sampled_injections = [channel._take_sampled_injection() for channel in node_channels.values()]
+                if any(sampled_injections):
+                    injected_nodes.append(node_id)
 
             return StepResult(
                 now=step_now,
                 executed=executed,
                 inputs=inputs_snapshot,
                 outputs=outputs_snapshot,
+                _flow_ids=self._node_order,
+                _injected_nodes=tuple(injected_nodes),
             )
         finally:
             _CURRENT_HONOR_RATES.reset(rate_token)
+            _CURRENT_LOGICAL_CLOCK.reset(logical_token)
             _CURRENT_STEP_TIME.reset(step_token)
 
     @staticmethod
     def _should_execute(
-        clock: Clock, inputs: Mapping[str, InMemoryChannel | _SampledInput],
+        hz: float | None, triggers: Sequence[str],
+        inputs: Mapping[str, InMemoryChannel | _SampledInput],
         *, now: float | None = None,
         manual_adapters: Mapping[str, Adapter] | None = None,
     ) -> tuple[bool, List[str]]:
@@ -672,25 +772,10 @@ class PipelineStepper:
                 return channel.take_visible_arrival(now)
             return channel.new_arrival()
 
-        if isinstance(clock, Rate):
-            return True, ["..."]
-
-        if isinstance(clock, Trigger):
-            for field in clock.fields:
-                if arrived(field):
-                    return True, [field]
-            return False, []
-
-        if isinstance(clock, Hybrid):
-            for field in clock.trigger_fields:
-                if arrived(field):
-                    return True, [field]
-            return True, ["..."]
-
-        raise FlowError(
-            ErrCode.FLOW_CLOCK_INVALID,
-            f"Unknown clock type: {type(clock).__name__}",
-        )
+        for field in triggers:
+            if arrived(field):
+                return True, [field]
+        return (False, []) if hz is None else (True, ["..."])
 
 
 # ======================================================================================
@@ -704,6 +789,7 @@ def save_timed_buffer(path: str | Path, buffer: TimedBuffer[T]) -> None:
     Storage format: gzip+pickle (debug artifact, not a stable ABI).
     """
     path = Path(path)
+    _reject_recorded_run_suffix(path, writer="save_timed_buffer")
     path.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(path, "wb") as f:
         pickle.dump(buffer, f, protocol=pickle.HIGHEST_PROTOCOL)

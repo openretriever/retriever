@@ -83,6 +83,8 @@ class Flow(ABC, Generic[I, O]):
 
         # Helper to extract one or multiple types
         def _extract_types(arg) -> Tuple[Type, ...]:
+            from retriever.flow.io import _unwrap_optional
+
             if isinstance(arg, TypeVar):
                 return ()
             if arg is type(None):
@@ -109,7 +111,7 @@ class Flow(ABC, Generic[I, O]):
                     extracted.append(item)
                 return tuple(extracted)
 
-            return (arg,)
+            return (_unwrap_optional(arg),)
 
         cls._input_types = _extract_types(args[0])
         cls._is_composite_input = (len(cls._input_types) > 1)
