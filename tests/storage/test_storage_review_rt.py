@@ -145,25 +145,50 @@ def test_copy_writeability():
     assert not arrow.copy().column("x").numpy().flags.writeable  # Arrow arrays are immutable
     assert arrow.copy(backend="numpy").column("x").numpy().flags.writeable
 
-    # Regression test for writable storage copy encoding caching:
-    store = Storage.from_records([{"time_s": 0.0, "vals": ["red"]}])
+
+def test_copy_writable_object_column_reclassifies_after_edit(tmp_path):
+    vals = np.empty(1, dtype=object)
+    vals[0] = ["red"]
+    store = Storage.from_numpy(np.array([0.0]), {"vals": vals})
+    assert store.column("vals").encoding is None  # read encoding before copy()
+
     copied = store.copy()
-    copied._base["vals"] = [[123]]
-    copied._encodings.clear()
-    assert copied.column("vals").encoding is None
-    tbl = copied.to_arrow()
-    assert "int" in str(tbl["vals"].type) or str(tbl["vals"].type) == "list<item: int64>"
+    copied.column("vals").numpy()[0] = [123]
+    assert copied.column("vals").tolist() == [[123]]
+    int_path = tmp_path / "edited_int.arrow"
+    copied.save(int_path)
+    reopened_int = Storage.open(int_path)
+    assert reopened_int.to_arrow().schema.field("vals").type == pa.list_(pa.int64())
+    assert reopened_int.column("vals").tolist() == [[123]]
 
-    # Controls: ['blue'] and []
     control_blue = store.copy()
-    control_blue._base["vals"] = [["blue"]]
-    assert control_blue.column("vals").encoding == "string_list"
+    control_blue.column("vals").numpy()[0] = ["blue"]
+    blue_path = tmp_path / "edited_blue.arrow"
+    control_blue.save(blue_path)
+    reopened_blue = Storage.open(blue_path)
+    assert reopened_blue.to_arrow().schema.field("vals").type == pa.list_(pa.string())
+    assert reopened_blue.column("vals").tolist() == [["blue"]]
 
-    empty_store = Storage.from_records([{"time_s": 0.0, "vals": []}])
-    copied_empty = empty_store.copy()
-    assert copied_empty.column("vals").encoding is None
-    tbl_empty = copied_empty.to_arrow()
-    assert tbl_empty is not None
+    control_empty = store.copy()
+    control_empty.column("vals").numpy()[0] = []
+    empty_path = tmp_path / "edited_empty.arrow"
+    control_empty.save(empty_path)
+    reopened_empty = Storage.open(empty_path)
+    assert reopened_empty.to_arrow().schema.field("vals").type == pa.list_(pa.float64())
+    assert reopened_empty.column("vals").tolist() == [[]]
+
+    # Negative-cache control: start from [], read encoding before copy(), then write ["blue"]
+    empty_vals = np.empty(1, dtype=object)
+    empty_vals[0] = []
+    empty_store = Storage.from_numpy(np.array([0.0]), {"vals": empty_vals})
+    assert empty_store.column("vals").encoding is None
+    edited_blue = empty_store.copy()
+    edited_blue.column("vals").numpy()[0] = ["blue"]
+    neg_path = tmp_path / "edited_from_empty.arrow"
+    edited_blue.save(neg_path)
+    reopened_neg = Storage.open(neg_path)
+    assert reopened_neg.to_arrow().schema.field("vals").type == pa.list_(pa.string())
+    assert reopened_neg.column("vals").tolist() == [["blue"]]
 
 
 def test_column_index_takes_sample_dims_only():

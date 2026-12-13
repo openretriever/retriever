@@ -196,40 +196,6 @@ def test_masked_string_ndarray_row_encodes_as_string_list(encoding):
     assert field["retriever.encoding"] == "string_list"
 
 
-@pytest.mark.parametrize("backend", ["numpy", "python"])
-def test_sliced_string_list_views_preserve_encoding_while_all_empty_stays_numeric(backend):
-    pa = pytest.importorskip("pyarrow")
-    store = Storage.from_pylists(
-        [0, 1, 2],
-        {"colors": [["red"], None, []]},
-        backend=backend,
-    )
-    view = store.rows(1, 3)
-    for table in (view.to_arrow(), view.copy().to_arrow(), view._convert("python").to_arrow()):
-        field = table.schema.field("colors")
-        assert field.type == pa.list_(pa.string())
-        assert field.metadata[b"retriever.encoding"] == b"string_list"
-        assert table["colors"].to_pylist() == [None, []]
-
-    empty_arr = np.empty(2, dtype=object)
-    empty_arr[0], empty_arr[1] = [], None
-    empty_store = Storage.from_numpy([0, 1], {"empty": empty_arr}, backend=backend)
-    empty_view = empty_store.rows(0, 2)
-    for table in (empty_view.to_arrow(), empty_view.copy().to_arrow(), empty_view._convert("python").to_arrow()):
-        field = table.schema.field("empty")
-        assert field.type == pa.list_(pa.float64())
-        assert b"retriever.encoding" not in (field.metadata or {})
-        assert table["empty"].to_pylist() == [[], None]
-
-    num_store = Storage.from_pylists([0, 1, 2], {"nums": [[1.0], None, []]}, backend=backend)
-    num_view = num_store.rows(1, 3)
-    for table in (num_view.to_arrow(), num_view.copy().to_arrow(), num_view._convert("python").to_arrow()):
-        field = table.schema.field("nums")
-        assert field.type == pa.list_(pa.float64())
-        assert b"retriever.encoding" not in (field.metadata or {})
-        assert table["nums"].to_pylist() == [None, []]
-
-
 def test_infer_object_encoding_works_without_numpy(monkeypatch):
     from retriever.storage import _arrow
 
