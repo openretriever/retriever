@@ -7,12 +7,19 @@ _UNSET = object()
 _SESSION_RECORDING_FORMATS = {"mcap", "rrd"}
 
 
+def _validate_recorded_run_target(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and (not path.is_dir() or next(path.iterdir(), None) is not None)):
+        raise ValueError(f"RowRecorder: destination must be a new path or an empty directory: {path}")
+
+
 def _detect_session_recording_format(path: Path) -> Optional[str]:
     suffix = path.suffix.lower()
     if suffix == ".mcap":
         return "mcap"
     if suffix == ".rrd":
         return "rrd"
+    if suffix == ".recorded-run":
+        return "recorded-run"
     return None
 
 

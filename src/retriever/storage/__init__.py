@@ -39,6 +39,7 @@ from retriever.storage._format import (
 )
 
 
+from retriever.storage._record import RecordReceipt, RowRecorder
 from retriever.storage._trace import ArrowTrace, open_arrow_trace
 
 
@@ -66,8 +67,10 @@ __all__ = [
     "EventTable",
     "META_FORMAT",
     "META_TIME",
+    "RecordReceipt",
     "RECORDED_EVENTS_FORMAT",
     "RECORDED_RUN_FORMAT",
+    "RowRecorder",
     "Storage",
     "arrow_module",
     "column_to_numpy",
