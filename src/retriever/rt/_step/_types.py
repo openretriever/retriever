@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from numbers import Integral
-from typing import TYPE_CHECKING, Any, NamedTuple, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, NamedTuple, Tuple
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -18,7 +18,7 @@ class Masked(NamedTuple):
 
 
 class StepState(NamedTuple):
-    """The last step time (NaN before the first) and slots for memory nodes and optional records."""
+    """The last admitted time (NaN before the first) and the program's internal state slots."""
 
     t: float
     slots: Tuple[Any, ...]
@@ -51,6 +51,37 @@ class FirstTicks(NamedTuple):
 
 class StepCompileError(TypeError):
     """A node that ``step_program`` cannot compile. The message names the node and its path from an output."""
+
+
+class StepInputError(KeyError, ValueError):
+    """One or more required input names are absent from a row."""
+
+    def __init__(self, missing: Iterable[str], t: float):
+        self.missing = tuple(missing)
+        self._t = t
+        message = f"step_program: missing inputs at t={t!r}"
+        if self.missing:
+            first, *rest = self.missing
+            message = f"step_program: no column for input {first!r} at t={t!r}"
+            if rest:
+                message += "; also missing " + ", ".join(map(repr, rest))
+        super().__init__(message)
+
+    def __reduce__(self):
+        return type(self), (self.missing, self._t), self.__dict__
+
+
+class StepInputTypeError(TypeError):
+    """Required input columns that failed strict admission, with one reason per column."""
+
+    def __init__(self, invalid: Mapping[str, str], t: float):
+        self.invalid = dict(invalid)
+        self._t = t
+        details = ", ".join(f"{name!r}: {reason}" for name, reason in self.invalid.items())
+        super().__init__(f"step_program: invalid inputs at t={t!r}: {details}")
+
+    def __reduce__(self):
+        return type(self), (self.invalid, self._t), self.__dict__
 
 
 def _row_id_tuple(row_ids: Any) -> tuple[int | str, ...]:
