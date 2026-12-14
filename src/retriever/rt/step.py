@@ -14,6 +14,7 @@ Uses Publisher/Subscriber protocols for backend abstraction.
 import time
 import types
 from contextlib import nullcontext
+from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -73,7 +74,15 @@ def _runtime_tracer():
         try:
             from opentelemetry import trace  # type: ignore
 
-            _tracer = trace.get_tracer("retriever.runtime")
+            get_provider = getattr(trace, "get_tracer_provider", None)
+            noop_types = tuple(
+                t for t in (getattr(trace, "ProxyTracerProvider", None), getattr(trace, "NoOpTracerProvider", None))
+                if t is not None
+            )
+            if get_provider is not None and noop_types and isinstance(get_provider(), noop_types):
+                _tracer = False
+            else:
+                _tracer = trace.get_tracer("retriever.runtime")
         except Exception:
             _tracer = False
     return _tracer if _tracer is not False else None
@@ -82,6 +91,44 @@ def _runtime_tracer():
 # =============================================================================
 # IOView - Unified view over one or more IO instances
 # =============================================================================
+
+@lru_cache(maxsize=256)
+def _ioview_schema(
+    types_key: Tuple[Type, ...],
+) -> Tuple[
+    Tuple[Tuple[str, Type], ...],
+    Dict[str, Type],
+    Dict[str, int],
+    Dict[str, List[str]],
+    Dict[str, Tuple[str, str]],
+]:
+    dataclass_types = [t for t in types_key if t is not type(None) and is_dataclass(t)]
+    name_counts: Dict[str, int] = {}
+    for t in dataclass_types:
+        name_counts[t.__name__] = name_counts.get(t.__name__, 0) + 1
+
+    running: Dict[str, int] = {}
+    alias_items_list: List[Tuple[str, Type]] = []
+    for t in dataclass_types:
+        base = t.__name__
+        if name_counts[base] == 1:
+            alias = base
+        else:
+            idx = running.get(base, 0) + 1
+            running[base] = idx
+            alias = f"{base}__{idx}"
+        alias_items_list.append((alias, t))
+
+    alias_items = tuple(alias_items_list)
+    alias_types = {alias: typ for alias, typ in alias_items}
+    unqualified_routes: Dict[str, List[str]] = {}
+    qualified_routes: Dict[str, Tuple[str, str]] = {}
+    for alias, typ in alias_items:
+        for f in fields(typ):
+            unqualified_routes.setdefault(f.name, []).append(alias)
+            qualified_routes[f"{alias}.{f.name}"] = (alias, f.name)
+    return alias_items, alias_types, name_counts, unqualified_routes, qualified_routes
+
 
 class IOView:
     """
@@ -96,58 +143,31 @@ class IOView:
     """
 
     def __init__(self, types: List[Type], instances: Dict[str, Any] = None):
-        alias_items = self._build_aliases(types)
-        alias_types = {alias: typ for alias, typ in alias_items}
+        alias_items, alias_types, base_name_counts, unqualified_routes, qualified_routes = _ioview_schema(
+            tuple(types)
+        )
 
         object.__setattr__(self, "_types", alias_types)
-        object.__setattr__(self, "_instances", self._build_instances(alias_items, instances))
-
-        unqualified_routes: Dict[str, List[str]] = {}
-        qualified_routes: Dict[str, Tuple[str, str]] = {}
-        for alias, typ in alias_items:
-            if not is_dataclass(typ):
-                continue
-            for f in fields(typ):
-                unqualified_routes.setdefault(f.name, []).append(alias)
-                qualified_routes[f"{alias}.{f.name}"] = (alias, f.name)
-
+        object.__setattr__(self, "_instances", self._build_instances(alias_items, base_name_counts, instances))
         object.__setattr__(self, "_routes", unqualified_routes)
         object.__setattr__(self, "_qualified_routes", qualified_routes)
 
     @staticmethod
     def _build_aliases(types: List[Type]) -> List[Tuple[str, Type]]:
-        dataclass_types = [t for t in types if t is not type(None) and is_dataclass(t)]
-        name_counts: Dict[str, int] = {}
-        for t in dataclass_types:
-            name_counts[t.__name__] = name_counts.get(t.__name__, 0) + 1
-
-        running: Dict[str, int] = {}
-        alias_items: List[Tuple[str, Type]] = []
-        for t in dataclass_types:
-            base = t.__name__
-            if name_counts[base] == 1:
-                alias = base
-            else:
-                idx = running.get(base, 0) + 1
-                running[base] = idx
-                alias = f"{base}__{idx}"
-            alias_items.append((alias, t))
-        return alias_items
+        return list(_ioview_schema(tuple(types))[0])
 
     @staticmethod
     def resolve_alias_types(types: List[Type]) -> Dict[str, Type]:
-        return {alias: typ for alias, typ in IOView._build_aliases(types)}
+        return dict(_ioview_schema(tuple(types))[1])
 
     def _build_instances(
         self,
-        alias_items: List[Tuple[str, Type]],
+        alias_items: Tuple[Tuple[str, Type], ...],
+        base_name_counts: Dict[str, int],
         instances: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         built: Dict[str, Any] = {}
         instances = instances or {}
-        base_name_counts: Dict[str, int] = {}
-        for _, typ in alias_items:
-            base_name_counts[typ.__name__] = base_name_counts.get(typ.__name__, 0) + 1
 
         for alias, typ in alias_items:
             if alias in instances:
@@ -510,11 +530,6 @@ class IOStep:
         This preserves richer Rerun visualizations for composite @io outputs like
         perception packets that know how to render images and overlays.
         """
-        try:
-            from retriever.lib.rerun import log_value_from_env
-        except Exception:
-            return
-
         base_paths = set()
         for publisher_list in output_publishers.values():
             for publisher in publisher_list:
@@ -523,6 +538,11 @@ class IOStep:
                     base_paths.add(rerun_path.rsplit("/", 1)[0])
 
         if not base_paths:
+            return
+
+        try:
+            from retriever.lib.rerun import log_value_from_env
+        except Exception:
             return
 
         def _is_rerun_loggable(value: Any) -> bool:
