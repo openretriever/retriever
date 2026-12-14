@@ -121,8 +121,11 @@ def _type_dtype(typ: Any) -> Any:
         return _type_dtype(typ.value_type)
     if typ == pa.bool8() or pa.types.is_boolean(typ):
         return np.dtype(bool)
-    if pa.types.is_integer(typ) or pa.types.is_floating(typ):
-        return np.dtype(typ.to_pandas_dtype())
+    if pa.types.is_integer(typ):
+        kind = "u" if pa.types.is_unsigned_integer(typ) else "i"
+        return np.dtype(f"{kind}{typ.bit_width // 8}")
+    if pa.types.is_floating(typ):
+        return np.dtype(f"f{typ.bit_width // 8}")
     if pa.types.is_list(typ) or pa.types.is_large_list(typ):
         return _type_dtype(typ.value_type)
     return None
@@ -256,7 +259,7 @@ def column_to_numpy(
         return _masked(data, _null_mask(arr))
 
     if pa.types.is_integer(typ) or pa.types.is_floating(typ):
-        data = _readonly(_primitive_view(arr, np.dtype(typ.to_pandas_dtype())))
+        data = _readonly(_primitive_view(arr, _type_dtype(typ)))
         return _masked(data, _null_mask(arr))
 
     if pa.types.is_list(typ) or pa.types.is_large_list(typ):
