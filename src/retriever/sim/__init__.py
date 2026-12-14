@@ -39,6 +39,8 @@ from retriever.sim.binding import (
     quat,
 )
 from retriever.sim.clock import Reference, elapsed, frozen_after_reset, previous_sample, rate_ticks, reference
+from retriever.sim.source import SimAdapter, SimEffects, SimSample, SimSource
+from retriever.sim._flow import SimFlow
 from retriever.storage import sources
 
 __all__ = [
@@ -49,6 +51,11 @@ __all__ = [
     "InputNotAvailable",
     "LogEvent",
     "Reference",
+    "SimAdapter",
+    "SimEffects",
+    "SimFlow",
+    "SimSample",
+    "SimSource",
     "Sparse",
     "UnknownName",
     "ang",

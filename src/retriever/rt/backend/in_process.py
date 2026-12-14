@@ -90,12 +90,17 @@ class InProcessEngine(ExecutionEngine):
         For in-process, this signals readiness. 
         Actual loop happens in wait() to block main thread.
         """
+        if self._record_config:
+            try:
+                self._init_recording()
+            except BaseException:
+                if self._recording_sink is not None:
+                    recording_sink, self._recording_sink = self._recording_sink, None
+                    self._pipeline._close_recording_sink(recording_sink, discard=True)
+                raise
+
         self._running = True
         logger.info("In-process engine ready. Call wait() to execute.")
-        
-        # Initialize recording if configured
-        if self._record_config:
-            self._init_recording()
 
     def _init_recording(self):
         path = self._record_config.path
@@ -109,7 +114,7 @@ class InProcessEngine(ExecutionEngine):
             self._record_config,
             app_id=self.ir.metadata.name,
         )
-        self._recording_sink.open()
+        self._pipeline._open_recording_sink(self._recording_sink)
 
         if self._pending_rerun_config and self._rerun_manager is None:
             from retriever.lib.rerun import RerunManager, RerunConfig
@@ -154,6 +159,14 @@ class InProcessEngine(ExecutionEngine):
                         break
                 
                 # Execute step
+                if self._recording_sink:
+                    try:
+                        self._recording_sink._check_step_clock(self._pipeline._supports_wall_clock_recording)
+                    except ValueError:
+                        if step_idx == 0:
+                            recording_sink, self._recording_sink = self._recording_sink, None
+                            self._pipeline._close_recording_sink(recording_sink, discard=True)
+                        raise
                 result = self._pipeline.step()
                 
                 # Record
@@ -177,8 +190,8 @@ class InProcessEngine(ExecutionEngine):
     def stop(self) -> None:
         self._running = False
         if self._recording_sink:
-            self._recording_sink.close()
-            self._recording_sink = None
+            recording_sink, self._recording_sink = self._recording_sink, None
+            self._pipeline._close_recording_sink(recording_sink)
             logger.info("Recording saved.")
              
         if self._rerun_manager:

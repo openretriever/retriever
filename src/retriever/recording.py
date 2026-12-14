@@ -15,12 +15,19 @@ artifact, and Retriever session recordings in either format can be replayed.
 from __future__ import annotations
 
 import base64
+import errno
 import io
 import json
+import math
+import os
+import stat
 import zlib
-from dataclasses import dataclass, fields, is_dataclass
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass, field, fields, is_dataclass
 from importlib import import_module
 from pathlib import Path
+from threading import Lock as _Lock
 from types import ModuleType
 try:
     from types import UnionType
@@ -32,19 +39,20 @@ import numpy as np
 
 from retriever.types.schema import ClockDomain, SchemaRef, StreamId
 from retriever.registry.types import resolve_schema_ref
+from retriever.config import (
+    _detect_session_recording_format,
+    _reject_recorded_run_suffix,
+    _validate_recorded_run_target,
+)
 
-RecordingFormat = Literal["mcap", "rrd"]
+RecordingFormat = Literal["mcap", "rrd", "recorded-run"]
 _RRD_REPLAY_CODEC = "retriever.json-zlib-v1"
 _RRD_REPLAY_ROOT = "retriever_recording"
 
 
 def detect_recording_format(path: str | Path) -> Optional[RecordingFormat]:
-    suffix = Path(path).suffix.lower()
-    if suffix == ".mcap":
-        return "mcap"
-    if suffix == ".rrd":
-        return "rrd"
-    return None
+    """Infer the format for a recording target from its path."""
+    return _detect_session_recording_format(Path(path))
 
 
 @dataclass(frozen=True)
@@ -130,33 +138,420 @@ class RecordingReader(Protocol):
         ...
 
 
+@dataclass
+class _RecordedRunRows:
+    """Prepare and validate one row for all recorded-run destinations."""
+
+    held: dict[str, Any] = field(default_factory=dict)
+    epoch: int | None = None
+    time_offset: float = 0.
+    row_time: float | None = None
+    sample_time: float | None = None
+    sample_sim_flows: set[str] = field(default_factory=set)
+
+    def prepare_step(self, result: Any, step_idx: int) -> tuple[dict[str, Any], _RecordedRunRows]:
+        from retriever.flow.step_flow import StepInput, StepOutput
+        from retriever.rt.step import IOView
+
+        executed = set(result.executed)
+        flows = getattr(result, "_flow_ids", ()) or tuple(result.executed)
+        row = {"run.tick": step_idx, **{f"{name}.fired": name in executed for name in flows}}
+
+        def put(path: str, value: Any) -> None:
+            if path in row:
+                raise ValueError(f"recorded-run: duplicate column {path!r} at tick {step_idx}")
+            row[path] = value
+
+        sample_time = None
+        epoch = self.epoch
+        sim_flows: set[str] = set()
+        samples = {name: output for name, output in result.outputs.items()
+                   if name in executed and isinstance(output, StepInput)}
+        # A controller may sample an injected row even when a simulator runs.
+        injected = ((node, result.inputs[node]) for node in getattr(result, "_injected_nodes", ()))
+        inputs = ((node, getattr(value, "StepInput", None) if isinstance(value, IOView) else value)
+                  for node, value in injected)
+        sampled_columns = {(sample.t, id(sample.columns)) for sample in samples.values()}
+        additional = []
+        for node, sample in inputs:
+            if isinstance(sample, StepInput) and sample.columns is not None:
+                key = (sample.t, id(sample.columns))
+                if key not in sampled_columns:
+                    sampled_columns.add(key)
+                    additional.append((node, sample))
+        for flow, sample in (*samples.items(), *additional):
+            if sample_time is not None and sample_time != sample.t:
+                raise ValueError(f"recorded-run: sample clocks disagree at tick {step_idx}")
+            sample_time = sample.t
+            sample_epoch = getattr(sample, "_sim_epoch", None)
+            if sample_epoch is not None:
+                if epoch is not None and sample_epoch != epoch:
+                    raise ValueError(f"recorded-run: simulator epoch changed at tick {step_idx}")
+                epoch = sample_epoch
+                sim_flows.add(flow)
+            for name, value in (sample.columns or {}).items():
+                path = name.replace("/", ".")
+                put(path if "." in path else f"input.{path}", _recorded_run_value(value))
+            for name, value in dict(getattr(sample, "_sim_writes", ())).items():
+                put(f"effect.{name.replace('/', '.')}", _recorded_run_value(value))
+
+        held = self.held.copy()
+        for flow, output in result.outputs.items():
+            if isinstance(output, StepOutput):
+                values = output.values
+                if isinstance(values, Mapping):
+                    named = values.items()
+                elif isinstance(values, list):
+                    named = enumerate(values)
+                else:
+                    named = (("value", values),)
+                for name, value in named:
+                    path = str(name).replace("/", ".")
+                    held[f"{flow}.{path}"] = _recorded_run_value(value)
+
+        try:
+            row_time = float(result.now + self.time_offset if sample_time is None else sample_time)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("RowRecorder: expected a finite row time") from exc
+        if not math.isfinite(row_time):
+            raise ValueError("RowRecorder: expected finite, nondecreasing row times")
+        offset = self.time_offset if sample_time is None else row_time - result.now
+        if self.row_time is not None and row_time <= self.row_time:
+            flows = ", ".join(samples)
+            if sample_time is not None and row_time < self.row_time:
+                self._raise_sample_clock_error(row_time, self.row_time, flows, sim_flows, epoch, step_idx)
+            sample_note = f" (sample from {flows})" if samples else ""
+            raise ValueError(
+                f"recorded-run: row at tick {step_idx} has t={row_time} which does not advance past "
+                f"t={self.row_time}; replay by time needs strictly increasing rows{sample_note}"
+            )
+        put("time_s", row_time)
+        if epoch is not None:
+            put("run.epoch", epoch)
+        for path, value in held.items():
+            put(path, value)
+        return row, _RecordedRunRows(
+            held=held,
+            epoch=epoch,
+            time_offset=offset,
+            row_time=row_time,
+            sample_time=self.sample_time if sample_time is None else row_time,
+            sample_sim_flows=self.sample_sim_flows if sample_time is None else sim_flows,
+        )
+
+    def _raise_sample_clock_error(
+        self, time: float, previous_row_time: float, flows: str, sim_flows: set[str], epoch: int | None, tick: int
+    ) -> None:
+        if self.sample_time is not None and time < self.sample_time:
+            if sim_flows & self.sample_sim_flows:
+                raise ValueError(
+                    f"recorded-run: simulator time went backward within epoch {epoch} at tick {tick} "
+                    f"(t={time} after t={self.sample_time}); a reset must start a new epoch"
+                )
+        elif self.sample_time is not None:
+            raise ValueError(
+                f"recorded-run: {flows} sample clock fell behind the scheduler clock at tick {tick} "
+                f"(t={time} after t={previous_row_time})"
+            )
+        raise ValueError(
+            f"recorded-run: input samples from {flows} (t={time}) are behind the recording's time axis "
+            f"(t={previous_row_time}); one recorded run holds one sample clock"
+        )
+
+
+class _RecordedRunSink:
+    """Persist prepared step rows with the Arrow recorder."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._writer = None
+
+    def open(self) -> None:
+        from retriever.storage import RowRecorder, arrow_module
+
+        if self._writer is None:
+            writer = RowRecorder(self.path)
+            arrow_module()
+            self._writer = writer
+
+    def write_step(self, result: Any, step_idx: int) -> None:
+        if self._writer is None:
+            raise RuntimeError("recorded-run sink must be open")
+        self._writer.append(result)
+
+    def close(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
+
+    def _discard(self) -> None:
+        # The row writer buffers in memory and publishes its rows on close.
+        self._writer = None
+
+
+def _recorded_run_value(value: Any) -> Any:
+    from retriever.rt.step import Masked
+
+    if isinstance(value, Masked):
+        data, known = value
+        if hasattr(data, "detach"):
+            data = data.detach().cpu().tolist()
+        if hasattr(known, "detach"):
+            known = known.detach().cpu().tolist()
+        data = np.asarray(data)
+        mask = ~np.broadcast_to(np.asarray(known, dtype=bool), data.shape)
+        return np.ma.array(data, mask=mask)
+    return value
+
+
+def _resolve_recording_target(path: Path, *, recorded_run: bool = False) -> Path:
+    if recorded_run:
+        _validate_recorded_run_target(path)
+    path = path.resolve()
+    if not recorded_run:
+        _reject_recorded_run_suffix(path, writer="recording")
+    return path
+
+
+def _prepare_recording_target(path: Path, *, claims: ExitStack | None = None) -> None:
+    if claims is None:
+        if path.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        for parent in reversed(path.parents):
+            if parent.is_dir():
+                continue
+            created = _create_recording_directory(parent)
+            if created is not None:
+                claims.callback(_remove_claimed_recording, parent, created)
+            elif not parent.is_dir():
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), parent)
+    for target in (path.parent, path):
+        if target.exists() and not os.access(target, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
+
+
+def _create_recording_file(path: Path) -> os.stat_result | None:
+    """Claim a new destination and remember the file owned by this open."""
+    try:
+        with path.open("xb") as file:
+            return os.fstat(file.fileno())
+    except FileExistsError:
+        return None
+
+
+def _create_recording_directory(path: Path) -> os.stat_result | None:
+    try:
+        path.mkdir()
+    except FileExistsError:
+        return None
+    return path.lstat()
+
+
+def _remove_claimed_recording(path: Path, created: os.stat_result | None) -> None:
+    if created is not None:
+        try:
+            if os.path.samestat(created, path.lstat()):
+                if stat.S_ISDIR(created.st_mode):
+                    path.rmdir()
+                else:
+                    path.unlink()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+
+
+_active_recording_destinations: set[Path] = set()
+_recording_destinations_lock = _Lock()
+
+
+def _release_recording_destinations(paths: set[Path]) -> None:
+    with _recording_destinations_lock:
+        _active_recording_destinations.difference_update(paths)
+
+
 class CompositeRecordingSink:
     """Fan out one step stream into multiple persisted recording targets."""
 
     def __init__(self, sinks: Sequence[RecordingSink]):
         self._sinks = list(sinks)
-        self._opened = False
+        self._active_sinks: list[RecordingSink] | None = None
+        self._claims: ExitStack | None = None
+        self._recorded_run_rows: _RecordedRunRows | None = None
+        self._destinations: set[Path] = set()
+        self._closing = False
+
+    def _check_step_clock(
+        self, supports_wall_time: Callable[[], bool], *, now: float | None = None, dt: float | None = None
+    ) -> None:
+        from retriever.rt.stepper import _step_uses_logical_time
+
+        if self._closing:
+            raise RuntimeError("recording: retry close before writing more steps")
+        if _step_uses_logical_time(now, dt) or not any(isinstance(s, _RecordedRunSink) for s in self._sinks):
+            return
+        if not supports_wall_time():
+            raise ValueError(
+                "recorded-run: flows at different rates need logical time; use run_logical() or step(dt=...)"
+            )
 
     def open(self) -> None:
-        if self._opened:
+        if self._active_sinks is not None:
             return
+        candidates: list[RecordingSink] = []
+        seen: dict[Path, type] = {}
         for sink in self._sinks:
-            sink.open()
-        self._opened = True
+            if not isinstance(sink, (_RecordedRunSink, McapRecordingSink, RrdRecordingSink)):
+                candidates.append(sink)
+                continue
+            recorded_run = isinstance(sink, _RecordedRunSink)
+            sink.path = _resolve_recording_target(sink.path, recorded_run=recorded_run)
+            if sink.path in seen:
+                if seen[sink.path] is not type(sink):
+                    raise ValueError(f"recording: conflicting formats for destination {sink.path}")
+                continue
+            seen[sink.path] = type(sink)
+            candidates.append(sink)
+        for path in seen:
+            for parent in path.parents:
+                if parent in seen:
+                    raise ValueError(f"RecordConfig: destination {path} is inside destination {parent}")
+
+        destinations = set(seen)
+        with ExitStack() as reservation, ExitStack() as claims, ExitStack() as opened:
+            with _recording_destinations_lock:
+                for path in destinations:
+                    for active in _active_recording_destinations:
+                        overlap = path == active or path in active.parents or active in path.parents
+                        if not overlap:
+                            try:
+                                overlap = path.samefile(active)
+                            except (FileNotFoundError, NotADirectoryError):
+                                pass
+                        if overlap:
+                            raise ValueError(f"recording: destination {path} overlaps active destination {active}")
+                _active_recording_destinations.update(destinations)
+            reservation.callback(_release_recording_destinations, destinations)
+            for path in seen:
+                _prepare_recording_target(path, claims=claims)
+            created_paths = set()
+            for path, sink_type in seen.items():
+                claim = _create_recording_directory if issubclass(sink_type, _RecordedRunSink) else _create_recording_file
+                created = claim(path)
+                if created is not None:
+                    claims.callback(_remove_claimed_recording, path, created)
+                    created_paths.add(path)
+            sinks = self._distinct_sinks(candidates, seen, created_paths)
+            if sum(isinstance(sink, RrdRecordingSink) for sink in sinks) > 1:
+                raise ValueError("RecordConfig: at most one .rrd destination per recording")
+            for sink in sinks:
+                sink.open()
+                opened.callback(getattr(sink, "_discard", sink.close))
+            opened.pop_all()
+            self._claims = claims.pop_all()
+            reservation.pop_all()
+        self._active_sinks = sinks
+        self._destinations = destinations
+        self._closing = False
+        if any(isinstance(sink, _RecordedRunSink) for sink in sinks):
+            self._recorded_run_rows = _RecordedRunRows()
+
+    @staticmethod
+    def _distinct_sinks(
+        candidates: Sequence[RecordingSink], destinations: Mapping[Path, type], created_paths: set[Path]
+    ) -> list[RecordingSink]:
+        targets = {path: path.stat() for path in destinations}
+        directories = {(info.st_dev, info.st_ino): path for path, info in targets.items()
+                       if stat.S_ISDIR(info.st_mode)}
+        if directories:
+            for path in targets:
+                for parent in path.parents:
+                    info = parent.stat()
+                    outer = directories.get((info.st_dev, info.st_ino))
+                    if outer is not None:
+                        raise ValueError(f"RecordConfig: destination {path} is inside destination {outer}")
+
+        new_sinks: list[RecordingSink] = []
+        existing_sinks: list[RecordingSink] = []
+        seen: dict[tuple[int, int], type] = {}
+        for sink in candidates:
+            if not isinstance(sink, (_RecordedRunSink, McapRecordingSink, RrdRecordingSink)):
+                new_sinks.append(sink)
+                continue
+            path = sink.path
+            info = targets[path]
+            identity = info.st_dev, info.st_ino
+            if identity in seen:
+                if seen[identity] is not type(sink):
+                    raise ValueError(f"recording: conflicting formats for destination {path}")
+                continue
+            seen[identity] = type(sink)
+            if isinstance(sink, _RecordedRunSink):
+                _validate_recorded_run_target(path)
+            elif stat.S_ISDIR(info.st_mode):
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+            if path in created_paths or isinstance(sink, _RecordedRunSink):
+                new_sinks.append(sink)
+            else:
+                existing_sinks.append(sink)
+        return new_sinks + existing_sinks
 
     def write_step(self, result: Any, step_idx: int) -> None:
-        for sink in self._sinks:
-            sink.write_step(result, step_idx)
+        if self._active_sinks is None or self._closing:
+            raise RuntimeError("recording sinks must be open for writing")
+        prepared = None
+        if self._recorded_run_rows is not None:
+            prepared = self._recorded_run_rows.prepare_step(result, step_idx)
+        for sink in self._active_sinks:
+            if prepared is not None and isinstance(sink, _RecordedRunSink):
+                row, next_rows = prepared
+                sink.write_step(row, step_idx)
+                self._recorded_run_rows = next_rows
+            else:
+                sink.write_step(result, step_idx)
 
     def close(self) -> None:
+        self._close(discard=False)
+
+    def _discard(self) -> None:
+        self._close(discard=True)
+
+    def _close(self, *, discard: bool) -> None:
+        self._closing = True
+        failed = []
         first_error: Optional[BaseException] = None
-        for sink in reversed(self._sinks):
-            try:
-                sink.close()
-            except BaseException as exc:  # noqa: BLE001 - close every sink first
-                if first_error is None:
-                    first_error = exc
-        self._opened = False
+        with ExitStack() as cleanup_stack:
+            if discard:
+                cleanup_stack.callback(_release_recording_destinations, self._destinations)
+                self._destinations = set()
+                if self._claims is not None:
+                    cleanup_stack.enter_context(self._claims)
+            for sink in reversed(self._active_sinks or ()):
+                try:
+                    cleanup = getattr(sink, "_discard", sink.close) if discard else sink.close
+                    cleanup()
+                except BaseException as exc:  # noqa: BLE001 - close every sink first
+                    failed.append(sink)
+                    if first_error is None:
+                        first_error = exc
+        if failed and not discard:
+            self._active_sinks = list(reversed(failed))
+        else:
+            self._active_sinks = None
+        # Retain terminal errors but release destinations once no sink can retry.
+        if discard or all(
+            isinstance(sink, (McapRecordingSink, RrdRecordingSink))
+            and sink._close_error is not None
+            for sink in failed
+        ):
+            if not discard:
+                _release_recording_destinations(self._destinations)
+            self._claims = None
+            self._recorded_run_rows = None
+            self._destinations = set()
         if first_error is not None:
             raise first_error
 
@@ -168,15 +563,27 @@ class McapRecordingSink:
         self.path = Path(path)
         self.lossless = lossless
         self._writer = None
+        self._close_error: BaseException | None = None
+        self._created_file: os.stat_result | None = None
         self._written_specs: set[str] = set()
 
     def open(self) -> None:
         from retriever.lib.mcap import MCAPWriter
 
+        if self._close_error is not None:
+            raise self._close_error
         if self._writer is not None:
             return
-        self._writer = MCAPWriter(self.path, lossless=self.lossless)
-        self._writer.__enter__()
+        self.path = _resolve_recording_target(self.path)
+        _prepare_recording_target(self.path)
+        writer = MCAPWriter(self.path, lossless=self.lossless)
+        self._created_file = _create_recording_file(self.path)
+        try:
+            writer.__enter__()
+        except BaseException:
+            self._discard()
+            raise
+        self._writer = writer
 
     def write_step(self, result: Any, step_idx: int) -> None:
         if self._writer is None:
@@ -190,13 +597,26 @@ class McapRecordingSink:
         self._writer.write_step(result, step_idx)
 
     def close(self) -> None:
+        self._created_file = None
+        if self._close_error is not None:
+            raise self._close_error
         if self._writer is None:
             return
         try:
             self._writer.__exit__(None, None, None)
+        except BaseException as exc:
+            self._close_error = exc
+            raise
         finally:
             self._writer = None
             self._written_specs.clear()
+
+    def _discard(self) -> None:
+        created = self._created_file
+        try:
+            self.close()
+        finally:
+            _remove_claimed_recording(self.path, created)
 
 
 class RrdRecordingSink:
@@ -213,21 +633,36 @@ class RrdRecordingSink:
         self.app_id = app_id
         self.auto_open = auto_open
         self._manager = None
+        self._close_error: BaseException | None = None
+        self._created_file: os.stat_result | None = None
         self._written_specs: set[str] = set()
 
     def open(self) -> None:
         from retriever.lib.rerun import RerunConfig, RerunManager
 
+        if self._close_error is not None:
+            raise self._close_error
         if self._manager is not None:
             return
+        self.path = _resolve_recording_target(self.path)
+        _prepare_recording_target(self.path)
         cfg = RerunConfig(
             mode="record",
             recording_path=str(self.path),
             app_id=self.app_id,
             auto_open_on_exit=self.auto_open,
         )
-        self._manager = RerunManager(cfg, app_id=self.app_id)
-        self._manager.init()
+        manager = RerunManager(cfg, app_id=self.app_id)
+        self._created_file = _create_recording_file(self.path)
+        try:
+            manager.init()
+        except BaseException:
+            try:
+                manager.cleanup(open_recording=False)
+            finally:
+                self._discard()
+            raise
+        self._manager = manager
 
     def write_step(self, result: Any, step_idx: int) -> None:
         if self._manager is None:
@@ -245,11 +680,33 @@ class RrdRecordingSink:
             self._manager.log(_rrd_replay_payload_path(str(node_id)), payload)
 
     def close(self) -> None:
+        self._close(open_recording=True)
+
+    def _discard(self) -> None:
+        created = self._created_file
+        try:
+            self._close(open_recording=False)
+        finally:
+            _remove_claimed_recording(self.path, created)
+
+    def _close(self, *, open_recording: bool) -> None:
+        self._created_file = None
+        if self._close_error is not None:
+            raise self._close_error
         if self._manager is None:
             return
-        self._manager.cleanup()
-        self._manager = None
-        self._written_specs.clear()
+        try:
+            self._manager.cleanup(open_recording=open_recording)
+        except BaseException as exc:
+            # A failed disconnect leaves the manager initialized and can retry.
+            # Viewer launch happens after disconnect and cannot retry via cleanup.
+            if not self._manager._initialized:
+                self._close_error = exc
+            raise
+        finally:
+            if not self._manager._initialized:
+                self._manager = None
+                self._written_specs.clear()
 
 
 class McapRecordingReader:
@@ -437,20 +894,21 @@ def _rrd_chunk_times(batch: Any) -> list[Any]:
 
 def build_recording_artifacts(record_config: Any) -> tuple[RecordingArtifactSpec, ...]:
     """Resolve persisted artifacts from a RecordConfig-like object."""
-    seen: set[Path] = set()
+    seen: set[RecordingArtifactSpec] = set()
     artifacts: list[RecordingArtifactSpec] = []
-    for path in record_config.artifact_paths():
+    for i, path in enumerate(record_config.artifact_paths()):
         resolved = Path(path)
-        if resolved in seen:
-            continue
-        fmt = detect_recording_format(resolved)
+        fmt = getattr(record_config, "format", None) if i == 0 else None
+        fmt = fmt or detect_recording_format(resolved)
         if fmt is None:
             raise ValueError(
                 f"Unsupported recording artifact path: {resolved}. "
-                "Supported persisted formats are .mcap and .rrd."
+                "Supported persisted formats are .mcap, .rrd, and .recorded-run."
             )
-        artifacts.append(RecordingArtifactSpec(path=resolved, format=fmt))
-        seen.add(resolved)
+        artifact = RecordingArtifactSpec(path=resolved, format=fmt)
+        if artifact not in seen:
+            artifacts.append(artifact)
+            seen.add(artifact)
     return tuple(artifacts)
 
 
@@ -458,6 +916,8 @@ def build_recording_sink(record_config: Any, *, app_id: str) -> CompositeRecordi
     """Create persisted recording sinks from a RecordConfig-like object."""
     sinks: list[RecordingSink] = []
     for artifact in build_recording_artifacts(record_config):
+        if detect_recording_format(artifact.path) == "recorded-run" and artifact.format != "recorded-run":
+            raise ValueError("RecordConfig: a .recorded-run path requires the recorded-run format")
         if artifact.format == "mcap":
             sinks.append(McapRecordingSink(
                 artifact.path, lossless=bool(getattr(record_config, "mcap_lossless", False))
@@ -470,6 +930,8 @@ def build_recording_sink(record_config: Any, *, app_id: str) -> CompositeRecordi
                     auto_open=bool(getattr(record_config, "auto_open", False)),
                 )
             )
+        elif artifact.format == "recorded-run":
+            sinks.append(_RecordedRunSink(artifact.path))
     return CompositeRecordingSink(sinks)
 
 

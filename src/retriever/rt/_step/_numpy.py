@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+
 import math
 import operator
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from retriever._internal import sample_values as _samples
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
+from retriever.rt._step._inputs import _INPUT_KINDS, _cast_array, _cast_scalar, checks_dtype
 from retriever.rt._step._types import Masked
 
 if TYPE_CHECKING:
@@ -19,7 +22,14 @@ if TYPE_CHECKING:
 # Values: data, known, present, dense selection, and the public form (raw)
 # ---------------------------------------------------------------------------
 
-_NORAW = object()
+class _Marker(Enum):
+    """Identity markers carried by copied and serialized step states."""
+
+    NORAW = "noraw"
+    START = "start"
+
+
+_NORAW = _Marker.NORAW
 
 
 class _V:
@@ -36,6 +46,9 @@ class _V:
 
     def __init__(self, d: Any, k: Any, p: bool, sel: Any = None, raw: Any = _NORAW):
         self.d, self.k, self.p, self.sel, self.raw = d, k, p, sel, raw
+
+    def __reduce__(self) -> tuple:
+        return _V, (self.d, self.k, self.p, self.sel, self.raw)
 
 
 _CACHE: Dict[str, Any] = {}
@@ -80,6 +93,14 @@ def _ingest(value: Any, keep_raw: bool = True) -> _V:
         return _V(d, k, True, None, raw)
     d = np.asarray(v)
     return _V(d, np.ones(d.shape, dtype=bool), True, None, raw)
+
+
+def _ingest_admitted(value: Any) -> _V:
+    """Use the dtype and mask already established by strict admission."""
+    if isinstance(value, Masked):
+        data, known = value
+        return _V(data, known, data.ndim != 0 or bool(known))
+    return _V(value, _np().ones(value.shape, dtype=bool), True)
 
 
 def _compact(v: _V) -> _V:
@@ -228,7 +249,8 @@ def _align(a: _V, b: _V) -> Tuple[_V, _V, Any]:
 
 
 def _k_binop(fn: Callable[[Any, Any], Any], a: _V, b: _V, *, divide: bool = False,
-             bounds: Optional[Tuple[int, int]] = None, op: str = "", dtype: Any = None) -> _V:
+             mask_zero_divisor: bool = False, bounds: Optional[Tuple[int, int]] = None,
+             op: str = "", dtype: Any = None) -> _V:
     """``fn(a, b)`` elementwise; missing in, missing out."""
     np = _np()
     a, b, sel = _align(a, b)
@@ -236,6 +258,8 @@ def _k_binop(fn: Callable[[Any, Any], Any], a: _V, b: _V, *, divide: bool = Fals
         return _missing()
     x, y = _scalar_operand(a), _scalar_operand(b)
     x, y = _bv._big_int_as(x, y), _bv._big_int_as(y, x)
+    if mask_zero_divisor and a.d.ndim == b.d.ndim == 0 and y == 0:
+        return _missing()
     with np.errstate(all="ignore"):
         r = fn(x, y)
     if bounds is not None and type(r) is int and not bounds[0] <= r <= bounds[1]:
@@ -244,6 +268,8 @@ def _k_binop(fn: Callable[[Any, Any], Any], a: _V, b: _V, *, divide: bool = Fals
         r = np.ma.getdata(r)
     r = np.asarray(r)
     k = np.broadcast_to(a.k & b.k, r.shape) if r.shape != () or a.k.shape or b.k.shape else a.k & b.k
+    if mask_zero_divisor:
+        k = k & (b.d != 0)
     if divide and ((a.d.ndim and not a.k.all()) or (b.d.ndim and not b.k.all())):
         # A masked operand takes numpy.ma's division, which also masks the domain and
         # non-finite results.
@@ -541,7 +567,104 @@ def _fold_output(acc: Any) -> _V:
     return _ingest(_bv.nan_as_missing(acc))
 
 
-_START = ("start",)
+_START = _Marker.START
+
+
+def _record_first(value: _V, t: float, slot: tuple, dtype: Any, path: str) -> tuple:
+    if value.d.ndim:
+        raise ValueError(f"step_program: record_first at {path} requires a scalar sample")
+    known = bool(value.k)
+    first_unknown, _, first_false = (math.nan, False, None) if slot is _START else slot
+    if not known and math.isnan(first_unknown):
+        first_unknown = t
+    is_bool = value.d.dtype.kind == "b" if known else dtype == bool or first_false is not None
+    if is_bool:
+        first_false = math.nan if first_false is None else first_false
+        if known and not bool(value.d) and math.isnan(first_false):
+            first_false = t
+    else:
+        first_false = None
+    return first_unknown, known, first_false
+
+
+def _batch_first_ticks(rows: list[tuple], dtype: Any) -> tuple:
+    np = _np()
+    unknown = np.asarray([row[0] for row in rows], dtype=np.float64)
+    known = np.asarray([row[1] for row in rows], dtype=bool)
+    times = [row[2] for row in rows]
+    first_false = None
+    if (not rows and dtype == bool) or any(time is not None for time in times):
+        first_false = np.asarray([math.nan if time is None else time for time in times], dtype=np.float64)
+    return unknown, known, first_false
+
+
+def _exact_output_data(row: _V, dtype: Any) -> Any:
+    """Cast known output values to the declared dtype if the cast is exact."""
+    if row.d.dtype == dtype:
+        return row.d
+    np = _np()
+    allowed, expected = _INPUT_KINDS[dtype.kind]
+    known = row.d[row.k]
+    if known.dtype.kind == "O":
+        cast = np.empty(known.shape, dtype=dtype)
+        for i, value in enumerate(known):
+            value, reason = _cast_scalar(value, dtype, allowed, expected, np)
+            if reason is not None:
+                return None
+            cast[i] = value
+    elif known.size:
+        if dtype.kind in "iu" and known.dtype.kind == "f":
+            if not np.equal(known, np.trunc(known)).all():
+                return None
+            allowed += "f"
+        cast, reason = _cast_array(known, dtype, allowed, expected, np)
+        if reason is not None:
+            return None
+    else:
+        cast = known
+    data = np.zeros(row.d.shape, dtype=dtype)
+    data[row.k] = cast
+    return data
+
+
+def _batch_output(rows: list[_V], stream: Any, *, strict: bool = False) -> Masked:
+    np = _np()
+    rows = [_compact(row) for row in rows]
+    present = next((row for row in rows if row.p), None)
+    shape = (stream.shape or ()) if present is None else present.d.shape
+    if any(row.p and row.d.shape != shape for row in rows):
+        raise ValueError("step_batch: each output needs the same sample shape across rows")
+    prepared = None
+    if present is None:
+        dtype = stream.dtype
+    else:
+        dtypes = [row.d.dtype for row in rows if row.p]
+        dtype = None
+        if strict:
+            if all(d == present.d.dtype for d in dtypes):
+                dtype = present.d.dtype
+            declared = stream.dtype
+            if checks_dtype(declared) and dtype != declared:
+                candidates = [_exact_output_data(row, declared) for row in rows if row.p]
+                if all(value is not None for value in candidates):
+                    dtype, prepared = declared, iter(candidates)
+        if dtype is None:
+            dtype = np.result_type(*dtypes)
+            if dtype.kind in "fc":
+                # Compare integer values as integers so NumPy's comparison
+                # cannot round them to the same floating-point value.
+                float_dtype = np.empty((), dtype=dtype).real.dtype
+                for row in rows:
+                    if row.p and row.d.dtype.kind in "iu":
+                        _, reason = _cast_array(row.d[row.k], float_dtype, "iu", "integer", np)
+                        if reason is not None:
+                            raise ValueError(f"step_batch: output precision: {reason}")
+    data = np.zeros((len(rows), *shape), dtype=dtype)
+    known = np.zeros(data.shape, dtype=bool)
+    for i, row in enumerate(rows):
+        if row.p:
+            data[i], known[i] = row.d if prepared is None else next(prepared), row.k
+    return Masked(data, known)
 
 
 # ---------------------------------------------------------------------------
@@ -699,7 +822,8 @@ def _k_last_when(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -
     return held, held
 
 
-def _k_running(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> Tuple[_V, Any]:
+def _k_running(node: _Node, t: float, args: List[_V], slot: Any, fire: bool, *,
+               strict: bool = False) -> Tuple[_V, Any]:
     acc = _missing() if slot is _START else slot
     if not fire:
         return acc, slot
@@ -709,23 +833,27 @@ def _k_running(node: _Node, t: float, args: List[_V], slot: Any, fire: bool) -> 
         return acc, acc
     if not acc.p:
         acc = _copy(v)
-        return acc, acc
-    a, b = _scalar_operand(v), _scalar_operand(acc)
-    kind = "max" if node.op == "running_max" else "min"
-    if _bv._int_pair(a, b):
-        r = np.asarray(int(max(a, b)) if kind == "max" else int(min(a, b)))
-        acc = _V(r, np.asarray(True), True)
-        return acc, acc
-    fn = np.maximum if kind == "max" else np.minimum
-    dv = _bv._weak_as(a, np.asarray(v.d), np.asarray(acc.d))
-    da = _bv._weak_as(b, np.asarray(acc.d), np.asarray(v.d))
-    kv, ka = v.k, acc.k
-    new = np.asarray(np.where(kv & ka, fn(dv, da), np.where(kv, dv, da)))
-    known = np.asarray(kv | ka)
-    if new.ndim == 0:
-        acc = _V(new, known, bool(known)) if bool(known) else _missing()
     else:
-        acc = _V(new, np.broadcast_to(known, new.shape).copy(), True)
+        a, b = _scalar_operand(v), _scalar_operand(acc)
+        kind = "max" if node.op == "running_max" else "min"
+        if _bv._int_pair(a, b):
+            r = np.asarray(int(max(a, b)) if kind == "max" else int(min(a, b)))
+            acc = _V(r, np.asarray(True), True)
+        else:
+            fn = np.maximum if kind == "max" else np.minimum
+            dv = _bv._weak_as(a, np.asarray(v.d), np.asarray(acc.d))
+            da = _bv._weak_as(b, np.asarray(acc.d), np.asarray(v.d))
+            kv, ka = v.k, acc.k
+            new = np.asarray(np.where(kv & ka, fn(dv, da), np.where(kv, dv, da)))
+            known = np.asarray(kv | ka)
+            if new.ndim == 0:
+                acc = _V(new, known, bool(known)) if bool(known) else _missing()
+            else:
+                acc = _V(new, np.broadcast_to(known, new.shape).copy(), True)
+    if strict and acc.p and checks_dtype(node.stream.dtype):
+        cast = _exact_output_data(acc, node.stream.dtype)
+        if cast is not None:
+            acc.d = cast
     return acc, acc
 
 

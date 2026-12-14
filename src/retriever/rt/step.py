@@ -33,7 +33,9 @@ from retriever.rt.buffer_engine import visible_for
 from retriever.error import ErrCode, FlowError
 from dataclasses import fields, is_dataclass
 
-from retriever.rt._step._types import BatchState, FirstTicks, Masked, StepCompileError, StepState
+from retriever.rt._step._types import (
+    BatchState, FirstTicks, Masked, StepCompileError, StepInputError, StepInputTypeError, StepState,
+)
 from retriever.rt._step.parity import StepParity, step_parity
 from retriever.rt._step.program import StepProgram, step_program
 
@@ -50,6 +52,8 @@ __all__ = [
     "FirstTicks",
     "Masked",
     "StepCompileError",
+    "StepInputError",
+    "StepInputTypeError",
     "step_parity",
     "StepParity",
     "IOStep",
@@ -59,6 +63,20 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _DEFAULT_LATEST = Latest()
+_tracer = None
+
+
+def _runtime_tracer():
+    """Resolve the optional tracer once, on the first transform."""
+    global _tracer
+    if _tracer is None:
+        try:
+            from opentelemetry import trace  # type: ignore
+
+            _tracer = trace.get_tracer("retriever.runtime")
+        except Exception:
+            _tracer = False
+    return _tracer if _tracer is not False else None
 
 
 # =============================================================================
@@ -369,12 +387,9 @@ class IOStep:
             Self for chaining
         """
         if fn is not None:
-            tracer_cm = nullcontext()
+            tracer = _runtime_tracer()
             try:
-                from opentelemetry import trace  # type: ignore
-
-                tracer = trace.get_tracer("retriever.runtime")
-                tracer_cm = tracer.start_as_current_span("transform")
+                tracer_cm = nullcontext() if tracer is None else tracer.start_as_current_span("transform")
             except Exception:
                 tracer_cm = nullcontext()
 

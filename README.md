@@ -87,6 +87,8 @@ pipe.run(backend="multiprocessing", duration=1.0)   # deploy
 # result = pipe.step(dt=0.1)                         # ...or step in-process to debug + replay
 ```
 
+By default a manual step runs every periodic flow once per call, whatever its rate.
+
 `@io` typed message · `Flow[I, O]` node logic · `flow @ clock` when it runs · `.then(…, sync=…)` how the edge samples · `pipe.run()` to deploy, `pipe.step()` to debug and replay.
 
 ## Learn more

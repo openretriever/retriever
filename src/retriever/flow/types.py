@@ -43,6 +43,7 @@ from retriever._internal import sample_values as _samples
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
 from retriever.flow._behavior_values import StreamExpr  # noqa: F401
+from retriever.flow._op_kinds import _GATE_FOLDS
 
 if TYPE_CHECKING:
     import numpy as _np_typing
@@ -948,10 +949,6 @@ def _identity(x: Any) -> Any:
 # Accumulator marker for "no scheduled sample yet".
 _START = object()
 
-# Memory methods whose state has the gate's shape (see Behavior._scheduled_fold).
-_GATE_FOLDS = frozenset({"latch", "accumulated_when", "held_time", "held_for"})
-
-
 def _validate_sampled_times_values(times: Any, values: Any, what: str) -> Tuple[Any, bool]:
     np = np_module()
     arr = np.asarray(times, dtype=float)
@@ -1098,23 +1095,35 @@ class Behavior(Stream[T]):
         """
         Switch between two behaviors based on a boolean control.
 
-        FRP Concept: `select` (or `switch`) dynamically chooses which behavior to
-        sample based on a control behavior. At each sample time, if the control is True,
-        sample from true_behavior; otherwise sample from false_behavior.
+        A true control selects ``true_behavior``, a false control selects
+        ``false_behavior``, and a missing control gives a missing result.
+        With an array control, the control and branches broadcast together
+        and selection is elementwise. Missing values in the unselected
+        branch do not affect the result.
 
         Example:
             output = Behavior.select(is_paused, frozen_value, live_value)
         """
-        def switched_sample(t: float) -> T:
-            if control.at(t):
-                return true_behavior.at(t)
-            else:
-                return false_behavior.at(t)
+        branches = tuple(Behavior._lift_value(value) for value in (control, true_behavior, false_behavior))
+        control, true_behavior, false_behavior = branches
+
+        def sample(t: float) -> Any:
+            value = control.sample(t)
+            choose_true, known = _bv.truth(value)
+            if choose_true.ndim == 0:
+                if not known:
+                    return None
+                selected = true_behavior if choose_true else false_behavior
+                return _bv.norm(selected.sample(t))
+            return _bv.select_value(value, true_behavior.sample(t), false_behavior.sample(t))
+
+        dtype, shape = _bv.pointwise_meta("select", tuple(_meta(b) for b in branches), {})
         return Behavior(
-            switched_sample,
-            schedule=_bv.shared_schedule(
-                b.schedule for b in (control, true_behavior, false_behavior)
-            ),
+            sample,
+            schedule=_bv.shared_schedule(b.schedule for b in branches),
+            expr=StreamExpr("select", branches, _params()),
+            dtype=dtype,
+            shape=shape,
         )
 
     @staticmethod

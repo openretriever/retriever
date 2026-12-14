@@ -22,13 +22,9 @@ def test_nested_string_lists_keep_partial_and_missing_rows(backend):
     if backend == "arrow":
         pytest.importorskip("pyarrow")
     rows = [["a", None], [None, None], ["c", "d"]]
-    if backend == "arrow":
-        with pytest.raises(TypeError):
-            Storage.from_pylists([0, 1, 2], {"x": rows}, backend=backend)
-    else:
-        col = Storage.from_pylists([0, 1, 2], {"x": rows}, backend=backend)["x"]
-        assert col.tolist() == rows
-        np.testing.assert_array_equal(col.row_mask(), [False, False, False])
+    col = Storage.from_pylists([0, 1, 2], {"x": rows}, backend=backend)["x"]
+    assert col.tolist() == rows
+    np.testing.assert_array_equal(col.row_mask(), [False, False, False])
 
 
 @pytest.mark.parametrize("bad", [b"raw-id", bytearray(b"raw-id"), 7, 1.5, ["nested"]])
@@ -185,3 +181,25 @@ def test_numpy_to_column_accepts_python_sequences(sequence, kind):
     assert column.type == arrow_type
     assert column.to_pylist() == values
     assert field == metadata
+
+
+@pytest.mark.parametrize("encoding", [None, "string_list"])
+def test_masked_string_ndarray_row_encodes_as_string_list(encoding):
+    pa = pytest.importorskip("pyarrow")
+    from retriever.storage._arrow import numpy_to_column
+
+    values = np.empty(1, dtype=object)
+    values[0] = np.ma.array(["red", "blue"], mask=[False, True])
+    column, field = numpy_to_column(values, encoding=encoding)
+    assert column.type == pa.list_(pa.string())
+    assert column.to_pylist() == [["red", None]]
+    assert field["retriever.encoding"] == "string_list"
+
+
+def test_infer_object_encoding_works_without_numpy(monkeypatch):
+    from retriever.storage import _arrow
+
+    monkeypatch.setattr(_arrow, "np_or_none", lambda: None)
+    assert _arrow.infer_object_encoding([["red"], None, []]) == _arrow.ENCODING_STRING_LIST
+    assert _arrow.infer_object_encoding([[], None]) is None
+    assert _arrow.infer_object_encoding(["red", None]) is None

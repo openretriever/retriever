@@ -15,33 +15,42 @@ from retriever.sim import EventLog  # noqa: E402
 from retriever.sim.events import (  # noqa: E402
     ABSENT,
     AGREE,
-    BLOCKED,
     DIFFER,
-    FAIL,
     MISSING_DERIVED,
     MISSING_REFERENCE,
+    KindSummary,
     Rule,
     align,
-    overall,
     pair_events,
     payload_diff,
     summarize,
 )
 
 
+def test_event_summaries_expose_counts_without_verdict_policy():
+    import inspect
+
+    from retriever.sim import events
+
+    assert tuple(inspect.signature(summarize).parameters) == ("pairs", "kinds")
+    assert events.KindSummary._fields == (
+        "kind", "n_reference", "n_derived", "agree", "differ", "missing_derived", "missing_reference",
+    )
+    for name in ("overall", "FAIL", "BLOCKED"):
+        assert name not in events.__all__
+        assert not hasattr(events, name)
+
+
 def statuses(pairs):
     return [p.status for p in pairs]
 
 
-def test_empty_inputs_give_no_pairs_and_a_blocked_kind():
+def test_empty_inputs_give_no_pairs_and_zero_counts():
     assert pair_events([], []) == []
     assert pair_events(None, TimedBuffer()) == []
     assert align({}, {}) == []
-    table = summarize([], kinds=["on"])
-    assert table["on"].status == BLOCKED and table["on"].reason == "0 reference events"
-    assert (table["on"].n_reference, table["on"].n_derived) == (0, 0)
-    assert overall(table) == BLOCKED
-    assert overall({}) == BLOCKED                      # no kind: nothing was confirmed
+    assert summarize([], kinds=["on"]) == {"on": KindSummary("on", 0, 0, 0, 0, 0, 0)}
+    assert summarize([]) == {}
 
 
 def test_equal_lists_agree_and_pair_in_order():
@@ -52,8 +61,7 @@ def test_equal_lists_agree_and_pair_in_order():
     assert [p.dt for p in pairs] == [0.0, 0.0, 0.0]
     assert pairs[0].reference == {"x": 1} and pairs[0].derived == {"x": 1}
     table = summarize(pairs)
-    assert table["on"] == table["on"]._replace(n_reference=3, n_derived=3, agree=3, status=AGREE)
-    assert overall(table) == AGREE
+    assert table["on"] == KindSummary("on", 3, 3, 3, 0, 0, 0)
 
 
 def test_unsorted_input_is_put_in_time_order():
@@ -62,25 +70,24 @@ def test_unsorted_input_is_put_in_time_order():
     assert statuses(pairs) == [AGREE, AGREE]
 
 
-def test_extra_derived_event_is_missing_reference_and_the_kind_fails():
+def test_extra_derived_event_counts_as_missing_reference():
     pairs = pair_events([1.0], [1.0, 2.5], kind="on")
     assert statuses(pairs) == [AGREE, MISSING_REFERENCE]
     assert pairs[1].reference_t is None and pairs[1].derived_t == 2.5 and pairs[1].dt is None
-    s = summarize(pairs)["on"]
-    assert (s.n_reference, s.n_derived, s.missing_reference, s.status) == (1, 2, 1, FAIL)
+    assert summarize(pairs)["on"] == KindSummary("on", 1, 2, 1, 0, 0, 1)
 
 
-def test_missing_derived_event_fails():
+def test_missing_derived_event_is_counted():
     pairs = pair_events([1.0, 2.0], [1.0], kind="off")
     assert statuses(pairs) == [AGREE, MISSING_DERIVED]
     assert pairs[1].derived_t is None and pairs[1].reference_t == 2.0
-    assert summarize(pairs)["off"].status == FAIL
+    assert summarize(pairs)["off"] == KindSummary("off", 2, 1, 1, 0, 1, 0)
 
 
-def test_derived_events_without_any_reference_event_fail_not_blocked():
+def test_derived_events_without_reference_events_are_counted():
     pairs = pair_events([], [0.5], kind="on")
     assert statuses(pairs) == [MISSING_REFERENCE]
-    assert summarize(pairs)["on"].status == FAIL
+    assert summarize(pairs)["on"] == KindSummary("on", 0, 1, 0, 0, 0, 1)
 
 
 def test_ordinal_pairing_shifts_after_an_early_extra_event():
@@ -145,16 +152,12 @@ def test_align_takes_rules_per_kind_and_keeps_kind_order():
     assert statuses(align({"on": [1.0]}, {"on": [1.05]})) == [DIFFER]               # no rule: no tolerance
 
 
-def test_summarize_lists_requested_kinds_and_forced_blocks():
-    pairs = align({"on": [1.0]}, {"on": [1.0]})
-    table = summarize(pairs, kinds=["on", "off"], blocked={"c": "reference not recorded"})
-    assert list(table) == ["on", "off", "c"]
-    assert [table[k].status for k in table] == [AGREE, BLOCKED, BLOCKED]
-    assert table["c"].reason == "reference not recorded"
-    forced = summarize(pairs, blocked={"on": "reference not recorded"})
-    assert forced["on"].status == BLOCKED and forced["on"].agree == 1
-    assert overall(table) == BLOCKED
-    assert overall(summarize(align({"a": [1.0]}, {"a": [2.0]}), kinds=["a", "b"])) == FAIL
+def test_summarize_lists_requested_kinds_in_order():
+    pairs = align({"on": [1.0]}, {"on": [2.0]})
+    table = summarize(iter(pairs), kinds=["off", "on", "off"])
+    assert list(table) == ["off", "on"]
+    assert table["off"] == KindSummary("off", 0, 0, 0, 0, 0, 0)
+    assert table["on"] == KindSummary("on", 1, 1, 0, 1, 0, 0)
 
 
 def test_event_streams_events_lists_and_bare_times_are_accepted():
@@ -188,8 +191,7 @@ def test_summarize_never_drops_pairs_of_kinds_it_was_not_given():
     pairs = align({"on": [1.0]}, {"on": [1.0], "extra": [2.0]})
     table = summarize(pairs, kinds=["on"])
     assert list(table) == ["on", "extra"]
-    assert table["extra"].status == FAIL and table["extra"].missing_reference == 1
-    assert overall(table) == FAIL
+    assert table["extra"].missing_reference == 1
     assert list(summarize(pairs, kinds=["off"])) == ["off", "on", "extra"]
 
 

@@ -5,7 +5,7 @@ import pytest
 np = pytest.importorskip("numpy")
 
 from retriever.sim import Binding, LogEvent
-from retriever.sim.events import ABSENT, AGREE, DIFFER, FAIL, Rule, align, pair_events, summarize
+from retriever.sim.events import ABSENT, AGREE, DIFFER, KindSummary, Rule, align, pair_events, summarize
 
 
 def test_align_compares_nested_fields_of_merged_log_payloads_in_order():
@@ -20,7 +20,7 @@ def test_align_compares_nested_fields_of_merged_log_payloads_in_order():
     assert equal.status == AGREE and not equal.payload_diff
     assert equal.reference == LogEvent("d", "cycle", {"readout": {"value": 1}})
     assert unequal.status == DIFFER and unequal.payload_diff == {"readout.value": [2, 3]}
-    assert summarize([equal, unequal])["cycle"].status == FAIL
+    assert summarize([equal, unequal])["cycle"] == KindSummary("cycle", 2, 2, 1, 1, 0, 0)
 
     absent, = pair_events(reference[:1], [(0.0, {"readout": {}})], rule)
     assert absent.payload_diff == {"readout.value": [1, ABSENT]}

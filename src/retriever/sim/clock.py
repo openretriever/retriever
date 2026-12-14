@@ -40,6 +40,7 @@ needs the form of the rule it restates. :func:`frozen_after_reset` takes
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Sequence
 from fractions import Fraction
 from itertools import islice
@@ -52,7 +53,7 @@ import numpy as np
 
 from retriever.flow.types import Behavior
 
-__all__ = ["Reference", "elapsed", "frozen_after_reset", "previous_sample", "rate_ticks", "reference"]
+__all__ = ["Reference", "elapsed", "frozen_after_reset", "previous_sample", "rate_ticks", "reference", "window_start"]
 
 
 class Reference(NamedTuple):
@@ -518,6 +519,60 @@ def rate_ticks(times: Any, *, period: float, tol: Optional[float] = None, after:
     return out[np.isin(out, _real_times("on", on))]    # float times, as the given times become
 
 
+def window_start(like: Behavior, *, period: float | None = None, ticks: Any = None,
+                 origin: float = 0.0) -> Behavior[bool]:
+    """Mark the first sample of each slow window on ``like``'s schedule.
+
+    Pass exactly one of ``period`` or ``ticks``. Each slow tick closes a
+    window ``(previous_tick, tick]``. With ``period``, the slow ticks form the
+    fixed grid ``origin + k * period``. The ``rate_ticks(period=...)`` and
+    ``Binding.clock(period=...)`` helpers keep a row once a period has passed since
+    the last kept row. With explicit ``ticks``, leave ``origin`` at 0.0. The
+    first window has no lower bound and there are no windows after the last
+    tick. Missing values in ``like`` still count as samples on its schedule.
+    """
+    if (period is None) == (ticks is None):
+        raise ValueError("window_start: pass exactly one of period or ticks")
+    if ticks is not None:
+        if origin != 0.0:
+            raise ValueError("window_start: origin must be 0.0 with explicit ticks")
+        ticks = _ticks(ticks, "ticks").copy()
+
+        def end_at(t: float) -> float | Fraction | None:
+            k = bisect_left(ticks, t)
+            return float(ticks[k]) if k < len(ticks) else None
+    else:
+        spacing = _real_scalar("period", period, positive=True)
+        phase = _real_scalar("origin", origin)
+
+        def end_at(t: float) -> float | Fraction | None:
+            offset = (t - phase) / spacing
+            if abs(offset) >= _INT_EXACT / 2:
+                # The float quotient may overflow or lose a whole period.
+                base, width = Fraction(phase), Fraction(spacing)
+                return base + math.ceil((Fraction(t) - base) / width) * width
+            k = math.ceil(offset)
+            # Test the generated endpoints directly. Division can round an
+            # exact tick above its integer index, or a later sample down to it.
+            left = phase + (k - 1) * spacing
+            if t <= left:
+                return left
+            right = phase + k * spacing
+            return right if t <= right else phase + (k + 1) * spacing
+
+    def advance(state: tuple[float | Fraction | None, bool], t: float, _dt: float,
+                _value: Any) -> tuple[float | Fraction | None, bool]:
+        end, _ = state
+        t = float(t)
+        if end is not None and t <= end:
+            return end, False
+        end = end_at(t)
+        return (math.inf, False) if end is None else (end, True)
+
+    sampled_time = Behavior.time().on(like)
+    return sampled_time.scan((None, False), advance).apply(operator.itemgetter(1), dtype=bool, shape=())
+
+
 def reference(value: Behavior, ticks: Any, *, after: float, origin: float = 0.0, eps: float = 0.0,
               hz: Optional[float] = None) -> Reference:
     """``value`` captured at the first tick whose elapsed time is at least ``after - eps``.
@@ -533,9 +588,29 @@ def reference(value: Behavior, ticks: Any, *, after: float, origin: float = 0.0,
     ticks = _ticks(ticks)
     after = _real_scalar("after", after)
     eps = _real_scalar("eps", eps, nonnegative=True)
-    k = int(elapsed(ticks, origin, hz=hz).searchsorted(after - eps, side="left"))
-    tick = float(ticks[k]) if k < len(ticks) else float("inf")
-    return Reference(value.on(ticks).captured_at(0.0, origin=tick), Behavior.time() >= tick)
+    origin = _real_scalar("origin", origin)
+    cutoff = after - eps
+    if hz is None:
+        # Preserve the recorded comparison when adding origin rounds across a tick.
+        k = int(elapsed(ticks, origin).searchsorted(cutoff))
+        boundary = origin + cutoff
+        if k > 0 and ticks[k - 1] >= boundary:
+            cutoff, origin = math.nextafter(float(ticks[k - 1]), math.inf), 0.0
+        elif k < len(ticks) and ticks[k] < boundary:
+            cutoff, origin = float(ticks[k]), 0.0
+    else:
+        hz = _hz(hz)
+        elapsed(ticks, origin, hz=hz)              # validate the tick grid
+        scaled = cutoff * hz
+        if math.isfinite(scaled):
+            n = math.ceil(scaled)
+            if (n - 1) / hz >= cutoff:
+                n -= 1
+            elif n / hz < cutoff:
+                n += 1
+            cutoff = (n - 0.5) / hz               # between the two eligible grid intervals
+    return Reference(value.on(ticks).captured_at(cutoff, origin=origin),
+                     Behavior.constant(True).on(ticks).captured_at(cutoff, origin=origin).default(False))
 
 
 def previous_sample(value: Behavior, ticks: Any) -> Reference:
@@ -548,8 +623,8 @@ def previous_sample(value: Behavior, ticks: Any) -> Reference:
     time.
     """
     ticks = np.unique(_ticks(ticks))
-    second = float(ticks[1]) if len(ticks) > 1 else float("inf")
-    return Reference(value.on(ticks).prev(), Behavior.time() >= second)
+    return Reference(value.on(ticks).prev(),
+                     Behavior.constant(True).on(ticks).prev(initial=False).default(False))
 
 
 def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, ticks: Any = None,
@@ -557,11 +632,13 @@ def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, 
     """``value`` frozen ``seconds`` after ``origin`` (``Behavior.frozen_after``), and whether it was recorded there.
 
     Without ``hz`` the cutoff is the time ``origin + seconds``. With ``hz``
-    (ticks per second) the cutoff is the last of ``ticks`` whose
-    :func:`elapsed` time ``n / hz`` is at most ``seconds``, so a tick at an
-    exact boundary counts as a tick counter counts it; when no tick is that
-    early, the cutoff is ``origin + seconds``. ``hz`` needs ``ticks`` or
-    ``kept``.
+    (ticks per second), the last tick whose :func:`elapsed` time ``n / hz``
+    is at most ``seconds`` defines the boundary. On a gap-free grid without
+    ``kept``, the cutoff is half a tick after that grid time, so live inputs
+    freeze at the last eligible tick. With gaps or with ``kept``, the cutoff
+    is the last eligible recorded tick. If the recording starts after the
+    boundary, the cutoff is ``origin + seconds``. ``hz`` needs ``ticks`` or
+    ``kept``. The combination ``kept=...`` and ``hz=...`` is offline-only.
 
     ``ready`` tells whether the last tick at or before the cutoff is one of the
     ``kept`` times (the times that hold ``value``). Frozen the same way, it is
@@ -579,8 +656,13 @@ def frozen_after_reset(value: Behavior, seconds: float, *, origin: float = 0.0, 
     if hz is not None:
         if ticks is None:
             raise ValueError("frozen_after_reset: hz needs ticks or kept")
-        k = int(elapsed(ticks, origin, hz=hz).searchsorted(seconds, side="right")) - 1
-        if k >= 0:
+        grid = elapsed(ticks, origin, hz=hz)
+        k = int(grid.searchsorted(seconds, side="right")) - 1
+        scaled = seconds * hz
+        if (kept_times is None and (k >= 0 or not len(ticks)) and math.isfinite(scaled)
+                and np.all(np.diff(np.rint(grid * hz)) == 1)):
+            after = (math.floor(scaled + 1e-9) + 0.5) / hz
+        elif k >= 0:
             after, at = 0.0, float(ticks[k])          # frozen at that tick's own time
     frozen = value.frozen_after(after, origin=at)
     if kept_times is None:
