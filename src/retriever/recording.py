@@ -151,6 +151,19 @@ class _RecordedRunRows:
     row_time: float | None = None
     sample_time: float | None = None
     sample_sim_flows: set[str] = field(default_factory=set)
+    _dot_cache: dict[str, str] = field(default_factory=dict)
+    _fired_cache: dict[str, str] = field(default_factory=dict)
+
+    def _dot_key(self, name: str) -> str:
+        key = self._dot_cache.get(name)
+        if key is None:
+            key = name.replace("/", ".")
+            self._dot_cache[name] = key
+        return key
+
+    def _input_key(self, name: str) -> str:
+        dot = self._dot_key(name)
+        return dot if "." in dot else f"input.{dot}"
 
     def prepare_step(self, result: Any, step_idx: int) -> tuple[dict[str, Any], _RecordedRunRows]:
         from retriever.flow.step_flow import StepInput, StepOutput
@@ -158,7 +171,14 @@ class _RecordedRunRows:
 
         executed = set(result.executed)
         flows = getattr(result, "_flow_ids", ()) or tuple(result.executed)
-        row = {"run.tick": step_idx, **{f"{name}.fired": name in executed for name in flows}}
+        fired_cache = self._fired_cache
+        row: dict[str, Any] = {"run.tick": step_idx}
+        for name in flows:
+            fkey = fired_cache.get(name)
+            if fkey is None:
+                fkey = f"{name}.fired"
+                fired_cache[name] = fkey
+            row[fkey] = name in executed
 
         def put(path: str, value: Any) -> None:
             if path in row:
@@ -193,10 +213,11 @@ class _RecordedRunRows:
                 epoch = sample_epoch
                 sim_flows.add(flow)
             for name, value in (sample.columns or {}).items():
-                path = name.replace("/", ".")
-                put(path if "." in path else f"input.{path}", _recorded_run_value(value))
-            for name, value in dict(getattr(sample, "_sim_writes", ())).items():
-                put(f"effect.{name.replace('/', '.')}", _recorded_run_value(value))
+                put(self._input_key(name), _recorded_run_value(value))
+            sim_writes = getattr(sample, "_sim_writes", ())
+            if sim_writes:
+                for name, value in dict(sim_writes).items():
+                    put(f"effect.{self._dot_key(name)}", _recorded_run_value(value))
 
         held = self.held.copy()
         for flow, output in result.outputs.items():
@@ -209,8 +230,7 @@ class _RecordedRunRows:
                 else:
                     named = (("value", values),)
                 for name, value in named:
-                    path = str(name).replace("/", ".")
-                    held[f"{flow}.{path}"] = _recorded_run_value(value)
+                    held[f"{flow}.{self._dot_key(str(name))}"] = _recorded_run_value(value)
 
         try:
             row_time = float(result.now + self.time_offset if sample_time is None else sample_time)
@@ -240,6 +260,8 @@ class _RecordedRunRows:
             row_time=row_time,
             sample_time=self.sample_time if sample_time is None else row_time,
             sample_sim_flows=self.sample_sim_flows if sample_time is None else sim_flows,
+            _dot_cache=self._dot_cache,
+            _fired_cache=self._fired_cache,
         )
 
     def _raise_sample_clock_error(

@@ -89,9 +89,12 @@ class SimFlow(Flow[StepOutput | None, StepInput], Generic[V, E]):
                     f"scheduler interval {scheduler_interval!r} s at tick {sample.tick}")
         self._last_sample = sample
         self._last_scheduler_time = scheduler_time
-        columns = dict(sample.values)
-        for name in self._optional:
-            columns.setdefault(name, None)
+        if not self._optional:
+            columns = sample.values
+        else:
+            columns = dict(sample.values)
+            for name in self._optional:
+                columns.setdefault(name, None)
         output = StepInput(t=sample.time, columns=columns)
         # The sink reads a per-tick snapshot, including when results are written after the run.
         output._sim_epoch = sample.epoch
