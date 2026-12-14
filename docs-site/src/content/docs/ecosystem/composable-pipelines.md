@@ -27,7 +27,7 @@ wrapped stage output: Tutorial_Composable_CounterOutput(aux=99, value=5)
 import retriever
 from retriever.flow import Flow, Pipeline, Rate, Latest
 
-@retriever.register_pipeline(
+@retriever.registry.register_pipeline(
     "tutorial.composable_counter",
     surface_policy="explicit",
     input_ports=["policy.bias"],
@@ -60,13 +60,13 @@ pipe.close_stepper()
 
 ## 3. Reuse the whole pipeline as one Flow stage
 
-`build_pipeline_flow(name)` returns the registered pipeline as a Flow you can name, rate, and wire like any other node:
+`retriever.registry.build_pipeline_flow(name)` returns the registered pipeline as a Flow you can name, rate, and wire like any other node:
 
 ```python
 outer = Pipeline("outer.composable_counter")
 with outer:
     bias_source = BiasSource(bias=4) @ Rate(hz=10)
-    stage = (retriever.build_pipeline_flow("tutorial.composable_counter") @ Rate(hz=10)).named("stage")
+    stage = (retriever.registry.build_pipeline_flow("tutorial.composable_counter") @ Rate(hz=10)).named("stage")
     sink = DecisionPrinter() @ Rate(hz=10)
     bias_source.then(stage, sync=Latest())
     stage.then(sink, sync=Latest())
