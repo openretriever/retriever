@@ -13,10 +13,8 @@ It is **not** a production backend; it is a lightweight debugging tool.
 
 from __future__ import annotations
 
-import gzip
 import heapq
 import math
-import pickle
 import time
 import types
 from contextvars import ContextVar
@@ -24,8 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Generic, Iterator, List, Mapping, Optional, Sequence, Type, TypeVar
 
-from retriever.config import _reject_recorded_run_suffix
 from retriever.error import FlowError, RTError, ErrCode
+from retriever.recording import TimedBufferRecordingSink, load_timed_buffer, save_timed_buffer
 from retriever.flow.adapter import Adapter, Hold, Latest, Prev, tick_key
 from retriever.flow.types import TimedBuffer
 from retriever.flow.base import Flow
@@ -782,24 +780,6 @@ class PipelineStepper:
 # Record / Replay (Stepper-first, debugger-friendly)
 # ======================================================================================
 
-def save_timed_buffer(path: str | Path, buffer: TimedBuffer[T]) -> None:
-    """
-    Save a timestamped `TimedBuffer[T] = list[(ts, value)]` to disk.
-
-    Storage format: gzip+pickle (debug artifact, not a stable ABI).
-    """
-    path = Path(path)
-    _reject_recorded_run_suffix(path, writer="save_timed_buffer")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(path, "wb") as f:
-        pickle.dump(buffer, f, protocol=pickle.HIGHEST_PROTOCOL)
-
-
-def load_timed_buffer(path: str | Path) -> TimedBuffer[Any]:
-    """Load a `TimedBuffer` previously written by `save_timed_buffer`."""
-    with gzip.open(Path(path), "rb") as f:
-        return pickle.load(f)
-
 
 class _ReplaySource:
     """Internal publication-time marker for the in-process stepper."""
@@ -886,30 +866,28 @@ class EventStreamRecorder(Generic[T]):
     Record a node's per-step outputs by calling `Pipeline.step()`.
 
     Conceptually, this records a finite retained history of a port/object-level
-    EventStream (an `TimedBuffer`) suitable for replay in the stepper.
+    EventStream (a `TimedBuffer`) suitable for replay in the stepper.
     """
 
     def __init__(self, pipeline: Any, handle: TemporalFlow, *, name: str = "stream"):
         self._pipeline = pipeline
         self._handle = handle
         self._node_id = pipeline.get_node_id(handle)
-        self._output_type: Optional[Type[T]] = handle.flow.output_type  # type: ignore[assignment]
-
+        self._sink = TimedBufferRecordingSink(
+            self._node_id,
+            handle.flow.output_type,
+            name=name,
+        )
         self.name = name
-        self.buffer: TimedBuffer[T] = []
+        self.buffer: TimedBuffer[T] = self._sink.buffer
 
     @property
     def output_type(self) -> Type[T]:
-        if self._output_type is None:
-            raise TypeError("Handle output type is not available; add Flow type parameters [I, O].")
-        return self._output_type
+        return self._sink.output_type
 
     def step(self, *, now: Optional[float] = None, dt: Optional[float] = None):
         res = self._pipeline.step(now=now, dt=dt)
-        out = res.outputs.get(self._node_id)
-        if out is None:
-            out = self.output_type()
-        self.buffer.append((res.now, out))
+        self._sink.write_step(res, 0)
         return res
 
     def record(
@@ -926,4 +904,4 @@ class EventStreamRecorder(Generic[T]):
         return self.buffer
 
     def save(self, path: str | Path) -> None:
-        save_timed_buffer(path, self.buffer)
+        self._sink.save(path)
