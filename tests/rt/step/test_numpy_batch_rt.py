@@ -109,3 +109,195 @@ def test_numpy_batch_rejects_different_output_shapes_across_rows():
     program = step_program(v[v > 0], inputs={"v": v}, schedule="tick")
     with pytest.raises(ValueError, match="same sample shape across rows"):
         program.step_batch(None, 0.0, {"v": [[1, 1], [1, -1]]}, row_ids=[0, 1])
+
+
+def test_numpy_batch_vectorized_matches_scalar_across_ops_and_reorders():
+    x = Behavior.sampled([0.0], [1.0])
+    y = Behavior.sampled([0.0], [1.0])
+    v = Behavior.sampled([0.0], [[1.0, 2.0]])
+    flag = Behavior.sampled([0.0], [False])
+
+    outputs = {
+        "arith": ((x * 2.0 + y) > 3.0) & (x >= 0.0),
+        "logic_or": (x > 2.0) | flag,
+        "logic_not": ~flag,
+        "is_set": x.is_set(),
+        "is_missing": x.is_missing(),
+        "between": x.between(0.5, 2.5, tol=0.1),
+        "clip": x.clip(0.0, 2.0),
+        "default": x.default(-9.0),
+        "select": Behavior.select(flag, x + 10.0, y - 10.0),
+        "v_sum": v.sum(axis=0),
+        "v_mean": v.mean(axis=0),
+        "v_norm": v.norm(axis=0),
+        "v_all": (v > 0.0).all(axis=0),
+        "v_any": (v > 1.5).any(axis=0),
+        "v_slice": v[0],
+        "v_stack": Behavior.stack([x, y]),
+        "prev": x.prev(-1.0),
+        "rising": flag.rising(),
+        "held_time": flag.held_time(),
+        "held_for": flag.held_for(0.5),
+        "accum": flag.accumulated_when(),
+        "latch": flag.latch(),
+        "last_when": x.last_when(flag.on(x), initial=-5.0),
+        "run_max": x.running_max(),
+        "run_min": x.running_min(),
+        "captured": x.captured_at(1.0, skip_missing=True),
+        "frozen": x.frozen_after(1.5),
+    }
+    program = step_program(
+        outputs,
+        inputs={"x": x, "y": y, "v": v, "flag": flag},
+        schedule="tick",
+        record_first=["arith", "logic_or"],
+    )
+    assert program._numpy_batch_ok
+
+    schedule = [
+        (0.0, ("a", "b", "c"),
+         Masked([1.0, np.nan, 3.0], [True, False, True]),
+         [2.0, 1.0, 0.0],
+         [[1.0, 2.0], [0.0, 2.0], [-1.0, 1.0]],
+         [True, False, True]),
+        (0.5, ("c", "a", "d"),
+         Masked([2.0, 2.0, 0.5], [True, True, True]),
+         None,
+         [[2.0, 3.0], [1.0, -1.0], [0.5, 0.5]],
+         [True, True, False]),
+        (1.2, ("d", "a"),
+         [1.5, 4.0],
+         [0.5, 1.0],
+         [[1.0, 1.0], [2.0, 2.0]],
+         [True, False]),
+        (2.0, ("a", "b"),
+         [0.0, 1.0],
+         [1.0, 2.0],
+         [[3.0, 4.0], [1.0, 1.0]],
+         [False, True]),
+    ]
+
+    batch_state = None
+    scalar_states = {}
+    for t, ids, x_col, y_col, v_col, flag_col in schedule:
+        batch_state, batch_out = program.step_batch(
+            batch_state,
+            t,
+            {"x": x_col, "y": y_col, "v": v_col, "flag": flag_col},
+            row_ids=ids,
+        )
+        # Drop states for absent rows, matching step_batch semantics.
+        scalar_states = {row: scalar_states.get(row, program.init()) for row in ids}
+        for i, row in enumerate(ids):
+            if isinstance(x_col, Masked):
+                x_row = Masked(x_col.data[i], x_col.known[i])
+            else:
+                x_row = x_col[i]
+            y_row = None if y_col is None else y_col[i]
+            row_cols = {"x": x_row, "y": y_row, "v": v_col[i], "flag": flag_col[i]}
+            scalar_states[row], scalar_out = program.step(scalar_states[row], t, row_cols)
+            for name, expected in scalar_out.items():
+                actual = batch_out[name]
+                if expected is None:
+                    assert not np.any(actual.known[i]), f"{name} at t={t} row={row}"
+                elif isinstance(expected, np.ma.MaskedArray):
+                    exp_k = ~np.ma.getmaskarray(expected)
+                    np.testing.assert_array_equal(actual.known[i], exp_k)
+                    np.testing.assert_allclose(actual.data[i][exp_k], np.ma.getdata(expected)[exp_k])
+                else:
+                    assert np.all(actual.known[i]), f"{name} at t={t} row={row}"
+                    np.testing.assert_allclose(actual.data[i], expected)
+
+
+def test_numpy_batch_preserves_float32_with_weak_scalar_constants():
+    x = Behavior.sampled([0.0], np.zeros((1,), dtype=np.float32))
+    program = step_program(x * 2.0 + 1.0, inputs={"x": x}, schedule="tick")
+    assert program._numpy_batch_ok
+    _, out = program.step_batch(None, 0.0, {"x": np.array([1.5, 2.5], dtype=np.float32)}, row_ids=[0, 1])
+    assert out.data.dtype == np.float32
+    np.testing.assert_allclose(out.data, [4.0, 6.0])
+
+
+def test_numpy_batch_vector_latch_and_accumulated_when_per_lane_reset():
+    cond = Behavior.sampled([0.0], [[False, False]])
+    reset = Behavior.sampled([0.0], [False])
+    program = step_program(
+        {
+            "latch": cond.latch(reset=reset.on(cond)),
+            "accum": cond.accumulated_when(reset=reset.on(cond)),
+        },
+        inputs={"cond": cond, "reset": reset},
+        schedule="tick",
+    )
+    assert program._numpy_batch_ok
+    st, out0 = program.step_batch(
+        None, 0.0,
+        {"cond": [[True, False], [True, True]], "reset": [False, False]},
+        row_ids=[0, 1],
+    )
+    np.testing.assert_array_equal(out0["latch"].data, [[True, False], [True, True]])
+
+    st, out1 = program.step_batch(
+        st, 1.0,
+        {"cond": [[True, True], [True, False]], "reset": [False, False]},
+        row_ids=[0, 1],
+    )
+    np.testing.assert_array_equal(out1["latch"].data, [[True, True], [True, True]])
+    np.testing.assert_allclose(out1["accum"].data, [[1.0, 1.0], [1.0, 0.0]])
+
+    # Reset lane 0 only; lane 1 must keep its latched/accumulated values across all components.
+    _, out2 = program.step_batch(
+        st, 2.0,
+        {"cond": [[False, False], [False, True]], "reset": [True, False]},
+        row_ids=[0, 1],
+    )
+    np.testing.assert_array_equal(out2["latch"].data, [[False, False], [True, True]])
+    np.testing.assert_allclose(out2["accum"].data, [[0.0, 0.0], [1.0, 1.0]])
+
+
+def test_numpy_batch_scalar_norm():
+    x = Behavior.sampled([0.0], [-3.0])
+    program = step_program(x.norm(), inputs={"x": x}, schedule="tick")
+    assert program._numpy_batch_ok
+    _, out = program.step_batch(
+        None, 0.0, {"x": Masked([-3.0, 4.0], [True, False])}, row_ids=[0, 1]
+    )
+    np.testing.assert_array_equal(out.known, [True, False])
+    np.testing.assert_allclose(out.data[out.known], [3.0])
+
+
+def test_numpy_batch_rejects_bool_and_float_row_ids_matching_int_ids():
+    x = Behavior.sampled([0.0], [1.0])
+    program = step_program(x + 1.0, inputs={"x": x}, schedule="tick")
+    assert program._numpy_batch_ok
+    st, _ = program.step_batch(None, 0.0, {"x": [1.0, 2.0]}, row_ids=[0, 1])
+    with pytest.raises(TypeError, match="each row ID must be an integer or string"):
+        program.step_batch(st, 1.0, {"x": [1.0, 2.0]}, row_ids=[False, True])
+    with pytest.raises(TypeError, match="each row ID must be an integer or string"):
+        program.step_batch(st, 1.0, {"x": [1.0, 2.0]}, row_ids=[0.0, 1.0])
+
+
+def test_numpy_batch_reduction_rejects_axis_targeting_batch_dim():
+    v = Behavior.sampled([0.0], [[1.0, 2.0]])
+    program = step_program(v.sum(axis=-2), inputs={"v": v}, schedule="tick")
+    assert program._numpy_batch_ok
+    with pytest.raises(np.exceptions.AxisError):
+        program.step_batch(None, 0.0, {"v": [[1.0, 2.0], [3.0, 4.0]]}, row_ids=[0, 1])
+
+
+def test_numpy_batch_scalar_norm_int8_no_overflow():
+    x = Behavior.sampled([0.0], np.array([np.int8(-128)]))
+    program = step_program(x.norm(), inputs={"x": x}, schedule="tick")
+    assert program._numpy_batch_ok
+    _, out = program.step_batch(None, 0.0, {"x": np.array([-128, -5], dtype=np.int8)}, row_ids=[0, 1])
+    assert out.data.dtype == np.float64
+    np.testing.assert_allclose(out.data, [128.0, 5.0])
+
+
+def test_numpy_batch_scalar_bool_sum_returns_int64():
+    b = Behavior.sampled([0.0], [True])
+    program = step_program(b.sum(), inputs={"b": b}, schedule="tick")
+    assert program._numpy_batch_ok
+    _, out = program.step_batch(None, 0.0, {"b": [True, False]}, row_ids=[0, 1])
+    assert out.data.dtype == np.int64
+    np.testing.assert_array_equal(out.data, [1, 0])
