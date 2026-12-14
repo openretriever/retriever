@@ -159,15 +159,29 @@ class Pipeline:
             self._context_token = None
         return False
 
-    if TYPE_CHECKING:
-        def register_connection(self, *args: Any, **kwargs: Any) -> Any: ...
-        def get_handles(self) -> List[TemporalFlow]: ...
-        def get_flow_dict(self) -> Dict[str, TemporalFlow]: ...
-        def select_flow(self, selector: str) -> TemporalFlow: ...
-        def get_connections(self) -> List[Any]: ...
-        def get_handle_for_node(self, node_id: str) -> TemporalFlow: ...
-        def get_node_id(self, handle: TemporalFlow) -> str: ...
-        def get_name(self) -> str: ...
+    def register_connection(self, *args: Any, **kwargs: Any):
+        return self._builder.register_connection(*args, **kwargs)
+
+    def get_handles(self) -> List[TemporalFlow]:
+        return self._builder.get_handles()
+
+    def get_flow_dict(self) -> Dict[str, TemporalFlow]:
+        return self._builder.get_flow_dict()
+
+    def select_flow(self, selector: str) -> TemporalFlow:
+        return self._builder.select_flow(selector)
+
+    def get_connections(self) -> List[Any]:
+        return self._builder.get_connections()
+
+    def get_handle_for_node(self, node_id: str) -> TemporalFlow:
+        return self._builder.get_handle_for_node(node_id)
+
+    def get_node_id(self, handle: TemporalFlow) -> str:
+        return self._builder.get_node_id(handle)
+
+    def get_name(self) -> str:
+        return self._builder.get_name()
 
     def get_graph(self):
         """Get the underlying PipelineGraph (physical structure). Deprecated alias for graph()."""
@@ -1056,23 +1070,6 @@ def _resolve_sync(sync: Any, src: TemporalFlow, dst: TemporalFlow) -> Any:
             dst=dst.flow.__class__.__name__,
         )
     return resolved
-
-
-for _delegate_name in (
-    "register_connection",
-    "get_handles",
-    "get_flow_dict",
-    "select_flow",
-    "get_connections",
-    "get_handle_for_node",
-    "get_node_id",
-    "get_name",
-):
-    def _delegate(self: Pipeline, *args: Any, _name: str = _delegate_name, **kwargs: Any) -> Any:
-        return getattr(self._builder, _name)(*args, **kwargs)
-    _delegate.__name__ = _delegate_name
-    _delegate.__qualname__ = f"Pipeline.{_delegate_name}"
-    setattr(Pipeline, _delegate_name, _delegate)
 
 
 _default_pipeline_var: ContextVar[Optional[Pipeline]] = ContextVar(
