@@ -1122,8 +1122,17 @@ def _batch_select(cond: _BV, a: _BV, b: _BV) -> _BV:
 def _batch_axis(ndim: int, axis: Any) -> Any:
     if ndim <= 1 or axis is None:
         return tuple(range(1, ndim)) if ndim > 1 else ()
+    np = _np()
+    sample_ndim = ndim - 1
     if isinstance(axis, (tuple, list)):
-        return tuple(a + 1 if a >= 0 else a for a in axis)
+        out = []
+        for a in axis:
+            if a < -sample_ndim or a >= sample_ndim:
+                raise np.exceptions.AxisError(a, sample_ndim)
+            out.append(a + 1 if a >= 0 else a)
+        return tuple(out)
+    if axis < -sample_ndim or axis >= sample_ndim:
+        raise np.exceptions.AxisError(axis, sample_ndim)
     return axis + 1 if axis >= 0 else axis
 
 
@@ -1153,9 +1162,13 @@ def _batch_reduce_num(kind: str, v: _BV, axis: Any) -> _BV:
     ax = _batch_axis(v.d.ndim, axis)
     if ax == ():
         if kind == "norm":
-            res = np.abs(v.d) if v.d.dtype.kind in "fc" else np.abs(v.d).astype(np.float64)
+            res = np.abs(v.d) if v.d.dtype.kind in "fc" else np.abs(v.d.astype(np.float64))
         elif kind == "mean" and v.d.dtype.kind not in "fc":
             res = v.d.astype(np.float64)
+        elif kind == "sum" and v.d.dtype.kind in "bi":
+            res = v.d.astype(np.int64)
+        elif kind == "sum" and v.d.dtype.kind == "u" and v.d.dtype.itemsize < 8:
+            res = v.d.astype(np.uint64)
         else:
             res = v.d
         d, k = _batch_nan_rule(res, v.k)

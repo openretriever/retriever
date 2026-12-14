@@ -275,3 +275,29 @@ def test_numpy_batch_rejects_bool_and_float_row_ids_matching_int_ids():
         program.step_batch(st, 1.0, {"x": [1.0, 2.0]}, row_ids=[False, True])
     with pytest.raises(TypeError, match="each row ID must be an integer or string"):
         program.step_batch(st, 1.0, {"x": [1.0, 2.0]}, row_ids=[0.0, 1.0])
+
+
+def test_numpy_batch_reduction_rejects_axis_targeting_batch_dim():
+    v = Behavior.sampled([0.0], [[1.0, 2.0]])
+    program = step_program(v.sum(axis=-2), inputs={"v": v}, schedule="tick")
+    assert program._numpy_batch_ok
+    with pytest.raises(np.exceptions.AxisError):
+        program.step_batch(None, 0.0, {"v": [[1.0, 2.0], [3.0, 4.0]]}, row_ids=[0, 1])
+
+
+def test_numpy_batch_scalar_norm_int8_no_overflow():
+    x = Behavior.sampled([0.0], np.array([np.int8(-128)]))
+    program = step_program(x.norm(), inputs={"x": x}, schedule="tick")
+    assert program._numpy_batch_ok
+    _, out = program.step_batch(None, 0.0, {"x": np.array([-128, -5], dtype=np.int8)}, row_ids=[0, 1])
+    assert out.data.dtype == np.float64
+    np.testing.assert_allclose(out.data, [128.0, 5.0])
+
+
+def test_numpy_batch_scalar_bool_sum_returns_int64():
+    b = Behavior.sampled([0.0], [True])
+    program = step_program(b.sum(), inputs={"b": b}, schedule="tick")
+    assert program._numpy_batch_ok
+    _, out = program.step_batch(None, 0.0, {"b": [True, False]}, row_ids=[0, 1])
+    assert out.data.dtype == np.int64
+    np.testing.assert_array_equal(out.data, [1, 0])
