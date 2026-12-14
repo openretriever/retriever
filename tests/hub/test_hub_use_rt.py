@@ -481,7 +481,8 @@ class TestHubUse:
 
             mock_request.side_effect = side_effect
 
-            from retriever import find_types, get_type, hub
+            from retriever import hub
+            from retriever.registry import find_types, get_type
 
             SharedPose = hub.use("test-org/test-mod:SharedPose")
 

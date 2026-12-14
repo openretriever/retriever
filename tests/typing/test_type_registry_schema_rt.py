@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from retriever import get_type, get_type_info, resolve_schema_ref
+from retriever.registry import get_type, get_type_info, resolve_schema_ref
 from retriever.registry.types import register_type
 from retriever.types import ClockDomain, SchemaRef, StreamId
 from retriever.types.data import DataSpec, DatasetManifest, EventBuffer

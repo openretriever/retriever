@@ -91,7 +91,7 @@ class VizConfig:
     Visualization policy for a flow's output port in Rerun.
 
     Declared at connection time via `.then(viz=VizConfig(...))`, or set as the
-    global fallback via `retriever.init(default_viz=VizConfig(...))`.
+    global fallback via `retriever.config.init(default_viz=VizConfig(...))`.
 
     Attributes:
         hz: Maximum log rate in Hz. Outputs are sub-sampled if the flow runs
@@ -168,3 +168,6 @@ def set_global_config(
 
 def get_global_config():
     return _global_config
+
+
+init = set_global_config

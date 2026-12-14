@@ -8,6 +8,7 @@ backend or step in-process for debugging and recording.
 from __future__ import annotations
 
 import logging
+import warnings
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Type, Union
@@ -183,7 +184,12 @@ class Pipeline:
         return self._builder.get_name()
 
     def get_graph(self):
-        """Get the underlying PipelineGraph (physical structure). Alias for graph()."""
+        """Get the underlying PipelineGraph (physical structure). Deprecated alias for graph()."""
+        warnings.warn(
+            "Pipeline.get_graph() is deprecated; use Pipeline.graph() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self._builder.graph
 
     def graph(self):
@@ -210,7 +216,7 @@ class Pipeline:
             sync: Sync adapter(s). Can be:
                   - Single adapter: applied to all edges (e.g., `Latest()`)
                   - Dict[str, Adapter]: per-port adapters (e.g., `{"a": Hold(), "b": Latest()}`)
-                  If None, falls back to `retriever.init(default_sync=...)`.
+                  If None, falls back to `retriever.config.init(default_sync=...)`.
                   Shared examples should prefer explicit `sync=` on every edge.
             edge_config: Optional per-port queue/adapter overrides.
             qsize: Queue size for buffering.
@@ -228,7 +234,7 @@ class Pipeline:
             if sync is None:
                 raise FlowError(
                     ErrCode.FLOW_CONNECTION_INVALID,
-                    "sync= is required. Set a shared default with retriever.init(default_sync=...) "
+                    "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
                     "or pass sync= to each connect() call.",
                     src=src.flow.__class__.__name__,
                     dst=dst.flow.__class__.__name__,
@@ -771,7 +777,12 @@ class Pipeline:
 
     # Alias for backwards compatibility
     def record_to(self, *args, stream_rerun: bool = False, **kwargs):
-        """Alias for record(). Use record() instead."""
+        """Deprecated alias for record(). Use record() instead."""
+        warnings.warn(
+            "Pipeline.record_to() is deprecated; use Pipeline.record() or Pipeline.run(record=...) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self.record(*args, visualize=stream_rerun, **kwargs)
 
     def view(self, path: str | Path) -> None:
@@ -864,17 +875,13 @@ class Pipeline:
         """
         Configure multiple inputs to replay from one recording artifact.
 
-        Use the explicit `path=...` call style in new code for readability, but the
-        positional `path` argument remains supported for backwards compatibility.
-
-        Args:
-            path: Path to the recording (.mcap or .rrd)
-            inputs: List of source handles to replace with recorded data
-            timestamped: Honor recorded times as in `replay(timestamped=True)`
-
-        Example:
-            pipe.replay_from("session.rrd", inputs=[camera, lidar])
+        Deprecated: prefer calling `Pipeline.replay(...)` per input handle.
         """
+        warnings.warn(
+            "Pipeline.replay_from() is deprecated; use Pipeline.replay() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         for handle in inputs:
             if timestamped:
                 self.replay(handle, path=path, timestamped=True)
@@ -904,7 +911,7 @@ class Pipeline:
 
         Args:
             backend: Backend name ("multiprocessing", "dora", "in-process").
-                     Defaults to the global `retriever.init(backend=...)` value
+                     Defaults to the global `retriever.config.init(backend=...)` value
                      when set, otherwise "multiprocessing".
             duration: Optional duration in seconds (None = run indefinitely).
             blocking: If True, wait for completion.
@@ -1145,7 +1152,7 @@ def connect(
         if sync is None:
             raise FlowError(
                 ErrCode.FLOW_CONNECTION_INVALID,
-                "sync= is required. Set a shared default with retriever.init(default_sync=...) "
+                "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
                 "or pass sync= to each connect() call.",
                 src=src.flow.__class__.__name__,
                 dst=dst.flow.__class__.__name__,

@@ -39,7 +39,7 @@ class TemporalFlow:
         """Attach standalone handles created inside an active Pipeline/Builder context."""
         # Visualization policy for this handle's output port.
         # Set by .then(viz=...). _VIZ_NOT_SET means not declared; falls back to
-        # retriever.init(default_viz=...) at log time.
+        # retriever.config.init(default_viz=...) at log time.
         self._viz_config = _VIZ_NOT_SET
 
         from retriever.flow.builder import PipelineBuilder
