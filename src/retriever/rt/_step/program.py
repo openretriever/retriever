@@ -309,7 +309,7 @@ class StepProgram:
         self._n_slots += len(self._first_records)
         self._needs_tensor_time = self._torch is not None and any(
             n.op in ("time", "held_time", "held_for", "accumulated_when") for n in self._nodes)
-        self._numpy_prev_comparisons: set[int] = set()
+        self._numpy_prev_predicates: set[int] = set()
         self._numpy_batch_ok = self._can_vectorize_numpy_batch()
         self._batch_consts: Dict[int, _numpy._BV] = (
             {idx: _numpy._batch_const(v) for idx, v in self._consts.items()}
@@ -1017,19 +1017,18 @@ class StepProgram:
         prev = {n.index for n in self._nodes if n.op == "prev" and n.params.get("initial") is not None}
         if not prev:
             return True
-        # Comparisons produce booleans. A temporary mixed-type value must
-        # never reach another kernel or a public output.
-        compared = prev.difference(self._out_index)
+        # Comparisons produce booleans and presence queries only read the
+        # mask. A temporary mixed dtype cannot escape through either.
+        predicates = prev.difference(self._out_index)
         for consumer in self._nodes:
-            if consumer.op not in ("lt", "le", "gt", "ge", "eq", "ne"):
-                compared.difference_update(consumer.args)
-        for index in prev - compared:
+            if consumer.op not in ("lt", "le", "gt", "ge", "eq", "ne", "is_set", "is_missing"):
+                predicates.difference_update(consumer.args)
+        for index in prev - predicates:
             node = self._nodes[index]
             source = self._nodes[node.args[0]].stream.dtype
-            initial = _ingest(node.params["initial"])
-            if initial.p and (source is None or _numpy._prev_needs_exact_merge(source, initial.d.dtype)):
+            if not _numpy._can_batch_prev_output(source, node.params["initial"]):
                 return False
-        self._numpy_prev_comparisons = compared
+        self._numpy_prev_predicates = predicates
         return True
 
     def _step_numpy_batch(self, state: BatchState | None, t: float,
@@ -1178,7 +1177,7 @@ class StepProgram:
                 if node.slot is not None and slots[node.slot] is not _START:
                     slots[node.slot] = _numpy._reorder_batch_slot(
                         node.op, slots[node.slot], src_idx, keep_mask, node,
-                        compare_only=node.index in self._numpy_prev_comparisons)
+                        predicate_only=node.index in self._numpy_prev_predicates)
             for record in self._first_records.values():
                 if slots[record.slot] is not _START:
                     slots[record.slot] = _numpy._reorder_batch_slot(
@@ -1198,7 +1197,7 @@ class StepProgram:
                 values[i] = tick_bv
             elif node.slot is None:
                 if op in _ARITH:
-                    values[i] = _numpy._batch_arith(node, _ARITH[op], args, self._numpy_prev_comparisons)
+                    values[i] = _numpy._batch_arith(node, _ARITH[op], args, self._numpy_prev_predicates)
                 elif op in _UNARY:
                     values[i] = _numpy._batch_unop(_UNARY[op], args[0])
                 elif op == "and":

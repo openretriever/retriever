@@ -960,11 +960,11 @@ def _batch_nan_rule(d: Any, k: Any) -> Tuple[Any, Any]:
 
 
 def _batch_arith(node: _Node, fn: Callable[[Any, Any], Any], args: List[_BV],
-                 prev_comparisons: set[int]) -> _BV:
+                 prev_predicates: set[int]) -> _BV:
     a, b = args
     # An initializer or the other operand can itself be floating point.
     # Compare exactly on first and stable ticks as well as on row changes.
-    if not prev_comparisons.isdisjoint(node.args) and a.d.dtype != b.d.dtype and (
+    if not prev_predicates.isdisjoint(node.args) and a.d.dtype != b.d.dtype and (
         _prev_needs_exact_merge(a.d.dtype, b.d.dtype) or _prev_needs_exact_merge(b.d.dtype, a.d.dtype)
     ):
         if a.scalar is None:
@@ -1516,11 +1516,24 @@ def _prev_needs_exact_merge(dtype: Any, initial: Any) -> bool:
     return dtype.kind in "iu" and dtype.itemsize == 8 and _np().promote_types(dtype, initial).kind == "f"
 
 
-def _prev_fill(data: Any, known: Any, initial: Any, kept: Any, compare_only: bool) -> Any:
+def _can_batch_prev_output(source: Any, initial: Any) -> bool:
+    """Batch planning must not impose a common dtype on scalar steps."""
+    if source is None:
+        return False
+    if source.kind not in "iu" or source.itemsize != 8:
+        return True
+    try:
+        value = _ingest(initial)
+        return not value.p or not _prev_needs_exact_merge(source, value.d.dtype)
+    except (TypeError, ValueError):
+        return False
+
+
+def _prev_fill(data: Any, known: Any, initial: Any, kept: Any, predicate_only: bool) -> Any:
     """Keep integer comparisons exact when initializing newly added rows."""
     if not _prev_needs_exact_merge(data.dtype, initial.dtype):
         return initial
-    if compare_only:
+    if predicate_only:
         # Even an exactly representable counter can round the next reading
         # during comparison. Box only the temporary merge, never the slot.
         return initial.astype(object)
@@ -1535,7 +1548,7 @@ def _prev_fill(data: Any, known: Any, initial: Any, kept: Any, compare_only: boo
 
 
 def _reorder_batch_slot(op: str, slot: Any, src_idx: Any, keep_mask: Any,
-                        node: Any = None, *, compare_only: bool = False) -> Any:
+                        node: Any = None, *, predicate_only: bool = False) -> Any:
     """Reorder a vectorized batch slot to match new row_ids, resetting new rows to start state."""
     np = _np()
     if slot is _START:
@@ -1564,7 +1577,7 @@ def _reorder_batch_slot(op: str, slot: Any, src_idx: Any, keep_mask: Any,
         init = _ingest(node.params.get("initial"))
         if not init.p:
             return _gather(d, 0), _gather(k, False)
-        fill = _prev_fill(d, k, init.d, src_idx[keep_mask], compare_only)
+        fill = _prev_fill(d, k, init.d, src_idx[keep_mask], predicate_only)
         return _gather(d, fill), _gather(k, init.k)
     if op == "rising":
         return _gather(slot, False)

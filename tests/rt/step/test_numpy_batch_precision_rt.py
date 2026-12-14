@@ -114,3 +114,26 @@ def test_prev_compares_float_and_integer_readings_consistently(partner, other_st
     _, out = prog.step_batch(state, 1.0, second, row_ids=["a", partner])
     assert start.known[0] and not start.data[0]
     assert out.known[0] and not out.data[0]
+
+
+def test_prev_presence_queries_do_not_require_a_representable_payload():
+    x = Behavior.sampled([0.0], [1])
+    prev = x.prev(-1)
+    prog = step_program({"set": prev.is_set(), "missing": prev.is_missing()},
+                        inputs={"x": x}, schedule="tick")
+    old = Masked(np.array([2**63 + 1, 7], dtype=np.uint64), np.array([True, False]))
+    state, _ = prog.step_batch(None, 0.0, {"x": old}, row_ids=["a", "b"])
+    _, out = prog.step_batch(state, 1.0, {"x": [1, 2, 3]}, row_ids=["b", "c", "a"])
+    np.testing.assert_array_equal(out["set"].data, [False, True, True])
+    np.testing.assert_array_equal(out["missing"].data, [True, False, False])
+    assert out["set"].known.all() and out["missing"].known.all()
+
+
+def test_prev_batch_planning_does_not_require_scalar_values_to_share_a_dtype():
+    x = Behavior.sampled([0.0], [1])
+    initial = np.datetime64("2020-01-01")
+    prog = step_program(x.prev(initial), inputs={"x": x}, schedule="tick")
+    state, first = prog.step(prog.init(), 0.0, {"x": 1})
+    _, second = prog.step(state, 1.0, {"x": 2})
+    assert first == initial
+    assert second == 1
