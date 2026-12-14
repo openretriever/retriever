@@ -309,6 +309,11 @@ class StepProgram:
         self._n_slots += len(self._first_records)
         self._needs_tensor_time = self._torch is not None and any(
             n.op in ("time", "held_time", "held_for", "accumulated_when") for n in self._nodes)
+        self._numpy_batch_ok = self._can_vectorize_numpy_batch()
+        self._batch_consts: Dict[int, _numpy._BV] = (
+            {idx: _numpy._batch_const(v) for idx, v in self._consts.items()}
+            if self._numpy_batch_ok else {}
+        )
 
     # compile --------------------------------------------------------------------------------
 
@@ -963,6 +968,49 @@ class StepProgram:
         next_step, out = self._step(previous, t, columns, None, batch_size=len(ids))
         return BatchState(next_step, ids), out
 
+    _NUMPY_BATCH_OPS = frozenset({
+        "input", "constant", "time", "on", "and", "or", "not", "is_set", "is_missing",
+        "between", "clip", "default", "all", "any", "sum", "max", "min", "mean", "norm",
+        "stack", "select", "getitem", "prev", "rising", "held_time", "held_for",
+        "accumulated_when", "latch", "hold", "captured_at", "last_when",
+        "running_max", "running_min", _FROZEN,
+    }) | frozenset(_ARITH) | frozenset(_UNARY)
+
+    def _can_vectorize_numpy_batch(self) -> bool:
+        if self._torch is not None or self._schedule_mode != "tick":
+            return False
+        for v in self._consts.values():
+            if v.d.dtype.kind == "O" or isinstance(v.raw, (list, tuple, Mapping)):
+                return False
+        for node in self._nodes:
+            op = node.op
+            if op not in self._NUMPY_BATCH_OPS:
+                return False
+            if op == "getitem":
+                key = node.params.get("key")
+                parts = key if isinstance(key, tuple) else (key,)
+                if len(node.args) != 1 or not all(
+                    isinstance(k, (int, slice, type(None), type(Ellipsis))) for k in parts
+                ):
+                    return False
+            elif op == "select":
+                da = self._nodes[node.args[1]].stream.dtype
+                db = self._nodes[node.args[2]].stream.dtype
+                if da is None or db is None or (da != db and (da.kind in "iu" or db.kind in "iu")):
+                    return False
+            elif op == "default":
+                fill = self._nodes[node.args[1]].stream
+                fill_val = fill.expr.params.get("value") if fill.expr is not None and fill.expr.op == "constant" else None
+                if fill_val is None or isinstance(fill_val, (str, bytes)):
+                    return False
+            elif op == "stack":
+                if node.stream.dtype is not None and node.stream.dtype.kind == "O":
+                    return False
+            dt = node.stream.dtype
+            if dt is not None and dt.kind == "O":
+                return False
+        return True
+
     def _step_numpy_batch(self, state: BatchState | None, t: float,
                           columns: Mapping[str, Any], row_ids: Any) -> tuple[BatchState, Any]:
         np = _np()
@@ -970,15 +1018,25 @@ class StepProgram:
             if row_ids.ndim != 1:
                 raise ValueError("step_batch: row IDs must be one-dimensional")
             row_ids = row_ids.tolist()
-        ids = _row_id_tuple(row_ids)
-        if len(set(ids)) != len(ids):
-            raise ValueError("step_batch: duplicate row ID")
+        if (self._numpy_batch_ok and state is not None
+                and isinstance(row_ids, (list, tuple))
+                and len(row_ids) == len(state.row_ids)
+                and tuple(row_ids) == state.row_ids):
+            ids = state.row_ids
+        else:
+            ids = _row_id_tuple(row_ids)
+            if len(set(ids)) != len(ids):
+                raise ValueError("step_batch: duplicate row ID")
         previous = self.init() if state is None else state.step
         t = self._step_time(previous, t)
-        positions = {} if state is None else {row: i for i, row in enumerate(state.row_ids)}
         columns = self._step_inputs(t, columns)
         if self._strict_inputs:
             self._check_input_types(t, columns, len(ids))
+        if self._numpy_batch_ok and len(ids) > 0:
+            vec_res = self._step_numpy_batch_vec(state, previous, t, columns, ids)
+            if vec_res is not None:
+                return vec_res
+        positions = {} if state is None else {row: i for i, row in enumerate(state.row_ids)}
         inputs = {}
         admitted = {}
         for name, value in columns.items():
@@ -1028,6 +1086,190 @@ class StepProgram:
         out = [_numpy._batch_output([row[i] for row in outputs], self._nodes[index].stream,
                                     strict=self._strict_inputs)
                for i, index in enumerate(self._out_index)]
+        return BatchState(StepState(t, tuple(slots)), ids), self._format_outputs(out)
+
+    def _step_numpy_batch_vec(self, state: BatchState | None, previous: StepState, t: float,
+                              columns: Mapping[str, Any], ids: tuple) -> tuple[BatchState, Any] | None:
+        np = _np()
+        batch_size = len(ids)
+        values: List[Any] = [None] * len(self._nodes)
+        for idx, bv in self._batch_consts.items():
+            values[idx] = bv
+        for name, value in columns.items():
+            idx = self._input_nodes[name]
+            if value is None:
+                stream = self._nodes[idx].stream
+                shape = (1, *(stream.shape or ()))
+                dt = stream.dtype if stream.dtype is not None else np.float64
+                values[idx] = _numpy._BV(np.zeros(shape, dtype=dt), np.zeros(shape, dtype=bool))
+                continue
+            if isinstance(value, Masked):
+                d = np.asarray(value.data)
+                k = np.broadcast_to(np.asarray(value.known, dtype=bool), d.shape)
+                if not d.ndim or len(d) != batch_size:
+                    raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
+                if d.dtype.kind == "O":
+                    if state is None:
+                        return None
+                    raise TypeError(f"step_batch: object dtype not supported in vectorized batch for {name!r}")
+                if d.dtype.kind in "fc":
+                    k = k & ~np.isnan(d)
+                values[idx] = _numpy._BV(d, k)
+                continue
+            v = np.asanyarray(value)
+            if not v.ndim or len(v) != batch_size:
+                raise ValueError(f"step_batch: input {name!r} needs a leading batch dimension of {batch_size}")
+            if v.dtype.kind == "O":
+                v = _bv.norm(value)
+                if not isinstance(v, np.ndarray) or v.dtype.kind == "O":
+                    if state is None:
+                        return None
+                    raise TypeError(f"step_batch: object dtype not supported in vectorized batch for {name!r}")
+            if isinstance(v, np.ma.MaskedArray):
+                d = np.asarray(np.ma.getdata(v))
+                k = ~np.ma.getmaskarray(v)
+                if d.dtype.kind in "fc":
+                    k = k & ~np.isnan(d)
+            else:
+                d = v
+                k = ~np.isnan(d) if d.dtype.kind in "fc" else np.ones(d.shape, dtype=bool)
+            values[idx] = _numpy._BV(d, k)
+
+        slots = list(previous.slots)
+        if state is not None and len(state.row_ids) == 0:
+            slots = [_START] * self._n_slots
+        elif state is not None and ids != state.row_ids:
+            positions = {row: i for i, row in enumerate(state.row_ids)}
+            src_list = []
+            keep_list = []
+            for row in ids:
+                pos = positions.get(row)
+                if pos is None:
+                    src_list.append(0)
+                    keep_list.append(False)
+                else:
+                    src_list.append(pos)
+                    keep_list.append(True)
+            src_idx = np.asarray(src_list, dtype=np.intp)
+            keep_mask = np.asarray(keep_list, dtype=bool)
+            for node in self._nodes:
+                if node.slot is not None and slots[node.slot] is not _START:
+                    slots[node.slot] = _numpy._reorder_batch_slot(
+                        node.op, slots[node.slot], src_idx, keep_mask, node)
+            for record in self._first_records.values():
+                if slots[record.slot] is not _START:
+                    slots[record.slot] = _numpy._reorder_batch_slot(
+                        "first_ticks", slots[record.slot], src_idx, keep_mask)
+
+        tick_bv = None
+        for node in self._nodes:
+            i = node.index
+            if values[i] is not None:
+                continue
+            op = node.op
+            args = [values[a] for a in node.args]
+            if op == "time":
+                if tick_bv is None:
+                    tick_bv = _numpy._BV(np.asarray([t], dtype=np.float64),
+                                         np.asarray([True], dtype=bool), float(t))
+                values[i] = tick_bv
+            elif node.slot is None:
+                if op in _ARITH:
+                    div = op == "truediv"
+                    values[i] = _numpy._batch_binop(
+                        _ARITH[op], args[0], args[1], divide=div, mask_zero_divisor=div)
+                elif op in _UNARY:
+                    values[i] = _numpy._batch_unop(_UNARY[op], args[0])
+                elif op == "and":
+                    values[i] = _numpy._batch_and3(args[0], args[1])
+                elif op == "or":
+                    values[i] = _numpy._batch_or3(args[0], args[1])
+                elif op == "not":
+                    values[i] = _numpy._batch_not3(args[0])
+                elif op in ("is_set", "is_missing"):
+                    values[i] = _numpy._batch_is_set(args[0], op == "is_missing")
+                elif op == "on":
+                    values[i] = args[0]
+                elif op == "between":
+                    p = node.params
+                    values[i] = _numpy._batch_between(
+                        args[0], args[1:], p["tol"], bool(p["has_lo"]), bool(p["has_hi"]))
+                elif op == "clip":
+                    p = node.params
+                    values[i] = _numpy._batch_clip(
+                        args[0], args[1:], bool(p["has_lo"]), bool(p["has_hi"]))
+                elif op == "default":
+                    x_s, fill_s = node.stream.expr.operands
+                    dt, sh = _bv.default_meta(_meta(x_s), _meta(fill_s))
+                    fv = (fill_s.expr.params.get("value")
+                          if fill_s.expr is not None and fill_s.expr.op == "constant"
+                          else fill_s.at(0.0))
+                    values[i] = _numpy._batch_default(args[0], fv, dt, sh, batch_size)
+                elif op == "select":
+                    values[i] = _numpy._batch_select(args[0], args[1], args[2])
+                elif op in ("all", "any"):
+                    values[i] = _numpy._batch_all_any(op, args[0], node.params.get("axis"))
+                elif op in ("sum", "max", "min", "mean", "norm"):
+                    values[i] = _numpy._batch_reduce_num(op, args[0], node.params.get("axis"))
+                elif op == "getitem":
+                    values[i] = _numpy._batch_getitem(args[0], node.params.get("key"))
+                elif op == "stack":
+                    p = node.params
+                    items = node.stream.expr.operands
+                    target = _bv.stack_shape(p.get("shape"))
+                    metas = tuple(_meta(v) for v in items)
+                    dt, _ = _bv.stack_meta(metas, target)
+                    shapes = {m.shape for m in metas}
+                    item_shape = next(iter(shapes)) if len(shapes) == 1 else None
+                    values[i] = _numpy._batch_stack(
+                        args, shape=target, missing=p.get("missing", "none"),
+                        dtype=dt, item_shape=item_shape, batch_size=batch_size)
+            elif op == _FROZEN:
+                values[i], slots[node.slot] = _numpy._batch_frozen_after(
+                    node, t, args[0], slots[node.slot], None, batch_size)
+            elif op == "prev":
+                values[i], slots[node.slot] = _numpy._batch_k_prev(
+                    node, args, slots[node.slot], batch_size)
+            elif op == "rising":
+                values[i], slots[node.slot] = _numpy._batch_k_rising(
+                    args, slots[node.slot], batch_size)
+            elif op in ("held_time", "held_for"):
+                values[i], slots[node.slot] = _numpy._batch_k_held(
+                    node, t, args, slots[node.slot], batch_size)
+            elif op == "accumulated_when":
+                values[i], slots[node.slot] = _numpy._batch_k_accumulated(
+                    node, t, args, slots[node.slot], batch_size)
+            elif op == "latch":
+                values[i], slots[node.slot] = _numpy._batch_k_latch(
+                    node, args, slots[node.slot], batch_size)
+            elif op == "hold":
+                values[i], slots[node.slot] = _numpy._batch_k_hold(
+                    node, args, slots[node.slot], batch_size)
+            elif op == "captured_at":
+                values[i], slots[node.slot] = _numpy._batch_k_captured(
+                    node, t, args, slots[node.slot], batch_size)
+            elif op == "last_when":
+                values[i], slots[node.slot] = _numpy._batch_k_last_when(
+                    node, args, slots[node.slot], batch_size)
+            elif op in ("running_max", "running_min"):
+                values[i], slots[node.slot] = _numpy._batch_k_running(
+                    node, args, slots[node.slot], batch_size, strict=self._strict_inputs)
+
+        for path, record in self._first_records.items():
+            dtype = self._nodes[record.node].stream.dtype
+            slots[record.slot] = _numpy._batch_record_first(
+                values[record.node], t, slots[record.slot], dtype, path, batch_size)
+
+        out = []
+        for index in self._out_index:
+            d, k = _numpy._batch_ensure_rows(values[index], batch_size)
+            if self._strict_inputs:
+                declared = self._nodes[index].stream.dtype
+                if checks_dtype(declared) and d.dtype != declared:
+                    cast = _numpy._exact_output_data(_numpy._V(d, k, True), declared)
+                    if cast is not None:
+                        d = cast
+            out.append(Masked(d, k))
         return BatchState(StepState(t, tuple(slots)), ids), self._format_outputs(out)
 
     @staticmethod
