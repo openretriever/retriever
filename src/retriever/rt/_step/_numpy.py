@@ -1120,7 +1120,7 @@ def _batch_select(cond: _BV, a: _BV, b: _BV) -> _BV:
 
 
 def _batch_axis(ndim: int, axis: Any) -> Any:
-    if axis is None:
+    if ndim <= 1 or axis is None:
         return tuple(range(1, ndim)) if ndim > 1 else ()
     if isinstance(axis, (tuple, list)):
         return tuple(a + 1 if a >= 0 else a for a in axis)
@@ -1152,7 +1152,13 @@ def _batch_reduce_num(kind: str, v: _BV, axis: Any) -> _BV:
     np = _np()
     ax = _batch_axis(v.d.ndim, axis)
     if ax == ():
-        d, k = _batch_nan_rule(v.d, v.k)
+        if kind == "norm":
+            res = np.abs(v.d) if v.d.dtype.kind in "fc" else np.abs(v.d).astype(np.float64)
+        elif kind == "mean" and v.d.dtype.kind not in "fc":
+            res = v.d.astype(np.float64)
+        else:
+            res = v.d
+        d, k = _batch_nan_rule(res, v.k)
         return _BV(d, k)
     miss_any = np.any(~v.k, axis=ax)
     size = int(np.prod([v.d.shape[a] for a in ax])) if isinstance(ax, tuple) else v.d.shape[ax]
@@ -1279,21 +1285,36 @@ def _batch_k_held(node: _Node, t: float, args: List[_BV], slot: Any, batch_size:
     return _BV(res, k), since
 
 
+def _batch_align_arrays(a: Any, b: Any) -> Tuple[Any, Any]:
+    if a.ndim < b.ndim:
+        a = a.reshape((a.shape[0],) + (1,) * (b.ndim - a.ndim) + a.shape[1:])
+    elif b.ndim < a.ndim:
+        b = b.reshape((b.shape[0],) + (1,) * (a.ndim - b.ndim) + b.shape[1:])
+    return a, b
+
+
 def _batch_k_accumulated(node: _Node, t: float, args: List[_BV], slot: Any, batch_size: int) -> Tuple[_BV, Any]:
     np = _np()
     d_in, k_in = _batch_ensure_rows(args[0], batch_size)
     vv = (d_in if d_in.dtype == bool else d_in.astype(bool)) & k_in
-    if slot is _START:
-        t_prev = np.full(batch_size, np.nan, dtype=np.float64)
-        base = np.zeros(vv.shape, dtype=np.float64)
-    else:
-        t_prev, base = slot
-    dt = np.where(np.isnan(t_prev), 0.0, t - t_prev)
-    if vv.ndim > 1:
-        dt = dt.reshape((batch_size,) + (1,) * (vv.ndim - 1))
     if len(args) > 1:
         r_d, r_k = _batch_ensure_rows(args[1], batch_size)
         rv = (r_d if r_d.dtype == bool else r_d.astype(bool)) & r_k
+        vv, rv = _batch_align_arrays(vv, rv)
+    else:
+        rv = None
+    target_shape = np.broadcast_shapes(vv.shape, rv.shape) if rv is not None else vv.shape
+    if slot is _START:
+        t_prev = np.full(batch_size, np.nan, dtype=np.float64)
+        base = np.zeros(target_shape, dtype=np.float64)
+    else:
+        t_prev, base = slot
+        if base.ndim < len(target_shape):
+            base = base.reshape((batch_size,) + (1,) * (len(target_shape) - base.ndim) + base.shape[1:])
+    dt = np.where(np.isnan(t_prev), 0.0, t - t_prev)
+    if len(target_shape) > 1:
+        dt = dt.reshape((batch_size,) + (1,) * (len(target_shape) - 1))
+    if rv is not None:
         base = np.where(rv, 0.0, base)
     acc = np.asarray(base + np.where(vv, dt, 0.0))
     d_out, k_out = _batch_fill_gate(node, acc, np.ones(acc.shape, dtype=bool), batch_size)
@@ -1305,10 +1326,21 @@ def _batch_k_latch(node: _Node, args: List[_BV], slot: Any, batch_size: int) -> 
     np = _np()
     d_in, k_in = _batch_ensure_rows(args[0], batch_size)
     vv = (d_in if d_in.dtype == bool else d_in.astype(bool)) & k_in
-    prev = np.zeros(vv.shape, dtype=bool) if slot is _START else slot
     if len(args) > 1:
         r_d, r_k = _batch_ensure_rows(args[1], batch_size)
         rv = (r_d if r_d.dtype == bool else r_d.astype(bool)) & r_k
+        vv, rv = _batch_align_arrays(vv, rv)
+        target_shape = np.broadcast_shapes(vv.shape, rv.shape)
+    else:
+        rv = None
+        target_shape = vv.shape
+    if slot is _START:
+        prev = np.zeros(target_shape, dtype=bool)
+    else:
+        prev = slot
+        if prev.ndim < len(target_shape):
+            prev = prev.reshape((batch_size,) + (1,) * (len(target_shape) - prev.ndim) + prev.shape[1:])
+    if rv is not None:
         lat = vv | (prev & ~rv)
     else:
         lat = vv | prev

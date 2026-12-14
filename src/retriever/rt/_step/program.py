@@ -1021,7 +1021,8 @@ class StepProgram:
         if (self._numpy_batch_ok and state is not None
                 and isinstance(row_ids, (list, tuple))
                 and len(row_ids) == len(state.row_ids)
-                and tuple(row_ids) == state.row_ids):
+                and (row_ids is state.row_ids
+                     or all(type(a) is type(b) and a == b for a, b in zip(row_ids, state.row_ids)))):
             ids = state.row_ids
         else:
             ids = _row_id_tuple(row_ids)

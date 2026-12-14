@@ -216,3 +216,62 @@ def test_numpy_batch_preserves_float32_with_weak_scalar_constants():
     _, out = program.step_batch(None, 0.0, {"x": np.array([1.5, 2.5], dtype=np.float32)}, row_ids=[0, 1])
     assert out.data.dtype == np.float32
     np.testing.assert_allclose(out.data, [4.0, 6.0])
+
+
+def test_numpy_batch_vector_latch_and_accumulated_when_per_lane_reset():
+    cond = Behavior.sampled([0.0], [[False, False]])
+    reset = Behavior.sampled([0.0], [False])
+    program = step_program(
+        {
+            "latch": cond.latch(reset=reset.on(cond)),
+            "accum": cond.accumulated_when(reset=reset.on(cond)),
+        },
+        inputs={"cond": cond, "reset": reset},
+        schedule="tick",
+    )
+    assert program._numpy_batch_ok
+    st, out0 = program.step_batch(
+        None, 0.0,
+        {"cond": [[True, False], [True, True]], "reset": [False, False]},
+        row_ids=[0, 1],
+    )
+    np.testing.assert_array_equal(out0["latch"].data, [[True, False], [True, True]])
+
+    st, out1 = program.step_batch(
+        st, 1.0,
+        {"cond": [[True, True], [True, False]], "reset": [False, False]},
+        row_ids=[0, 1],
+    )
+    np.testing.assert_array_equal(out1["latch"].data, [[True, True], [True, True]])
+    np.testing.assert_allclose(out1["accum"].data, [[1.0, 1.0], [1.0, 0.0]])
+
+    # Reset lane 0 only; lane 1 must keep its latched/accumulated values across all components.
+    _, out2 = program.step_batch(
+        st, 2.0,
+        {"cond": [[False, False], [False, True]], "reset": [True, False]},
+        row_ids=[0, 1],
+    )
+    np.testing.assert_array_equal(out2["latch"].data, [[False, False], [True, True]])
+    np.testing.assert_allclose(out2["accum"].data, [[0.0, 0.0], [1.0, 1.0]])
+
+
+def test_numpy_batch_scalar_norm():
+    x = Behavior.sampled([0.0], [-3.0])
+    program = step_program(x.norm(), inputs={"x": x}, schedule="tick")
+    assert program._numpy_batch_ok
+    _, out = program.step_batch(
+        None, 0.0, {"x": Masked([-3.0, 4.0], [True, False])}, row_ids=[0, 1]
+    )
+    np.testing.assert_array_equal(out.known, [True, False])
+    np.testing.assert_allclose(out.data[out.known], [3.0])
+
+
+def test_numpy_batch_rejects_bool_and_float_row_ids_matching_int_ids():
+    x = Behavior.sampled([0.0], [1.0])
+    program = step_program(x + 1.0, inputs={"x": x}, schedule="tick")
+    assert program._numpy_batch_ok
+    st, _ = program.step_batch(None, 0.0, {"x": [1.0, 2.0]}, row_ids=[0, 1])
+    with pytest.raises(TypeError, match="each row ID must be an integer or string"):
+        program.step_batch(st, 1.0, {"x": [1.0, 2.0]}, row_ids=[False, True])
+    with pytest.raises(TypeError, match="each row ID must be an integer or string"):
+        program.step_batch(st, 1.0, {"x": [1.0, 2.0]}, row_ids=[0.0, 1.0])
