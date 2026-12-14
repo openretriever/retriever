@@ -3,8 +3,10 @@ from fractions import Fraction
 
 import pytest
 
-from retriever.sim import Binding
-from retriever.sim.events import Rule, pair_events, payload_diff
+pytest.importorskip("numpy")
+
+from retriever.sim import Binding  # noqa: E402
+from retriever.sim.events import Rule, pair_events, payload_diff  # noqa: E402
 
 
 @pytest.mark.parametrize("optional", [True, False])

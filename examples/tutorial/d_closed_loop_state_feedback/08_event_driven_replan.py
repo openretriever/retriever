@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import argparse
 
-from retriever.flow import Flow, Pipeline, Rate, Trigger, io
+from retriever.flow import Flow, Latest, Pipeline, Rate, Trigger, io
 
 
 @io

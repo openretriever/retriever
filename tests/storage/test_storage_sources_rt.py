@@ -6,7 +6,7 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from retriever.flow.step_program import step_program  # noqa: E402
+from retriever.rt.step import step_program  # noqa: E402
 from retriever.flow.types import Behavior, EventStream  # noqa: E402
 from retriever.storage import Storage, sources  # noqa: E402
 

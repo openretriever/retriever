@@ -15,6 +15,7 @@ from retriever.flow.graph import PipelineGraph, PipelineNode, PipelineEdge
 from retriever.flow.io import is_flow_io, io, compose, select
 from retriever.flow.types import always, sequence
 from retriever.flow.service import handle_service, call_service
+from retriever.flow.step_flow import StepFlow, StepInput, StepOutput
 
 
 __all__ = [
@@ -66,6 +67,11 @@ __all__ = [
     # Temporal predicates
     "always",
     "sequence",
+
+    # Step flows
+    'StepFlow',
+    'StepInput',
+    'StepOutput',
 
     # Services
     'handle_service',

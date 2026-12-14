@@ -15,18 +15,8 @@ gets a status:
 The default ``eps`` is 1e-9 seconds. Set ``eps=0`` to resolve sub-nanosecond
 gaps between exact timestamps.
 
-:func:`summarize` counts the pairs of each kind. A kind is ``FAIL`` when one
-pair is not ``AGREE``; otherwise it is ``BLOCKED`` when it has 0 reference
-events (nothing was confirmed), and ``AGREE`` only when every one of its
-reference events agrees::
-
-    from retriever.sim.events import Rule, align, overall, summarize
-
-    reference = {"a": [(2.0, {"x": 1})], "b": []}
-    derived = {"a": [(2.0, {"x": 1})], "b": []}
-    pairs = align(reference, derived, {"a": Rule(tol=0.01, fields=("x",)), "b": Rule(tol=0.01)})
-    table = summarize(pairs, kinds=["a", "b"])
-    table["a"].status, table["b"].status, overall(table)   # "AGREE", "BLOCKED", "BLOCKED"
+:func:`summarize` counts the pairs of each kind by status and reports event
+totals for both sides. A requested kind with no pairs has zero counts.
 
 An event list is a sequence of ``(time, payload)`` pairs (a ``TimedBuffer``,
 an ``EventLog`` list, or a plain list), an ``EventStream``, or a sequence of
@@ -38,6 +28,7 @@ Payload fields are compared by :func:`payload_diff`, which states the rules.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
@@ -53,16 +44,13 @@ from retriever.flow.types import EventStream
 __all__ = [
     "ABSENT",
     "AGREE",
-    "BLOCKED",
     "DIFFER",
-    "FAIL",
     "MISSING_DERIVED",
     "MISSING_REFERENCE",
     "KindSummary",
     "Pair",
     "Rule",
     "align",
-    "overall",
     "pair_events",
     "payload_diff",
     "summarize",
@@ -72,8 +60,6 @@ AGREE = "AGREE"
 DIFFER = "DIFFER"
 MISSING_DERIVED = "MISSING_DERIVED"
 MISSING_REFERENCE = "MISSING_REFERENCE"
-FAIL = "FAIL"
-BLOCKED = "BLOCKED"
 ABSENT = "<absent>"  # shown for a compared payload field that one side does not have
 
 
@@ -122,7 +108,7 @@ class Pair(NamedTuple):
 
 
 class KindSummary(NamedTuple):
-    """Counts of one kind and its status (``AGREE``, ``FAIL`` or ``BLOCKED``)."""
+    """Event totals and pair status counts for one kind."""
 
     kind: str
     n_reference: int
@@ -131,8 +117,6 @@ class KindSummary(NamedTuple):
     differ: int
     missing_derived: int
     missing_reference: int
-    status: str
-    reason: str = ""
 
 
 EventList = Union[EventStream, Iterable[Any]]
@@ -231,6 +215,12 @@ _MISSING = object()   # a field that a payload does not have (shown as ABSENT)
 
 def _field(payload: Any, name: str) -> Any:
     value = payload
+    if not isinstance(value, Mapping):
+        # The binding depends on this module for timestamp validation.
+        from retriever.sim.binding import LogEvent
+
+        if isinstance(value, LogEvent):
+            value = value.payload
     for part in name.split("."):
         try:
             if isinstance(value, Mapping) and part in value:
@@ -1291,6 +1281,7 @@ def payload_diff(reference: Any, derived: Any, fields: Sequence[str], tol: float
     """The compared fields that differ: ``{field: [reference value, derived value]}``.
 
     A field one side does not have shows as :data:`ABSENT` and always differs.
+    In a merged event entry, field paths start at the entry's payload.
     Two values are compared by kind, and values of two kinds never agree:
 
     - Bools (Python or numpy) equal only the same bool, never a number.
@@ -1367,6 +1358,8 @@ def _payload_same(a: Any, b: Any, tol: _Tol) -> bool:
 def pair_events(reference: EventList, derived: EventList, rule: Rule = Rule(), kind: str = "") -> list[Pair]:
     """Pair events in timestamp order. Fraction and extended-precision timestamps keep exact seconds in the pair and its delta."""
     ref, der = _events(reference), _events(derived)
+    latency = _finite_float(rule.latency, "Rule.latency")
+    window = _finite_float(rule.tol, "Rule.tol") + _finite_float(rule.eps, "Rule.eps")
     pairs = []
     for k in range(max(len(ref), len(der))):
         if k >= len(der):
@@ -1383,7 +1376,7 @@ def pair_events(reference: EventList, derived: EventList, rule: Rule = Rule(), k
             on_time = abs(dt - _exact_seconds(rule.latency)) <= _exact_seconds(rule.tol) + _exact_seconds(rule.eps)
         else:
             dt = dtime - rt
-            on_time = abs(dt - rule.latency) <= rule.tol + rule.eps
+            on_time = abs(dt - latency) <= window
         diff = payload_diff(rp, dp, rule.fields, rule.field_tol)
         pairs.append(Pair(kind, k, rt, dtime, dt, AGREE if on_time and not diff else DIFFER, diff, rp, dp))
     return pairs
@@ -1405,46 +1398,26 @@ def align(reference: Mapping[str, EventList], derived: Mapping[str, EventList],
     return out
 
 
-def summarize(pairs: Iterable[Pair], kinds: Optional[Iterable[str]] = None,
-              blocked: Optional[Mapping[str, str]] = None) -> dict[str, KindSummary]:
-    """Count the pairs of each kind and give its status.
+def summarize(pairs: Iterable[Pair], kinds: Optional[Iterable[str]] = None) -> dict[str, KindSummary]:
+    """Count reference events, derived events, and pair statuses by kind.
 
-    ``kinds`` lists kinds to report first (default: none); a listed kind
-    without pairs has 0 events on both sides and is ``BLOCKED``. Every kind
-    of ``pairs`` is reported too, listed or not, so no pair is dropped.
-    ``blocked`` maps a kind to a reason it cannot be judged (for example, the
-    reference was not recorded); such a kind is ``BLOCKED`` whatever its pairs.
+    Listed ``kinds`` come first, with zero counts if they have no pairs.
+    Any additional kinds follow in order of first occurrence.
     """
-    pairs = list(pairs)
-    names = list(dict.fromkeys(list(kinds or []) + [p.kind for p in pairs]))
-    blocked = dict(blocked or {})
-    for kind in blocked:
-        if kind not in names:
-            names.append(kind)
-    out = {}
-    for kind in names:
-        mine = [p for p in pairs if p.kind == kind]
-        count = {s: sum(p.status == s for p in mine) for s in (AGREE, DIFFER, MISSING_DERIVED, MISSING_REFERENCE)}
-        n_ref = sum(p.reference_t is not None for p in mine)
-        n_der = sum(p.derived_t is not None for p in mine)
-        if kind in blocked:
-            status, reason = BLOCKED, blocked[kind]
-        elif count[DIFFER] or count[MISSING_DERIVED] or count[MISSING_REFERENCE]:
-            status, reason = FAIL, ""
-        elif n_ref == 0:
-            status, reason = BLOCKED, "0 reference events"
-        else:
-            status, reason = AGREE, ""
-        out[kind] = KindSummary(kind, n_ref, n_der, count[AGREE], count[DIFFER], count[MISSING_DERIVED],
-                                count[MISSING_REFERENCE], status, reason)
-    return out
+    by_kind: dict[str, list[Pair]] = {kind: [] for kind in kinds or ()}
+    for pair in pairs:
+        by_kind.setdefault(pair.kind, []).append(pair)
 
-
-def overall(summaries: Mapping[str, KindSummary]) -> str:
-    """``FAIL`` if one kind fails; else ``BLOCKED`` if one kind is blocked or there is none; else ``AGREE``."""
-    statuses = [s.status for s in summaries.values()]
-    if FAIL in statuses:
-        return FAIL
-    if not statuses or BLOCKED in statuses:
-        return BLOCKED
-    return AGREE
+    summaries = {}
+    for kind, matches in by_kind.items():
+        counts = Counter(pair.status for pair in matches)
+        summaries[kind] = KindSummary(
+            kind,
+            sum(pair.reference_t is not None for pair in matches),
+            sum(pair.derived_t is not None for pair in matches),
+            counts[AGREE],
+            counts[DIFFER],
+            counts[MISSING_DERIVED],
+            counts[MISSING_REFERENCE],
+        )
+    return summaries

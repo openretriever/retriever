@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import json
 import math
 import os
@@ -14,7 +15,7 @@ import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, Iterable, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
 from retriever._internal.optional import arrow_module, np_module, np_or_none
 from retriever._internal.sample_values import merge_initial, out, sampled_meta, uniform_meta
@@ -326,7 +327,7 @@ class Column:
 
     @property
     def encoding(self) -> Optional[str]:
-        """``"json"`` for a column of JSON texts (field metadata ``retriever.encoding``), else ``None``."""
+        """``"json"`` for JSON texts, ``"string_list"`` for lists of strings, else ``None``."""
         return None if self._key else self._storage._encoding(self.name)
 
     def __len__(self) -> int:
@@ -363,7 +364,7 @@ class Column:
         return self._encode_arrow()[0]
 
     def _encode_arrow(self) -> Any:
-        # Row views retain their parent schema even when the visible cells are all text.
+        # Row views retain fixed object shapes and encodings from their parent.
         fixed_object = self.shape is not None and self.dtype == np_module().dtype(object)
         return _arrow.numpy_to_column(self.numpy(), encoding=self.encoding, allow_string_tensor=fixed_object)
 
@@ -470,6 +471,7 @@ class Storage:
         # (weak values: an entry lives while a view or a Behavior holds it).
         self._times_cache: Any = weakref.WeakValueDictionary()
         self._encodings: Dict[str, Optional[str]] = {}
+        self._inferred_encodings: Dict[str, Optional[str]] = {}
         self._fieldmeta: Dict[str, Dict[str, str]] = {}
         self._buffer: Any = None
         self._writeable = False  # only a numpy-backend copy() owns writeable arrays
@@ -542,6 +544,55 @@ class Storage:
         meta[time] = ColumnMeta(np.dtype(float) if np is not None else None, (), False)
         store = cls(backend="python", base=base, meta=meta, time=time, length=len(t), metadata=metadata)
         return store if chosen == "python" else store._convert(chosen)
+
+    @classmethod
+    def from_records(cls, records: Iterable[Mapping[str, Any]], *, time: str = "time_s", sep: str = ".",
+                     metadata: Optional[Mapping[str, str]] = None, backend: Optional[str] = None) -> "Storage":
+        """Build columns from row mappings and delegate conversion to :meth:`from_pylists`.
+
+        Each row must be a mapping with string keys and a non-None value
+        for the top-level ``time`` key. Nested mappings flatten with ``sep``.
+        Lists stay as values. An empty mapping adds no column, and its
+        row is masked in any columns under that key. Data columns follow
+        first appearance, and missing keys contribute ``None``. Distinct paths
+        that produce the same column name raise ``ValueError``.
+        """
+        def leaves(row: Mapping[str, Any], index: int,
+                   prefix: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Any]]:
+            for key, value in row.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"Storage.from_records: record {index} must have string keys")
+                if not prefix and key == time:
+                    continue
+                path = (*prefix, key)
+                if isinstance(value, Mapping):
+                    yield from leaves(value, index, path)
+                else:
+                    yield path, value
+
+        times = []
+        columns: dict[str, list[Any]] = {}
+        paths = {time: (time,)}
+        for i, row in enumerate(records):
+            if not isinstance(row, Mapping):
+                raise ValueError(f"Storage.from_records: record {i} must be a mapping")
+            timestamp = row[time] if time in row else None
+            if timestamp is None:
+                raise ValueError(f"Storage.from_records: record {i} requires a non-None value for time key {time!r}")
+            times.append(timestamp)
+            for column in columns.values():
+                column.append(None)
+            for path, value in leaves(row, i):
+                name = sep.join(path)
+                if paths.setdefault(name, path) != path:
+                    raise ValueError(f"Storage.from_records: column name collision for {name!r}")
+                if name in columns:
+                    columns[name][-1] = value
+                else:
+                    columns[name] = [None] * i + [value]
+        if not times:
+            raise ValueError("Storage.from_records: expected at least one record")
+        return cls.from_pylists(times, columns, time=time, metadata=metadata, backend=backend)
 
     @classmethod
     def from_arrow(cls, table: Any, *, time: Optional[str] = None, backend: Optional[str] = None,
@@ -749,6 +800,8 @@ class Storage:
         view._stop = self._stop if stop is None else stop
         view._names = self._names if names is None else names
         view._cache = {}  # _times_cache stays shared with the parent
+        if start is not None or stop is not None:
+            view._inferred_encodings = {}
         return view
 
     @property
@@ -864,12 +917,22 @@ class Storage:
             elif self.backend == "numpy":
                 values = self._numpy(name)
                 assert np is not None  # set above for every backend but "python"
-                base[name] = np.ma.copy(values) if np.ma.isMaskedArray(values) else np.array(values, copy=True)
+                if values.dtype == object:
+                    if np.ma.isMaskedArray(values):
+                        base[name] = np.ma.array(
+                            copy.deepcopy(np.ma.getdata(values)),
+                            mask=np.array(np.ma.getmaskarray(values), copy=True),
+                        )
+                    else:
+                        base[name] = copy.deepcopy(values)
+                else:
+                    base[name] = np.ma.copy(values) if np.ma.isMaskedArray(values) else np.array(values, copy=True)
             else:
-                base[name] = list(self._base[name][self._start:self._stop])
+                base[name] = copy.deepcopy(self._base[name][self._start:self._stop])
         out = Storage(backend=self.backend, base=base, meta=self._view_meta(), time=self._time,
                       length=self.num_rows, metadata=self.metadata, check=False)
-        out._encodings = {n: self._encodings.get(n) for n in self._names}
+        out._encodings = {n: self._encodings[n] for n in self._names if n in self._encodings}
+        out._inferred_encodings = {}
         out._fieldmeta = {n: self._fieldmeta[n] for n in self._names if n in self._fieldmeta}
         out._writeable = self.backend == "numpy"
         return out
@@ -889,7 +952,7 @@ class Storage:
         """This view on another backend; column metadata, encodings and field metadata carry over."""
         if backend == self.backend:
             return self
-        encodings = {n: self._encodings.get(n) for n in self._names}
+        encodings = {n: self._encodings[n] for n in self._names if n in self._encodings}
         if backend == "python":
             base = {n: self.column(n).tolist() for n in self._names}
         elif backend == "numpy":
@@ -902,11 +965,23 @@ class Storage:
         out = Storage(backend=backend, base=base, meta=self._view_meta(), time=self._time,
                       length=self.num_rows, metadata=self.metadata, keepalive=self._keepalive, check=False)
         out._encodings = encodings
+        out._inferred_encodings = {}
         out._fieldmeta = {n: self._fieldmeta[n] for n in self._names if n in self._fieldmeta}
         return out
 
     def _encoding(self, name: str) -> Optional[str]:
-        return self._encodings.get(name)
+        if name in self._encodings:
+            return self._encodings[name]
+        if self.backend != "arrow":
+            meta = self._meta[name]
+            if (meta.dtype is None or meta.dtype == object) and not (meta.shape and meta.dtype == object):
+                if not self._writeable and name in self._inferred_encodings:
+                    return self._inferred_encodings[name]
+                inferred = _arrow.infer_object_encoding(self._base[name][self._start:self._stop])
+                if not self._writeable:
+                    self._inferred_encodings[name] = inferred
+                return inferred
+        return None
 
     def _arrow_slice(self, name: str) -> Any:
         arr = self._base[name]

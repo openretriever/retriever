@@ -8,12 +8,18 @@ backend or step in-process for debugging and recording.
 from __future__ import annotations
 
 import logging
+import warnings
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Type, Union
 
 from retriever.flow.builder import PipelineBuilder
 from retriever.flow.temporal import TemporalFlow
+
+if TYPE_CHECKING:
+    from retriever.config import RecordConfig
+    from retriever.recording import CompositeRecordingSink
+    from retriever.rt.stepper import StepResult
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +42,9 @@ class Pipeline:
         self._name = name
         self._context_token = None
         self._stepper = None
+        self._step_recording: tuple[RecordConfig, CompositeRecordingSink] | None = None
+        self._recording_sinks: set[CompositeRecordingSink] = set()
+        self._recorded_steps = 0
         self._default_on_lag = on_lag
 
         # Control support (opt-in)
@@ -175,7 +184,12 @@ class Pipeline:
         return self._builder.get_name()
 
     def get_graph(self):
-        """Get the underlying PipelineGraph (physical structure). Alias for graph()."""
+        """Get the underlying PipelineGraph (physical structure). Deprecated alias for graph()."""
+        warnings.warn(
+            "Pipeline.get_graph() is deprecated; use Pipeline.graph() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self._builder.graph
 
     def graph(self):
@@ -202,7 +216,7 @@ class Pipeline:
             sync: Sync adapter(s). Can be:
                   - Single adapter: applied to all edges (e.g., `Latest()`)
                   - Dict[str, Adapter]: per-port adapters (e.g., `{"a": Hold(), "b": Latest()}`)
-                  If None, falls back to `retriever.init(default_sync=...)`.
+                  If None, falls back to `retriever.config.init(default_sync=...)`.
                   Shared examples should prefer explicit `sync=` on every edge.
             edge_config: Optional per-port queue/adapter overrides.
             qsize: Queue size for buffering.
@@ -220,7 +234,7 @@ class Pipeline:
             if sync is None:
                 raise FlowError(
                     ErrCode.FLOW_CONNECTION_INVALID,
-                    "sync= is required. Set a shared default with retriever.init(default_sync=...) "
+                    "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
                     "or pass sync= to each connect() call.",
                     src=src.flow.__class__.__name__,
                     dst=dst.flow.__class__.__name__,
@@ -250,6 +264,8 @@ class Pipeline:
         """
         if other is self:
             return self
+        self._check_flow_edit()
+        other._check_flow_edit()
 
         for conn in other.get_connections():
             src = other.get_handle_for_node(conn.src_node_id)
@@ -287,6 +303,7 @@ class Pipeline:
 
         if old is new:
             return self
+        self._check_flow_edit()
         if new.pipeline is not None and new.pipeline is not self:
             raise FlowError(
                 ErrCode.FLOW_CONNECTION_INVALID,
@@ -341,26 +358,149 @@ class Pipeline:
         ir = self._build_ir()
         return ir.compile(policy=policy, **kwargs)
 
-    def step(self, *, now: Optional[float] = None, dt: Optional[float] = None):
+    def step(self, *, now: Optional[float] = None, dt: Optional[float] = None,
+             honor_rates: bool = False, record: str | Path | RecordConfig | None = None) -> StepResult:
         """
-        Execute one discrete debugging step in-process.
+        Execute one discrete step in-process for interactive debugging or unit tests.
 
-        This is intended for interactive debugging and unit tests.
+        By default a manual step runs every periodic flow once per call, whatever its rate.
         For full execution on backends, use `run(...)`.
 
         Args:
-            now: Optional wall-clock timestamp to associate with this step.
+            now: Logical time for this step when supplied. Recording also treats it as logical time.
             dt: Optional logical time delta (seconds) to advance an internal clock.
+            honor_rates: A manual step that crosses one or more ticks of a periodic
+                flow runs that flow once at the supplied time. Use `run_logical()`
+                to execute every tick.
+            record: Start recording to a path or RecordConfig. Later calls continue
+                the recording until `close_stepper()` saves it.
 
         Returns:
             `StepResult` (see `retriever.rt.stepper.StepResult`)
         """
+        stepper = self._get_stepper()
+
+        if record is not None:
+            self._open_step_recording(record, now=now, dt=dt)
+        elif self._step_recording is not None:
+            self._step_recording[1]._check_step_clock(self._supports_wall_clock_recording, now=now, dt=dt)
+        if honor_rates:
+            result = stepper.step(now=now, dt=dt, honor_rates=True)
+        else:
+            result = stepper.step(now=now, dt=dt)
+        if self._step_recording is not None:
+            self._step_recording[1].write_step(result, self._recorded_steps)
+            self._recorded_steps += 1
+        return result
+
+    def _get_stepper(self):
         from retriever.rt.stepper import PipelineStepper
 
         if self._stepper is None:
             self._stepper = PipelineStepper(self)
+        return self._stepper
 
-        return self._stepper.step(now=now, dt=dt)
+    def _supports_wall_clock_recording(self) -> bool:
+        return self._get_stepper()._supports_wall_clock_recording
+
+    def _check_flow_edit(self) -> None:
+        if self._recording_sinks:
+            raise ValueError("Pipeline: cannot change flows while recording; close the recording first")
+
+    def _open_recording_sink(self, sink: CompositeRecordingSink) -> None:
+        sink.open()
+        self._recording_sinks.add(sink)
+
+    def _close_recording_sink(self, sink: CompositeRecordingSink, *, discard: bool = False) -> None:
+        if discard:
+            try:
+                sink._discard()
+            finally:
+                self._recording_sinks.discard(sink)
+        else:
+            sink.close()
+            self._recording_sinks.discard(sink)
+
+    def _open_step_recording(
+        self, record: str | Path | RecordConfig, *, now: float | None = None, dt: float | None = None
+    ) -> bool:
+        from retriever.config import RecordConfig
+        from retriever.recording import build_recording_sink
+
+        config = record if isinstance(record, RecordConfig) else RecordConfig(path=record)
+        if self._step_recording is not None:
+            if config != self._step_recording[0]:
+                raise ValueError("Pipeline: close_stepper() before changing the recording configuration")
+            self._step_recording[1]._check_step_clock(self._supports_wall_clock_recording, now=now, dt=dt)
+            return False
+        sink = build_recording_sink(config, app_id=self._name)
+        sink._check_step_clock(self._supports_wall_clock_recording, now=now, dt=dt)
+        self._open_recording_sink(sink)
+        self._step_recording = (config, sink)
+        self._recorded_steps = 0
+        return True
+
+    def _close_step_recording(self) -> None:
+        if self._step_recording is not None:
+            _, sink = self._step_recording
+            self._close_recording_sink(sink)
+            self._step_recording = None
+
+    def run_logical(self, until: float, *, start: float = 0.0,
+                    stop: Callable[[StepResult], bool] | None = None,
+                    record: str | Path | RecordConfig | None = None) -> list[StepResult]:
+        """
+        Run the pipeline in deterministic logical time over [start, until).
+
+        Steps at every tick of the pipeline's covering clock (the union of its Rate
+        clocks, nested groups included). Rate flows follow their clock grids,
+        Trigger flows run on new arrivals, and flows run in dependency order.
+        Composite wrappers advance their nested pipelines on every covering tick.
+        The inner clocks determine when those flows run, so a 10 Hz flow inside
+        a wrapper declared at 2 Hz still runs at 10 Hz. For the same inputs and
+        initial state the returned trace is the same on every call.
+
+        Only the periodic ticks of the covering clock are stepped: an input injected
+        between ticks (for example at 0.35 with ticks at 0.3 and 0.4) is read, and
+        wakes Trigger/Hybrid flows, at the next tick. The run starts a fresh rate
+        cursor at `start`, so earlier manual `step()` calls do not suppress its first
+        ticks; Flow state and buffered inputs are kept (call `reset()` for a fresh
+        run). The diagnostic trace retains every step snapshot in memory, so memory
+        use grows with the number of covering ticks. Use recording to capture inputs
+        for replay.
+
+        If `stop(result)` is true, include that tick and end the run. Give
+        `record` a path or RecordConfig to save a recording of the run.
+
+        Returns:
+            List of `StepResult`, one per covering tick up to and including
+            the tick where `stop(result)` is true.
+        """
+        import math
+
+        from retriever.ir.clock_algebra import covering_clock
+        from retriever.rt.stepper import PipelineStepper
+
+        if not (math.isfinite(start) and math.isfinite(until)):
+            raise ValueError("run_logical requires finite bounds")
+        cover = covering_clock(self._build_ir())
+        if not cover.rates_hz:
+            raise ValueError("run_logical needs at least one Rate clock in the pipeline")
+        if self._stepper is None:
+            self._stepper = PipelineStepper(self)
+        self._stepper.restart_rate_cursor()
+        started_recording = record is not None and self._open_step_recording(record, now=start)
+        results = []
+        try:
+            for t in cover.ticks(start, until):
+                result = self.step(now=t, honor_rates=True)
+                results.append(result)
+                if stop is not None and stop(result):
+                    break
+        finally:
+            if started_recording:
+                self._close_step_recording()
+        return results
 
     def inject_input(
         self,
@@ -427,15 +567,20 @@ class Pipeline:
 
     def close_stepper(self) -> None:
         """
-        Finalize all flows created for in-process stepping and drop the stepper.
+        Save any step recording, finalize in-process flows, and drop the stepper.
 
         Use this when your pipeline uses hardware resources (camera, sockets, etc.)
         and you want to ensure `Flow.finalize()` is invoked.
         """
-        if self._stepper is None:
-            return
-        self._stepper.close()
-        self._stepper = None
+        try:
+            self._close_step_recording()
+            for sink in tuple(self._recording_sinks):
+                if sink._closing:
+                    self._close_recording_sink(sink)
+        finally:
+            if self._stepper is not None:
+                self._stepper.close()
+                self._stepper = None
 
     # ==================================================================================
     # Control System
@@ -517,6 +662,7 @@ class Pipeline:
         The format is auto-detected from the file extension:
         - `.mcap`: Records ALL pipeline outputs (session recording, replayable).
         - `.rrd`: Records ALL pipeline outputs as a native Rerun recording (inspectable and replayable).
+        - `.recorded-run`: Records tick-aligned step inputs, controller outputs, and simulator effects.
         - `.pkl.gz`: Records ONLY the specified handle (stream recording).
 
         Usage:
@@ -567,7 +713,7 @@ class Pipeline:
             path = Path(arg1)  # type: ignore
 
         path = Path(path)
-        session_format = detect_recording_format(path)
+        session_format = record_cfg.format if record_cfg is not None else detect_recording_format(path)
         use_session_recording = session_format is not None
 
         if not use_session_recording and handle is None:
@@ -589,13 +735,17 @@ class Pipeline:
         if use_session_recording:
             record_cfg = record_cfg or RecordConfig(path=path)
             recording_sink = build_recording_sink(record_cfg, app_id=self._name)
-            recording_sink.open()
+            if steps > 0:
+                recording_sink._check_step_clock(self._supports_wall_clock_recording, dt=dt)
+            self._open_recording_sink(recording_sink)
 
         # Run steps and record
         # For legacy pickle recording, we need the recorder wrapper around the specific handle
         rec = self._create_recorder(handle, name=name) if not use_session_recording else None
         try:
             for i in range(steps):
+                if i and recording_sink:
+                    recording_sink._check_step_clock(self._supports_wall_clock_recording, dt=dt)
                 result = self.step(dt=dt)
 
                 if recording_sink:
@@ -615,7 +765,7 @@ class Pipeline:
                     rec.buffer.append((result.now, out))
         finally:
             if recording_sink:
-                recording_sink.close()
+                self._close_recording_sink(recording_sink)
 
             if rec:
                 rec.save(path)
@@ -627,7 +777,12 @@ class Pipeline:
 
     # Alias for backwards compatibility
     def record_to(self, *args, stream_rerun: bool = False, **kwargs):
-        """Alias for record(). Use record() instead."""
+        """Deprecated alias for record(). Use record() instead."""
+        warnings.warn(
+            "Pipeline.record_to() is deprecated; use Pipeline.record() or Pipeline.run(record=...) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self.record(*args, visualize=stream_rerun, **kwargs)
 
     def view(self, path: str | Path) -> None:
@@ -720,17 +875,13 @@ class Pipeline:
         """
         Configure multiple inputs to replay from one recording artifact.
 
-        Use the explicit `path=...` call style in new code for readability, but the
-        positional `path` argument remains supported for backwards compatibility.
-
-        Args:
-            path: Path to the recording (.mcap or .rrd)
-            inputs: List of source handles to replace with recorded data
-            timestamped: Honor recorded times as in `replay(timestamped=True)`
-
-        Example:
-            pipe.replay_from("session.rrd", inputs=[camera, lidar])
+        Deprecated: prefer calling `Pipeline.replay(...)` per input handle.
         """
+        warnings.warn(
+            "Pipeline.replay_from() is deprecated; use Pipeline.replay() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         for handle in inputs:
             if timestamped:
                 self.replay(handle, path=path, timestamped=True)
@@ -760,7 +911,7 @@ class Pipeline:
 
         Args:
             backend: Backend name ("multiprocessing", "dora", "in-process").
-                     Defaults to the global `retriever.init(backend=...)` value
+                     Defaults to the global `retriever.config.init(backend=...)` value
                      when set, otherwise "multiprocessing".
             duration: Optional duration in seconds (None = run indefinitely).
             blocking: If True, wait for completion.
@@ -798,7 +949,7 @@ class Pipeline:
         # hierarchy: arg > global
         record_cfg = None
         if record is not None:
-             if isinstance(record, str):
+             if isinstance(record, (str, Path)):
                  record_cfg = RecordConfig(path=record)
              else:
                  record_cfg = record
@@ -1001,7 +1152,7 @@ def connect(
         if sync is None:
             raise FlowError(
                 ErrCode.FLOW_CONNECTION_INVALID,
-                "sync= is required. Set a shared default with retriever.init(default_sync=...) "
+                "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
                 "or pass sync= to each connect() call.",
                 src=src.flow.__class__.__name__,
                 dst=dst.flow.__class__.__name__,

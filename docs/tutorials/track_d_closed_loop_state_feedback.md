@@ -26,6 +26,7 @@ Focus: stateful control patterns, feedback loops, authority transitions, and int
     | Belief updater | `pixi run demo-belief-updater` |
     | Stateful replanning | `pixi run demo-stateful-replanning` |
     | Advanced time patterns | `pixi run demo-advanced-time-patterns` |
+    | Simulator rules in a live loop | `pixi run demo-simulator-live-loop` |
 
 ## What To Observe
 

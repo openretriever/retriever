@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from retriever import Behavior
-from retriever.flow.step_program import step_program
+from retriever.rt.step import step_program
 
 
 @pytest.mark.parametrize("name", ["sampled0", "sampled1"])

@@ -9,7 +9,7 @@ This module holds the parts of ``Behavior`` and ``EventStream`` that act on plai
 - three-valued ``and`` / ``or`` / ``not`` and the reductions,
 - sampling-schedule helpers (timestamp views, fixed schedules),
 - ``TimeFold``, the incremental left fold over a time-sorted sequence that
-  backs ``EventStream.fold_timed`` and ``Behavior.scan``,
+  backs ``EventStream.fold``, ``EventStream.fold_timed`` and ``Behavior.scan``,
 - static ``dtype`` / ``shape`` metadata rules (computed without sampling).
 
 numpy is imported lazily, on first use, so importing ``retriever`` does not
@@ -419,6 +419,24 @@ def not3(a: Any) -> Any:
     return pack(~va & ka, ka)
 
 
+def select_value(control: Any, a: Any, b: Any) -> Any:
+    """Select branch values wherever the control is known."""
+    choose_a, known = truth(control)
+    if choose_a.ndim == 0:
+        return norm(a if choose_a else b) if known else None
+
+    np = np_module()
+    a, b = norm(a), norm(b)
+    # A wholly missing branch contributes a mask without changing the other dtype.
+    ad = np.ma.getdata(a if a is not None else b)
+    bd = np.ma.getdata(b if b is not None else a)
+    am = True if a is None else np.ma.getmaskarray(a)
+    bm = True if b is None else np.ma.getmaskarray(b)
+    data = np.where(choose_a, ad, bd)
+    mask = ~known | np.where(choose_a, am, bm)
+    return np.ma.array(data, mask=mask) if mask.any() else data
+
+
 def known_true(a: Any) -> Any:
     """True where the value is known, missing where it is missing."""
     np = np_module()
@@ -756,15 +774,22 @@ def _stack(
 
 
 def is_basic_index(key: Any) -> bool:
-    """True for a tuple key made only of ints, slices and ``Ellipsis``."""
+    """True for a tuple of independent NumPy indices."""
     np = np_module()
-    if not isinstance(key, tuple) or not key:
+    if not isinstance(key, tuple):
         return False
     for k in key:
-        if k is Ellipsis or isinstance(k, slice):
+        if k is None or k is Ellipsis or isinstance(k, slice):
             continue
         if isinstance(k, (int, np.integer)) and not isinstance(k, (bool, np.bool_)):
             continue
+        if isinstance(k, (list, tuple, np.ndarray)) and not np.ma.is_masked(k):
+            try:
+                array = np.asarray(k)
+            except (TypeError, ValueError):
+                return False
+            if array.dtype.kind in "iu" or (not array.size and isinstance(k, (list, tuple))):
+                continue
         return False
     return True
 
@@ -772,9 +797,10 @@ def is_basic_index(key: Any) -> bool:
 def index(value: Any, key: Any, key_is_dynamic: bool) -> Any:
     """``value[key]``; a boolean array key selects elements (a mask).
 
-    A tuple key of ints, slices and ``Ellipsis`` (``b[:, 0:3]``,
-    ``b[..., 2]``) is passed to numpy indexing as it is. A missing value, a
-    missing key, or a mask with any missing element gives a missing result.
+    NumPy handles the empty tuple and tuple keys containing integers, slices,
+    ``Ellipsis``, ``None`` (a new axis), or integer arrays or sequences.
+    A missing value, a missing key, or a mask with any missing element
+    gives a missing result.
     """
     np = np_module()
     if isinstance(value, (list, tuple)) and isinstance(key, (int, slice)) and not isinstance(key, bool):
@@ -996,6 +1022,23 @@ class EventTimes:
 
     def __repr__(self) -> str:
         return f"EventTimes({self.stream!r})"
+
+
+FOLD_REDUCER_NAMES = "operator.add, max, min, numpy.add, numpy.maximum, numpy.minimum"
+
+
+def fold_reducer(fn: Any) -> Optional[str]:
+    """Find a Torch lowering for a binary fold callback by identity."""
+    for reducer, name in ((operator.add, "add"), (max, "max"), (min, "min")):
+        if fn is reducer:
+            return name
+    if type(fn).__name__ != "ufunc":
+        return None
+    np = np_module()
+    for name in ("add", "maximum", "minimum"):
+        if fn is getattr(np, name):
+            return "numpy_" + name
+    return None
 
 
 class FixedTimes:
@@ -1571,6 +1614,12 @@ def pointwise_meta(op: str, metas: Sequence[Meta], params: Mapping[str, Any]) ->
         return dtype, broadcast_shape(*(m.shape for m in metas))
     if op in _BOOL_RESULT:
         return np.dtype(bool), logic_shape(op, [m.shape for m in metas])
+    if op == "select":
+        control, a, b = metas
+        dtype = a.dtype if a.dtype == b.dtype else None
+        if control.shape == ():
+            return dtype, a.shape if a.shape == b.shape else None
+        return dtype, broadcast_shape(control.shape, a.shape, b.shape)
     if op in ("is_set", "is_missing"):
         # A wholly missing value gives a scalar (False / True) whatever its shape.
         return np.dtype(bool), (() if metas[0].shape == () else None)

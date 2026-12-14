@@ -1,4 +1,4 @@
-"""Per-step evaluation (``retriever.step_program``) against offline ``Behavior.at(t)``.
+"""Per-step evaluation (``retriever.rt.step``) against offline ``Behavior.at(t)``.
 
 The parity tests build many expressions over random irregular traces with missing values (masked
 elements, NaN, wholly missing rows), repeated times and resets, step them, and compare every
@@ -17,9 +17,11 @@ import pytest
 
 import retriever as rt
 from retriever import Behavior
-from retriever.flow import step_program as sp_mod
 from retriever.flow._behavior_values import norm
-from retriever.flow.step_program import Masked, StepCompileError, StepFlow, StepInput, step_program
+from retriever.flow import StepFlow, StepInput
+from retriever.rt._step import _numpy
+from retriever.rt.step import Masked, StepCompileError, step_program
+
 
 
 # ---------------------------------------------------------------------------
@@ -47,6 +49,40 @@ def same(a, b):
     if not np.array_equal(ma, mb):
         return False
     return bool(np.array_equal(np.asarray(MA.getdata(a))[~ma], np.asarray(MA.getdata(b))[~mb]))
+
+
+@pytest.mark.parametrize("schedule", ["own", "tick"])
+def test_select_compiles_string_phases_and_preserves_missing_control(schedule):
+    times = [0.0, 1.0, 2.0]
+    grant = Behavior.sampled(times, [False, True, None])
+    reach = Behavior.sampled(times, [None, "reach", "reach"])
+    wait = Behavior.sampled(times, ["wait", None, "wait"])
+    phase = Behavior.select(grant, reach, wait)
+    program = step_program({"phase": phase}, schedule=schedule)
+    expected = ["wait", "reach", None]
+    assert phase.expr.op == "select"
+    assert any(node.path == "phase" and node.op == "select" for node in program._nodes)
+    assert not program.host_nodes
+    assert [phase.at(t) for t in times] == expected
+    assert [out["phase"] for out in program.replay(times)[1]] == expected
+
+
+@pytest.mark.parametrize("dtype", ["U8", object])
+def test_select_broadcasts_array_values_and_masks_only_the_chosen_branch(dtype):
+    control = Behavior.constant(MA.array([[True], [False], [True]], mask=[[0], [0], [1]]))
+    a = Behavior.constant(MA.array(["reach", "missing"], mask=[0, 1], dtype=dtype))
+    b = Behavior.constant(np.array(["wait", "hold"], dtype=dtype))
+    phase = Behavior.select(control, a, b)
+    actual = phase.at(0.0)
+    assert actual.tolist() == [["reach", None], ["wait", "hold"], [None, None]]
+    assert actual.dtype == np.dtype(dtype)
+    if dtype is object:  # String arrays do not advertise static shape metadata.
+        assert phase.shape == (3, 2)
+    assert same(step_program(phase, inputs={"control": control}).replay([0.0])[1][0], actual)
+
+    missing = Behavior.select(control, Behavior.constant(None), b)
+    assert missing.at(0.0).tolist() == [[None, None], ["wait", "hold"], [None, None]]
+    assert same(step_program(missing, inputs={"control": control}).replay([0.0])[1][0], missing.at(0.0))
 
 
 def parity(outputs, times, *, program_outputs=None, schedule="own"):
@@ -205,12 +241,12 @@ def test_negative_control_a_changed_hold_is_detected():
 def test_negative_control_a_broken_kernel_is_detected(monkeypatch):
     times, slow, src = trace(4)
     g, r = src["g"], src["r"]
-    original = sp_mod._FOLD_KERNELS["latch"]
+    original = _numpy._FOLD_KERNELS["latch"]
 
     def no_reset(node, t, args, slot, fire):
         return original(node, t, args[:1], slot, fire)
 
-    monkeypatch.setitem(sp_mod._FOLD_KERNELS, "latch", no_reset)
+    monkeypatch.setitem(_numpy._FOLD_KERNELS, "latch", no_reset)
     mismatches, _, _, _ = parity({"lat": g.latch(r)}, times)
     assert mismatches.get("lat", 0) > 0
 
@@ -279,10 +315,24 @@ def test_a_hold_on_its_own_schedule_needs_every_tick_of_it():
     assert out[1] == 0.1 and outs[1] == 0.0
 
 
+def test_numpy_fold_runs_custom_binary_callback_once_per_event():
+    calls = []
+    events = rt.event_stream([(1, "a"), (1, "b"), (3, "c")])
+
+    def append(acc, value):
+        calls.append(value)
+        return acc + value
+
+    program = step_program(events.fold("", append))
+    _, result = program.replay([0, 1, 2, 3, 4])
+    assert result == ["", "ab", "ab", "abc", "abc"]
+    assert calls == ["a", "b", "c"]
+
+
 def test_unsupported_nodes_raise_and_name_the_node():
     times = [0.0, 1.0]
     x = Behavior.sampled(times, [1.0, 2.0])
-    with pytest.raises(StepCompileError, match=r"opaque Behavior \(no expr.*map.*\) at out <- opaque"):
+    with pytest.raises(StepCompileError, match=r"opaque Behavior \(no expr.*map.*\) at out/gt\.0"):
         step_program((x.map(lambda v: v * 2) > 1.0))
     ev = rt.event_stream([(0.0, 1.0), (0.5, 2.0)])
     with pytest.raises(StepCompileError, match="'fold_timed'"):
@@ -304,7 +354,7 @@ def test_a_cycle_changed_into_the_graph_raises_instead_of_hanging():
     code = (
         "import sys; sys.setrecursionlimit(10000)\n"
         "from retriever import Behavior\n"
-        "from retriever.flow.step_program import StepCompileError, step_program\n"
+        "from retriever.rt.step import StepCompileError, step_program\n"
         "x = Behavior.sampled([0.0, 1.0], [1.0, 2.0]); a = x + 1.0; b = a * 2.0\n"
         "object.__setattr__(a, 'expr', a.expr._replace(operands=(b, a.expr.operands[1])))\n"
         "try:\n    step_program(b)\nexcept StepCompileError as e:\n    print('raised:', e)\n"
@@ -312,7 +362,7 @@ def test_a_cycle_changed_into_the_graph_raises_instead_of_hanging():
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert "raised:" in done.stdout and "cycle" in done.stdout, done.stdout + done.stderr
-    with pytest.raises(StepCompileError, match=r"cycle: out <- .* reads itself"):
+    with pytest.raises(StepCompileError, match=r"cycle: out reads itself"):
         step_program({"out": b})
     assert step_program(x + 1.0).replay(times)[1] == [2.0, 3.0]          # an ordinary graph still compiles
 

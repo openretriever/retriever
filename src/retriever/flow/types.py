@@ -43,6 +43,7 @@ from retriever._internal import sample_values as _samples
 from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
 from retriever.flow._behavior_values import StreamExpr  # noqa: F401
+from retriever.flow._op_kinds import _GATE_FOLDS
 
 if TYPE_CHECKING:
     import numpy as _np_typing
@@ -319,6 +320,7 @@ class EventStream(Stream[T]):
     dtype: Any = field(default=None, compare=False)
     shape: Optional[Tuple[int, ...]] = field(default=None, compare=False)
     expr: Optional[StreamExpr] = field(default=None, compare=False, repr=False)
+    _value_clock: Optional[_bv.EventTimes] = field(default=None, compare=False, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _normalize_meta(self, "EventStream")
@@ -533,24 +535,18 @@ class EventStream(Stream[T]):
         )
 
     def fold(self, initial: U, fn: Callable[[U, T], U]) -> "Behavior[U]":
-        """
-        Accumulate events into a time-varying Behavior.
+        """Accumulate event values with ``fn(acc, value)`` into a Behavior.
 
-        FRP Concept: `fold` (also called `scan` or `accumulate`) creates a continuous
-        behavior from discrete events by maintaining an accumulator. At any time `t`,
-        the behavior's value is the result of folding all events up to time `t`.
+        The result uses the stream's event schedule and folds events in logged
+        order, starting at ``initial``. Sampling forward calls ``fn`` once per
+        event. Decreasing event timestamps raise ``ValueError``.
 
         Example:
             # Count button clicks over time
             click_count: Behavior[int] = button_clicks.fold(0, lambda count, _: count + 1)
         """
-        def folded(t: float) -> U:
-            acc = initial
-            for ts, v in self.events():
-                if ts <= t:
-                    acc = fn(acc, v)
-            return acc
-        return Behavior(folded, schedule=_bv.EventTimes(self))
+        expr = StreamExpr("fold", (), _params(stream=self, initial=initial, fn=fn))
+        return self._fold(expr, lambda acc, item: fn(acc, item[1]))
 
     def fold_timed(self, initial: U, fn: Callable[[U, float, T], U]) -> "Behavior[U]":
         """
@@ -565,7 +561,7 @@ class EventStream(Stream[T]):
         Events must be in non-decreasing timestamp order (as port buffers
         are); a decreasing timestamp raises ``ValueError``.
 
-        Unlike `fold`, the result keeps an incremental cache: sampling at
+        Like `fold`, the result keeps an incremental cache. Sampling at
         non-decreasing times folds each event once (amortized O(1) per event,
         plus the cost of reading `events()`). Sampling earlier than the last
         folded event restarts the fold from the first event. The cache stays
@@ -575,18 +571,22 @@ class EventStream(Stream[T]):
             # Count clicks and remember the time of the last one
             count_and_last = clicks.fold_timed((0, None), lambda acc, ts, v: (acc[0] + 1, ts))
         """
+        expr = StreamExpr("fold_timed", (), _params(stream=self, initial=initial, fn=fn))
+        return self._fold(expr, lambda acc, item: fn(acc, item[0], item[1]))
+
+    def _fold(self, expr: StreamExpr, step: Callable[[U, Tuple[float, T]], U]) -> "Behavior[U]":
         tf = _bv.TimeFold(
             self.events,
             key=lambda item: item[0],
-            start=lambda: initial,
-            step=lambda acc, item, prev: fn(acc, item[0], item[1]),
+            start=lambda: expr.params["initial"],
+            step=lambda acc, item, prev: step(acc, item),
             dedupe=False,
-            what="EventStream.fold_timed",
+            what=f"EventStream.{expr.op}",
         )
         return Behavior(
             tf.acc_at,
             schedule=_bv.EventTimes(self),
-            expr=StreamExpr("fold_timed", (), _params(stream=self, initial=initial, fn=fn)),
+            expr=expr,
         )
 
     def snapshot(self, behavior: "Behavior[U]") -> "EventStream[Tuple[T, U]]":
@@ -949,10 +949,6 @@ def _identity(x: Any) -> Any:
 # Accumulator marker for "no scheduled sample yet".
 _START = object()
 
-# Memory methods whose state has the gate's shape (see Behavior._scheduled_fold).
-_GATE_FOLDS = frozenset({"latch", "accumulated_when", "held_time", "held_for"})
-
-
 def _validate_sampled_times_values(times: Any, values: Any, what: str) -> Tuple[Any, bool]:
     np = np_module()
     arr = np.asarray(times, dtype=float)
@@ -975,6 +971,14 @@ def _is_finite_real(x: Any) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _RecordedEvents:
+    pairs: tuple
+
+    def __call__(self) -> TimedBuffer:
+        return TimedBuffer(self.pairs)
+
+
 def _pairs_to_event_stream(pairs_iterable: Iterable[Any], what: str) -> "EventStream[Any]":
     pairs: List[Tuple[float, Any]] = []
     prev_t: Optional[float] = None
@@ -990,7 +994,7 @@ def _pairs_to_event_stream(pairs_iterable: Iterable[Any], what: str) -> "EventSt
         prev_t = ts
     frozen = tuple(pairs)
     dtype, shape = _samples.uniform_meta(v for _, v in frozen)
-    return EventStream(lambda: TimedBuffer(frozen), dtype=dtype, shape=shape)
+    return EventStream(_RecordedEvents(frozen), dtype=dtype, shape=shape)
 
 
 @dataclass(frozen=True, eq=False)
@@ -1031,6 +1035,7 @@ class Behavior(Stream[T]):
     expr: Optional[StreamExpr] = field(default=None, repr=False)
     dtype: Any = field(default=None, repr=False)
     shape: Optional[Tuple[int, ...]] = field(default=None, repr=False)
+    _value_clock: Optional[_bv.EventTimes] = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _normalize_meta(self, "Behavior")
@@ -1090,23 +1095,35 @@ class Behavior(Stream[T]):
         """
         Switch between two behaviors based on a boolean control.
 
-        FRP Concept: `select` (or `switch`) dynamically chooses which behavior to
-        sample based on a control behavior. At each sample time, if the control is True,
-        sample from true_behavior; otherwise sample from false_behavior.
+        A true control selects ``true_behavior``, a false control selects
+        ``false_behavior``, and a missing control gives a missing result.
+        With an array control, the control and branches broadcast together
+        and selection is elementwise. Missing values in the unselected
+        branch do not affect the result.
 
         Example:
             output = Behavior.select(is_paused, frozen_value, live_value)
         """
-        def switched_sample(t: float) -> T:
-            if control.at(t):
-                return true_behavior.at(t)
-            else:
-                return false_behavior.at(t)
+        branches = tuple(Behavior._lift_value(value) for value in (control, true_behavior, false_behavior))
+        control, true_behavior, false_behavior = branches
+
+        def sample(t: float) -> Any:
+            value = control.sample(t)
+            choose_true, known = _bv.truth(value)
+            if choose_true.ndim == 0:
+                if not known:
+                    return None
+                selected = true_behavior if choose_true else false_behavior
+                return _bv.norm(selected.sample(t))
+            return _bv.select_value(value, true_behavior.sample(t), false_behavior.sample(t))
+
+        dtype, shape = _bv.pointwise_meta("select", tuple(_meta(b) for b in branches), {})
         return Behavior(
-            switched_sample,
-            schedule=_bv.shared_schedule(
-                b.schedule for b in (control, true_behavior, false_behavior)
-            ),
+            sample,
+            schedule=_bv.shared_schedule(b.schedule for b in branches),
+            expr=StreamExpr("select", branches, _params()),
+            dtype=dtype,
+            shape=shape,
         )
 
     @staticmethod
@@ -2083,6 +2100,7 @@ class Behavior(Stream[T]):
             expr=StreamExpr(op, operands, MappingProxyType(dict(params))),
             dtype=dtype,
             shape=shape,
+            _value_clock=sched if isinstance(sched, _bv.EventTimes) else None,
         )
 
     def scan(self, initial: U, fn: Callable[[U, float, float, Any], U]) -> "Behavior[U]":
@@ -2186,6 +2204,12 @@ class Behavior(Stream[T]):
         every element is masked or NaN. An array with some present elements
         is captured as it is.
 
+        In a Torch step program, the capture slot keeps its first dtype and
+        shape. Batched rows share this dtype, so later captures cast to it.
+        With ``skip_missing=True``, a column passed as ``None`` leaves the
+        slot unset. Keep tensor sample shapes and dtypes consistent across
+        wholly masked ticks, where only the device knows that no row captured.
+
         Raises ``ValueError`` if this behavior has no sampling schedule.
 
         Example:
@@ -2235,6 +2259,7 @@ class Behavior(Stream[T]):
             expr=StreamExpr("captured_at", (self,), params),
             dtype=self.dtype,
             shape=self.shape,
+            _value_clock=sched if isinstance(sched, _bv.EventTimes) else None,
         )
 
     def last_when(self, gate: "Behavior[Any]", initial: Any = None) -> "Behavior[Any]":
@@ -2467,7 +2492,8 @@ class Behavior(Stream[T]):
             return TimedBuffer([(t, True) for t in list(acc[1])])
 
         return EventStream(
-            edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), _params())
+            edges, dtype=_bv.named_dtype("bool"), shape=(), expr=StreamExpr("rising", (self,), _params()),
+            _value_clock=sched if isinstance(sched, _bv.EventTimes) else None,
         )
 
 
@@ -2707,7 +2733,7 @@ def _stream_from(
                 for t, v in zip(arr, value)
             )
             dtype, shape = _samples.sampled_meta(value)
-            return EventStream(lambda: TimedBuffer(pairs), dtype=dtype, shape=shape)
+            return EventStream(_RecordedEvents(pairs), dtype=dtype, shape=shape)
         return Behavior.sampled(times, value, initial=initial)
 
     if callable(value):

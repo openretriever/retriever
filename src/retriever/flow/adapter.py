@@ -5,9 +5,12 @@ Adapters determine how messages are sampled from input buffers
 for temporal alignment between cross-clock flow connections.
 """
 
+import math
 import time
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import TypeVar, Generic, Optional, Any, Iterable
 from typing import Type, List, Dict, Literal
 from retriever.error import FlowError, ErrCode
@@ -142,6 +145,8 @@ def adapter_tag(adapter):
     from retriever._internal import as_tagged
 
     tag = as_tagged(adapter)
+    if type(adapter) is Latest and adapter.max_age is None:
+        del tag["Latest"]["max_age"]
     alias = type(adapter).__dict__.get("__adapter_name__")
     if isinstance(adapter, Prev) and alias and alias != type(adapter).__name__.lower():
         return {alias: tag[type(adapter).__name__]}
@@ -162,18 +167,50 @@ def is_adapter(cls) -> bool:
 # Built-in Adapters
 # ============================================================================
 
+_EVENT_TIMESTAMP = itemgetter(0)
+
+
+class _SortedTimedBuffer(TimedBuffer[T]):
+    """Timestamp-ordered snapshot from the runtime for built-in adapters."""
+
+
+def _newest_visible(buffer: TimedBuffer[T], now: Optional[float]) -> tuple[float, T]:
+    """Newest visible sample, breaking ties by the latest insertion."""
+    if isinstance(buffer, _SortedTimedBuffer):
+        end = len(buffer) if now is None else bisect_right(buffer, now, key=_EVENT_TIMESTAMP)
+        if end:
+            return buffer[end - 1]
+    else:
+        # Direct callers can construct TimedBuffer with events in any order.
+        best = None
+        for event in buffer:
+            ts, _ = event
+            if (now is None or ts <= now) and (best is None or ts >= best[0]):
+                best = event
+        if best is not None:
+            return best
+    raise IndexError("no event at or before the consumer tick")
+
+
 @register_adapter("latest")
 @dataclass
 class Latest(Adapter[T]):
-    """Samples the newest-by-timestamp value available at ``now``."""
+    """Sample the newest visible event, optionally limited to ``max_age`` seconds."""
+
     buffer_size: int = 1
+    max_age: Optional[float] = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.max_age is not None and (not math.isfinite(self.max_age) or self.max_age < 0):
+            raise FlowError(ErrCode.FLOW_ADAPTER_INVALID, "Latest max_age must be finite and non-negative")
 
     def __call__(self, buffer: TimedBuffer[T], now: Optional[float] = None, **kwargs) -> T:
-        if not buffer:
-            raise IndexError("list index out of range")
-        value = buffer.latest(now=now)
+        timestamp, value = _newest_visible(buffer, now)
         if value is None:
             raise IndexError("cannot sample Latest() from buffer before first event")
+        if now is not None and self.max_age is not None and timestamp < now - self.max_age:
+            raise IndexError("Latest() event is older than max_age")
         return value
 
 
@@ -239,38 +276,31 @@ class Hold(Adapter[T]):
                 debounce=self.debounce
             )
 
-        # Runtime state (not serde)
+        # A cached None is still a value for debounce and rewind purposes.
         self._last_value: Optional[T] = None
         self._last_time: float = 0.0
+        self._has_value = False
 
     def __call__(self, buffer: TimedBuffer[T], now: Optional[float] = None, **kwargs) -> T:
+        if now is not None and self._has_value and self._last_time > now:
+            self.reset()
+        timestamp, value = buffer[-1] if now is None else _newest_visible(buffer, now)
 
-        # Safe access to latest event using TimedBuffer API
-        timestamp, value = buffer[-1]
-
-        # Fast-path: if no debounce, just return latest
-        if self.debounce <= 0:
-            self._last_value = value
-            self._last_time = timestamp
-            return value
-
-        # Debounce logic
-        if self._last_value is not None:
+        if self.debounce > 0 and self._has_value:
             elapsed = timestamp - self._last_time
             if elapsed < self.debounce:
-                # Too soon; return the held value
                 return self._last_value
 
-        # Accept new value
         self._last_value = value
         self._last_time = timestamp
-
+        self._has_value = True
         return value
 
     def reset(self) -> None:
         """Reset hold state - clear last value and timestamp."""
         self._last_value = None
         self._last_time = 0.0
+        self._has_value = False
 
 
 @register_adapter("window")
@@ -306,12 +336,9 @@ class Window(Adapter[T]):
         # Note: within() includes start and end boundaries and enforces ts <= now
         relevant_events = buffer.within(duration=self.duration, now=current_time)
 
-        if not relevant_events:  # falls back to latest in buffer (even if outside window?)
-            # Original logic: "if not window_values: falls back to latest"
-            # Maintain this fallback behavior
-            if not buffer:
-                 raise IndexError("Window adapter needs data")
-            return buffer.latest() # type: ignore
+        if not relevant_events:
+            # Keep the latest fallback, subject to the same causal cutoff.
+            return _newest_visible(buffer, now)[1]
 
         window_values = [v for _, v in relevant_events]
 
@@ -365,8 +392,7 @@ class Events(Adapter[T]):
     def __call__(self, buffer: TimedBuffer[T], now: Optional[float] = None, **kwargs) -> Any:
         events: TimedBuffer[T]
         if self.duration is None:
-            # Return full buffer
-            events = TimedBuffer(buffer)
+            events = TimedBuffer((ts, value) for ts, value in buffer if now is None or ts <= now)
         else:
             current_time = time.time() if now is None else now
             # Use declarative within()
@@ -383,7 +409,7 @@ class Exact(Adapter[T]):
     """
     Samples value with the exact matching timestamp.
 
-    Requires `now` to be provided (usually by Synchronized clock).
+    With a consumer time, match the newest event in [now - tolerance, now].
     """
     buffer_size: int = 10
     tolerance: float = 1e-6
@@ -395,10 +421,9 @@ class Exact(Adapter[T]):
                  raise IndexError("Exact adapter needs data")
             return buffer.latest() # type: ignore
 
-        # Find match within tolerance
-        for ts, value in reversed(buffer):
-            if abs(ts - now) <= self.tolerance:
-                return value
+        ts, value = _newest_visible(buffer, now)
+        if ts >= now - self.tolerance:
+            return value
 
         raise FlowError(
             ErrCode.FLOW_ADAPTER_INVALID,
@@ -410,63 +435,12 @@ class Exact(Adapter[T]):
 @register_adapter("linear")
 @dataclass
 class Linear(Adapter[float]):
-    """
-    Linearly interpolates between the two closest values to `now`.
-    
-    Assumes values are floats (or support arithmetic operations).
-    Uses the two closest points in time, one before and one after `now`.
-    
-    If `now` is outside the range of buffer events:
-    - If after latest: returns latest (0-order hold / clamping).
-    - If before earliest: returns earliest.
-    
-    Attributes:
-        buffer_size: sufficient size to likely contain the two needed points.
-    """
+    """Hold the latest visible value when read at a consumer time."""
+
     buffer_size: int = 10
-    
+
     def __call__(self, buffer: TimedBuffer[float], now: Optional[float] = None, **kwargs) -> float:
-        if not buffer:
-            raise IndexError("Linear adapter needs data")
-            
-        if now is None:
-            # Fallback to latest
-            return buffer[-1][1]
-            
-        # 1. Check bounds
-        if now >= buffer[-1][0]:
-            return buffer[-1][1]
-        if now <= buffer[0][0]:
-            return buffer[0][1]
-            
-        # 2. Find bracket [t_prev, t_next] such that t_prev <= now <= t_next
-        # We search backwards since we assume `now` is near the end
-        prev_pt = None
-        next_pt = None
-        
-        for i in range(len(buffer) - 1, -1, -1):
-            pt = buffer[i]
-            if pt[0] >= now:
-                next_pt = pt
-            else:
-                prev_pt = pt
-                break  # Found the bracket
-                
-        if prev_pt is None or next_pt is None:
-            # Should be unreachable given bounds checks, unless buffer is weirdly unsorted 
-            # (which TimedBuffer guarantees isn't true for appends but...)
-            # Fallback to nearest
-            return buffer[-1][1]
-            
-        # 3. Interpolate
-        t1, v1 = prev_pt
-        t2, v2 = next_pt
-        
-        if t2 == t1:
-            return v1
-            
-        alpha = (now - t1) / (t2 - t1)
-        return v1 + alpha * (v2 - v1)
+        return buffer[-1][1] if now is None else _newest_visible(buffer, now)[1]
 
 
 @register_adapter("chunking")
@@ -484,7 +458,7 @@ class Chunking(Adapter[T]):
     needs to sample the correct action for the current time.
 
     **Logic**:
-    1. Find the latest chunk in buffer (most recent timestamp).
+    1. Find the latest visible chunk. Raise IndexError if no chunk is visible.
     2. Calculate index: `k = (now - chunk_timestamp) / dt`
     3. Return `chunk[k]` (clamped to valid range).
 
@@ -504,14 +478,11 @@ class Chunking(Adapter[T]):
     def __call__(
         self, buffer: TimedBuffer[T], now: Optional[float] = None, **kwargs
     ) -> Any:
-        if not buffer:
-            return None
-
         if now is None:
             now = time.time()
-
-        # Get latest chunk
-        chunk_ts, chunk_value = buffer[-1]
+            chunk_ts, chunk_value = buffer[-1]
+        else:
+            chunk_ts, chunk_value = _newest_visible(buffer, now)
 
         # Extract the array from the value (subclasses can override)
         chunk_array = self._extract_array(chunk_value)

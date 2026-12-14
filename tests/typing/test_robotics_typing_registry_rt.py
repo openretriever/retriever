@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from retriever import get_type
+from retriever.registry import get_type
 from retriever.flow import Flow
 from retriever.types.spatial import (
     Header,

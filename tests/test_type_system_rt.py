@@ -5,7 +5,7 @@ Tests the core type system, registry, and conversion functionality.
 """
 
 import pytest
-from retriever import get_type
+from retriever.registry import get_type
 from retriever.registry.types import (
     convert_to_arrow,
     convert_from_arrow,

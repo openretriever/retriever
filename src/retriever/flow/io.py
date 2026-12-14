@@ -7,6 +7,7 @@ and port extraction.
 
 import sys
 from dataclasses import MISSING, dataclass, fields
+from types import UnionType
 from typing import Any, Optional, Union, get_args, get_origin
 
 from retriever.error import ErrCode, FlowError
@@ -15,7 +16,7 @@ from retriever.error import ErrCode, FlowError
 def _is_optional(field_type) -> bool:
     """Check if a type annotation is Optional[X]"""
     origin = get_origin(field_type)
-    if origin is Union: # Union[X, None]
+    if origin in (Union, UnionType):
         args = get_args(field_type)
         return len(args) == 2 and type(None) in args
     return False

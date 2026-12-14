@@ -45,6 +45,8 @@ from typing import (
     runtime_checkable,
 )
 
+from retriever.config import _reject_recorded_run_suffix
+
 # Lazy import rerun to keep it optional
 rr = None
 logger = logging.getLogger(__name__)
@@ -431,6 +433,8 @@ class RerunManager:
         """Initialize Rerun in the current process."""
         if not self.config.enabled or self._initialized:
             return
+        if self.config.mode == "record" and self.config.recording_path:
+            _reject_recorded_run_suffix(Path(self.config.recording_path), writer="RerunManager")
 
         # Reset the elapsed-time origin so retriever_time starts at 0 for this run.
         reset_pipeline_time()
@@ -604,7 +608,7 @@ class RerunManager:
 
         Resolution order:
         1. Per-node policy from .then(viz=...) — explicit suppress (False) or Hz cap.
-        2. Global default_viz from retriever.init(default_viz=...) — Hz cap for all nodes.
+        2. Global default_viz from retriever.config.init(default_viz=...) — Hz cap for all nodes.
         3. No policy set → log everything (backward-compatible default).
 
         Rate-limiting is applied based on the resolved hz value and the step's
@@ -830,6 +834,10 @@ def record_session(
         # Viewer opens automatically with recording
     """
     import pickle
+
+    _reject_recorded_run_suffix(Path(rrd_path), writer="record_session")
+    if inputs_path is not None:
+        _reject_recorded_run_suffix(Path(inputs_path), writer="record_session")
 
     # Setup recording
     config = RerunConfig(

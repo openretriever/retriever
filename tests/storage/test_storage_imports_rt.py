@@ -108,3 +108,37 @@ def test_python_backend_needs_neither_numpy_nor_pyarrow():
     first, loaded = out.stdout.strip().splitlines()
     assert first == "python (1.0, 2.0) [None, 3] ('time_s', 'name')"
     assert loaded == "[]"
+
+
+def test_arrow_primitive_types_do_not_require_pandas():
+    pytest.importorskip("numpy")
+    pytest.importorskip("pyarrow")
+    out = _run(
+        """
+        import numpy as np
+        import pyarrow as pa
+        from retriever.storage import Storage
+
+        for name in ("int8", "int16", "int32", "int64",
+                     "uint8", "uint16", "uint32", "uint64",
+                     "float16", "float32", "float64"):
+            dtype = np.dtype(name)
+            if dtype.kind in "iu":
+                limits = np.iinfo(dtype)
+                values = [int(limits.min), None, int(limits.max)]
+            else:
+                values = [dtype.type(-0.5), None, dtype.type(1.5)]
+            table = pa.table({
+                "time_s": pa.array([0., 1., 2.]),
+                "value": pa.array(values, type=getattr(pa, name)()),
+            })
+            store = Storage.from_arrow(table, backend="arrow")
+            assert store.times.tolist() == [0., 1., 2.]
+            assert store.schema["value"].dtype == dtype
+            assert store.column("value").numpy().dtype == dtype
+            assert store.column("value").tolist() == values
+        assert "pandas" not in sys.modules
+        """,
+        blocked=("pandas",),
+    )
+    assert out.returncode == 0, out.stderr

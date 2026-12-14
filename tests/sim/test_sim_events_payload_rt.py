@@ -645,8 +645,8 @@ def test_durations_without_a_unit_equal_only_the_same_count_without_a_unit():
 
 def test_times_without_a_unit_equal_only_the_same_count_without_a_unit_on_both_paths(monkeypatch):
     path = _path(monkeypatch)
-    made = generic_time(lambda: (np.array([5, 6]).view("M8"), np.array([5, 6]).view("m8"),
-                                 np.datetime64("NaT"), np.timedelta64("NaT")))
+    counts = np.array([5, 6], dtype=np.int64)
+    made = generic_time(lambda: (counts.view("M8"), counts.view("m8"), np.datetime64("NaT"), np.timedelta64("NaT")))
     if made is None:
         pytest.skip("this numpy no longer builds times without a unit")
     tol = events._tolerance(0.0)

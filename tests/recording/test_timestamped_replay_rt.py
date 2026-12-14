@@ -371,3 +371,27 @@ def test_timestamped_mcap_preserves_distinct_times_within_one_nanosecond(tmp_pat
 
     with MCAPReader(path) as reader:
         assert reader.read_node_stream("source", preserve_step_time=True) == expected
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+def test_save_timed_buffer_rejects_recorded_run_suffix(tmp_path, occupied):
+    from retriever.rt.stepper import save_timed_buffer
+
+    path = tmp_path / "run.recorded-run"
+    if occupied:
+        path.write_bytes(b"original contents")
+    with pytest.raises(ValueError, match="RowRecorder"):
+        save_timed_buffer(path, [(0., "sample")])
+    if occupied:
+        assert path.read_bytes() == b"original contents"
+    else:
+        assert not path.exists()
+
+
+def test_save_timed_buffer_round_trips_legacy_pickle(tmp_path):
+    from retriever.rt.stepper import load_timed_buffer, save_timed_buffer
+
+    path = tmp_path / "run.pkl.gz"
+    samples = [(0., "first"), (1., "second")]
+    save_timed_buffer(path, samples)
+    assert load_timed_buffer(path) == samples

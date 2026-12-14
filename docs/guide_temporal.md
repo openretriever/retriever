@@ -26,7 +26,7 @@ graph LR
 - The runtime stores a finite **timed buffer** per port: `retriever.flow.types.TimedBuffer[T] = list[tuple[float, T]]`.
 - Dataset/export contracts use the separate `retriever.types.data.EventBuffer` layer.
 - An **executor step** happens at a specific wall-clock time `now`.
-- An **Adapter** samples the buffer at `now` (e.g., pick latest, interpolate, aggregate).
+- An **Adapter** samples the buffer at `now` (e.g., pick the latest visible value or aggregate a window).
 - A **Clock** triggers the step (e.g., periodic Rate, event-driven Trigger).
 
 ### FRP Core Concepts
@@ -128,7 +128,8 @@ Rules:
 Adapters inherit from `Adapter` and implement `__call__(buffer, now)`. They define the sampling logic.
 
 ### `Latest`
-Returns the most recent value in the buffer.
+Returns the newest value stamped at or before `now`. Set `max_age` to
+limit how old that value can be, in seconds.
 - **Use case**: General purpose, most common default.
 - **Behavior**: fast, 0-order hold (implicit).
 
@@ -137,8 +138,9 @@ pipe.connect(a, b, sync=Latest())
 ```
 
 ### `Hold`
-Zero-Order Hold with optional **debounce** (rate limiting).
-- **Use case**: Preventing a slow consumer from re-running on the same input too often, or rate-limiting a fast source.
+Holds the newest value stamped at or before `now`, with optional
+**debounce**. A rewind clears a cached value stamped after the new read time.
+- **Use case**: Limiting how often a consumer's sampled input changes.
 - **Parameters**: `debounce` (min time between updates).
 
 ```python
@@ -147,7 +149,8 @@ pipe.connect(sensor, ctrl, sync=Hold(debounce=0.05))
 ```
 
 ### `Window`
-Aggregates values over a time window `[now - duration, now]`.
+Aggregates values over `[now - duration, now]`. If the window is empty, it
+uses the newest value stamped at or before `now`.
 - **Use case**: Smoothing, filtering, computing statistics.
 - **Parameters**: `duration` (seconds), `agg` (`"first"`, `"last"`, `"max"`, `"min"`, `"mean"`).
 
@@ -157,7 +160,8 @@ pipe.connect(sensor, filter, sync=Window(duration=0.5, agg="mean"))
 ```
 
 ### `Events`
-Returns the raw event buffer slice `[(ts, val), ...]` in the window.
+Returns the events `[(ts, val), ...]` in `[now - duration, now]`. With no
+`duration`, it returns all retained events stamped at or before `now`.
 - **Use case**: Complex event stream processing, temporal logic ("did X happen after Y?").
 - **Parameters**: `duration` (seconds).
 
@@ -172,7 +176,7 @@ from retriever.flow.adapter import Exact, Linear, Chunking
 ```
 
 ### `Exact`
-Finds the value with a timestamp *exactly matching* `now` (within tolerance).
+Matches the newest event stamped in `[now - tolerance, now]`.
 - **Use case**: Strictly synchronized sensor fusion where data is expected to be aligned.
 - **Parameters**: `tolerance` (seconds, default 1e-6).
 
@@ -181,15 +185,16 @@ pipe.connect(cam_left, fusion, sync=Exact())
 ```
 
 ### `Linear`
-Linearly interpolates between the two closest timestamps around `now`.
-- **Use case**: Smooth trajectory sampling, continuous control.
+With an explicit read time, holds the newest value stamped at or before
+`now`. A later sample is only eligible once its timestamp is visible.
 
 ```python
 pipe.connect(trajectory, controller, sync=Linear())
 ```
 
 ### `Chunking`
-Samples from a time-indexed array (chunk) contained in the latest buffer entry.
+Samples from the newest time-indexed array (chunk) stamped at or before
+`now`. A direct call raises `IndexError` if no chunk is visible.
 - **Use case**: Consuming action chunks (e.g., from VLA models) at a high frequency.
 - **Parameters**: `dt` (time step between chunk elements).
 

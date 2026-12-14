@@ -76,7 +76,7 @@ Operators of a `Behavior` are typed for type checkers: with a Behavior, number, 
 | `Behavior.time()` | `t` | none |
 | `Behavior.hold(initial, stream)` | value of the last event with timestamp `<= t`, else `initial` | the stream's event timestamps |
 | `Behavior.sampled(times, values, initial=None)` | `values[k]` for the last `k` with `times[k] <= t`, else `initial` | `times` |
-| `stream.fold_timed(initial, fn)` | fold over events with timestamp `<= t` (section 7) | the stream's event timestamps |
+| `stream.fold(initial, fn)`, `stream.fold_timed(initial, fn)` | fold over events with timestamp `<= t` (section 7) | the stream's event timestamps |
 | `Behavior(fn)` | `fn(t)` | none |
 | `retriever.behavior(value, times=None, initial=None)`, `retriever.stream(value, kind="behavior", ...)` | one of the rows above, chosen by the argument | as for that row |
 
@@ -194,7 +194,7 @@ ok.at(2.0)    # True
 
 `b.apply(fn, *others, pass_missing=False, missing="none", dtype=None, shape=None)` is `fn(b.at(t), *(o.at(t) for o in others))` at each time, like `lift2`, but the result records its operands in `expr` (operation `"apply"`, with `fn` kept as a parameter), so the expression can still be inspected below it (for example by `sources()` and `step_program`). `others` may be Behaviors or plain values. If any operand value is wholly missing (`None`), the result is missing and `fn` is not called (`missing="none"`, the default; an array with some masked elements is passed as it is; NaN is missing, so `fn` gets a NaN scalar as `None` and NaN array elements as masked elements). With `missing="any"`, an operand with any masked or NaN element also makes the result missing. Note that `numpy.ma` reductions inside `fn` (`a.sum()`, `np.mean(a)`) skip masked elements: `Behavior.constant(np.array([1.0, np.nan])).apply(np.mean)` is `1.0`, while `.mean()` is missing. Use `missing="any"` when one missing element should make the result missing. With `pass_missing=True`, `fn` gets every value, including `None`. The schedule follows the pointwise rule (section 6).
 
-**Exception for `Behavior.map(fn)`:** unlike built-in operators, `Behavior.apply`, and `Behavior.scan`, `Behavior.map(fn)` (along with `EventStream.map(fn)` and `EventStream.fold_timed(initial, fn)`) passes the raw sampled value straight to `fn`, **including `None` and unmasked `NaN`**, and produces an opaque node (`expr=None`) that `step_program` and `sources()` cannot inspect inside. Use operators and `apply(...)` when you want the NaN missing-value rule, source tracking, and per-step compilation.
+The `map` methods on `Behavior` and `EventStream` pass raw values to `fn`, including `None` and unmasked `NaN`. They produce opaque nodes (`expr=None`) that `step_program` and `sources()` cannot inspect. Use operators and `apply(...)` for the NaN missing-value rule, source tracking, and per-step compilation. Both event folds also pass raw event values and record an expression node.
 
 ```python
 fahrenheit = temp.apply(lambda c: c * 9 / 5 + 32)
@@ -240,7 +240,7 @@ unknown = Behavior.constant(None)
 
 Memory needs to know when to sample. A Behavior's **sampling schedule** (`b.schedule`) is a zero-argument callable that returns sorted times, or `None` when the Behavior has no schedule.
 
-- `Behavior.hold(initial, stream)` and `stream.fold_timed(...)` take the schedule from the stream's event timestamps. The schedule grows when the stream's buffer grows.
+- `Behavior.hold(initial, stream)`, `stream.fold(...)`, and `stream.fold_timed(...)` take the schedule from the stream's event timestamps. The schedule grows when the stream's buffer grows.
 - `Behavior.sampled(times, values)` takes the schedule `times`. Two sampled Behaviors share it when they were built from the same `times` object.
 - `Behavior.constant` and `Behavior.time()` have no schedule.
 - Pointwise operations (operators, indexing, reductions, `between`, `stack`, `default`, `apply`, `map`, `lift2`, ...): if every operand that has a schedule has the same schedule, the result has it; operands without a schedule are ignored. If operands have different schedules, the result has no schedule. Schedules are not merged: a merged schedule would move `prev` or a dwell to times that one operand never reported.
@@ -265,10 +265,11 @@ A value set at time `T` is visible at `T`: `hold`, `sampled` and the schedules a
 
 | Method | Step function | Folds over |
 |---|---|---|
-| `stream.fold_timed(initial, fn)` | `fn(acc, t, value)` | every event with timestamp `<= t`; equal timestamps in logged order |
+| `stream.fold(initial, fn)` | `fn(acc, value)` | every event with timestamp `<= t`, including equal timestamps in logged order |
+| `stream.fold_timed(initial, fn)` | `fn(acc, t, value)` | every event with timestamp `<= t`, including equal timestamps in logged order |
 | `b.scan(initial, fn)` | `fn(acc, t, dt, value)` | each scheduled time `<= t` (equal times once), `value = b.at(t)` |
 
-`dt` is the time since the previous scheduled time, `0.0` at the first. Before the first event or scheduled time the value is `initial`. `scan` hands `fn` the value with the NaN rule applied, as `apply` does: a missing or NaN scalar is `None` and NaN array elements are masked. `fold_timed` hands `fn` each event value as it was logged. Between scheduled times the value is the one after the last scheduled time `<= t`.
+`dt` is the time since the previous scheduled time, `0.0` at the first. Before the first event or scheduled time the value is `initial`. Like `apply`, `scan` passes `None` for a missing or NaN scalar and masks NaN array elements. Both event folds pass each event value as logged. Between scheduled times the value is the one after the last scheduled time `<= t`.
 
 ```python
 energy = temp.scan(0.0, lambda acc, t, dt, v: acc + v * dt)
@@ -276,15 +277,15 @@ energy.at(1.0)    # 21.0  (0.0 + 21.0 * 1.0)
 energy.at(4.0)    # 82.0  (21.0 + 23.0 * 1.0 + 19.0 * 2.0)
 ```
 
-The existing `stream.fold(initial, fn)` is unchanged: its `fn(acc, value)` does not see timestamps, and it re-folds all events on every sample.
+`step_program` supports `fold` with custom binary callbacks on NumPy. Torch lowers `operator.add`, `max`, `min`, `numpy.add`, `numpy.maximum`, and `numpy.minimum` through `fold`. Use the NumPy extrema for elementwise operations on arrays. `fold_timed` supports direct sampling with `.at(t)`. Unsupported fold nodes raise `StepCompileError` with the node key.
 
-`fold_timed` and `scan` keep an incremental cache:
+`fold`, `fold_timed`, and `scan` keep an incremental cache.
 
 - Sampling at non-decreasing times folds each event or scheduled time once (amortized O(1) fold steps per time). Each step also samples the Behavior, so its cost adds to this; `Behavior.hold` and `Behavior.sampled` sample with a binary search over the timestamps.
 - Sampling earlier than the last folded time restarts the fold from the first time.
 - The cache stays correct when the buffer grows between samples, and restarts if the already-folded part of the buffer changed.
 - So sampling in order and sampling directly at a late time give the same value.
-- `fold_timed` requires events in non-decreasing timestamp order and raises `ValueError` otherwise.
+- Both event folds raise `ValueError` when sampling reaches a decreasing event timestamp. Earlier samples fold only the leading events with `ts <= t`.
 
 ---
 
@@ -299,7 +300,7 @@ Each memory method is a fold over the sampling schedule. Before the first schedu
 | Method | Equal timestamps | Before the first event or scheduled time |
 |---|---|---|
 | `on(schedule)` | values are unchanged; a repeated time in the schedule is folded once by memory methods | values are unchanged |
-| `stream.fold_timed(initial, fn)` | every event is folded, in logged order | `initial` |
+| `stream.fold(initial, fn)`, `stream.fold_timed(initial, fn)` | every event is folded in logged order | `initial` |
 | `prev(initial)` | the value at the previous distinct scheduled time | `initial` |
 | `frozen_after(T)` | sampled at `origin + T` exactly, so an event stamped at that time is seen | whatever the Behavior gives there (for `hold`, its `initial`) |
 | `captured_at(T, origin, eps)` | the first distinct scheduled time at or after `origin + T - eps`; the last value stamped there | `None` until that time |
@@ -333,6 +334,8 @@ early_temp.at(4.0)    # 21.0  (the value at 1.5, not 19.0)
 
 ### `captured_at(T, origin=0.0, eps=0.0, *, skip_missing=False)`
 Missing before the first scheduled time `s >= origin + T - eps`, then the value at `s`, kept. `frozen_after` gives the value at `origin + T` itself; `captured_at` waits for the first scheduled sample at or after it. Pass `skip_missing=True` to skip wholly missing samples and capture the first scheduled time `>= origin + T - eps` whose value is present. Wholly missing follows `is_missing()`: `None`, a NaN scalar, or an array whose every element is masked or NaN.
+
+In a Torch step program, the capture slot keeps one dtype and shape. Later row captures cast to that dtype. With `skip_missing=True`, a column passed as `None` leaves the slot unset. Keep the dtype and shape consistent across wholly masked tensor ticks so the device can evaluate the masks without synchronizing.
 
 ```python
 first_after = temp.captured_at(1.5)
@@ -425,10 +428,12 @@ len(door.rising().events()) # 1
 | Read at `t` | Read adapter or sync policy | Notes |
 |---|---|---|
 | `Behavior.hold(initial, stream)`, `Behavior.sampled(times, values)`, `stream.latest(now=t)` | `Latest` | the last value stamped at or before `t`; equal timestamps: the last inserted wins in both. Before the first event `Latest` raises `IndexError`; `hold` and `sampled` return `initial` |
-| none | `Hold` | `Hold` returns the newest buffered event without filtering by `now`, and keeps debounce state across calls. It equals `hold` only when the buffer holds no event after `t` and `debounce=0` |
-| none (`stream.within(duration=W, now=t)` gives the same events) | `Window` | `Window` aggregates the events stamped in `[t - W, t]`; when there are none it falls back to the newest buffered event, which can be stamped after `t` |
-| `stream.within(duration=d, now=t)`; `stream.fold_timed` folds over all events at or before `t` | `Events` | with `duration`, `Events` returns the events in `[t - d, t]`; without it, the whole retained buffer, not filtered by `now` |
-| none | `Exact`, `Linear`, `Chunking` | Behaviors compare times exactly and do not interpolate |
+| none | `Hold` | `Hold` samples the newest visible event and keeps debounce state across calls. A rewind clears a cached value stamped after the new read time. |
+| none (`stream.within(duration=W, now=t)` gives the same events) | `Window` | `Window` aggregates the events stamped in `[t - W, t]`; when there are none it falls back to the newest event stamped at or before `t` |
+| `stream.within(duration=d, now=t)`; `stream.fold_timed` folds over all events at or before `t` | `Events` | with `duration`, `Events` returns the events in `[t - d, t]`; without it, all retained events stamped at or before `t` |
+| none | `Exact` | Samples the newest event in `[t - tolerance, t]`. |
+| none | `Linear` | Holds the newest visible value at an explicit read time. |
+| none | `Chunking` | Samples an item from the newest chunk stamped at or before `t`. |
 
 ### Methods that use wall-clock time or call history
 
@@ -577,7 +582,7 @@ Values that are not numeric (strings, dicts, `None`, ragged lists) give `None` f
 - `Behavior.stack(items, shape=S)`: `(len(items),) + S`; without `shape`, the items' common shape.
 - `held_time()` and `accumulated_when()` are float64; `held_for()`, `latch()` and `rising()` are bool. Each has the gate's shape broadcast with the reset's shape (`()` for a scalar gate and reset).
 - `prev`, `frozen_after`, `captured_at`, `last_when`, `running_max`, `running_min` and `on` keep the input's metadata.
-- `apply(...)` and `map(...)` give `None` unless you pass `dtype=` and `shape=`. `scan`, `fold_timed`, `lift2`, `select` and the other function-based methods give `None`.
+- `apply(...)` and `map(...)` give `None` unless you pass `dtype=` and `shape=`. `scan`, `fold`, `fold_timed`, `lift2`, and `select` give `None`.
 
 ```python
 lazy = Behavior(lambda t: np.full(3, t))
@@ -600,22 +605,102 @@ joints.apply(np.linalg.norm, dtype="float32", shape=()).dtype   # float32
 
 ### Per-step evaluation (`step_program`)
 
-`retriever.flow.step_program` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics:
+For runnable examples of eager sampling, live stepping, and replay, see the [Stream Programs tutorials](https://github.com/openretriever/retriever/tree/main/examples/tutorial/i_stream_programs).
+
+`step_program()` compiles a `Stream` expression graph into a pure causal state machine (`StepProgram`) that evaluates one tick at a time in `O(1)` per memory node, matching offline `.at(t)` semantics. The [step-program API](API.md#8-per-step-stream-evaluation-retrieverrtstep) lists the exports from `retriever.rt.step` and the row-ID rules for live batches.
+
+A [refusal observer](guide_sim.md#refused-rows) covers all memory its declared Behavior reads.
+A refused row updates that memory exactly as an ordinary step with the refused
+columns missing. Memory outside that closure is unchanged.
+Reducers receive the existing accumulator and must return their
+result without mutating it. A same-time retry uses the refused row's committed state, with
+pre-refusal state for any memory that read a strict-invalid column.
+Value operands determine per-time caching. Memory that depends only on time or
+the event log updates once per time, and a same-time retry reuses its cached output.
+Declared schedules count toward observer eligibility and the refusal closure.
+For example, `.on(start.rising())` can supply the input-backed rising-edge
+memory that makes an observer eligible.
 
 ```python
-from retriever.flow.step_program import StepCompileError, step_program
+from retriever import Behavior
+from retriever.rt.step import step_program
 
-prog = step_program({"warm": warm, "steady": warm.held_for(1.0)}, schedule="tick")
-state = prog.init()
-state, out = prog.step(state, 0.5, {"temp": 21.0})
-# Or replay recorded schedules directly:
-# final_state, outputs = step_program({"warm": warm}).replay(recorded_times)
+temp = Behavior.sampled([0.0], [0.0])
+warm = temp > 20.0
+prog = step_program(
+    {"warm": warm, "steady": warm.held_for(1.0)},
+    inputs={"temp": temp},
+    schedule="tick",
+)
+state, out = prog.step(prog.init(), 0.5, {"temp": 21.0})
+assert out == {"warm": True, "steady": False}
 ```
 
 - `schedule="own"` (default) updates each memory node only on its own sampling schedule and raises `ValueError` if a step skips over a scheduled time; `schedule="tick"` updates every memory node on every step (for live loops whose times are not known up front).
 - `inputs=` declares the leaf `Behavior` slots filled at each step (defaults to every `Behavior.sampled` and `Behavior.hold` leaf under the outputs).
-- `StepCompileError` (a subclass of `TypeError`) is raised when a node cannot be compiled—for example, an opaque node (`Behavior(fn)`, `.map()`, `.lift2()`, `.select()`) not listed in `inputs=`, a memory node with no schedule, a non-constant `default` fill, `frozen_after` reading `Behavior.time()`, or an expression graph mutated in place into a cycle. The message names the failing node and its path from the output.
-- `StepFlow(prog)` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
+- `StepCompileError` (a subclass of `TypeError`) is raised when a node cannot be compiled—for example, an opaque node (`Behavior(fn)`, `.map()`, `.lift2()`) not listed in `inputs=`, a memory node with no schedule, a non-constant `default` fill, `frozen_after` reading `Behavior.time()`, or an expression graph mutated in place into a cycle. The message names the failing node and its path from the output.
+- `Behavior.select(control, a, b)` compiles on the NumPy and Torch backends. Torch requires numeric or boolean branches. A missing control gives a missing result.
+- `StepFlow(prog)` from `retriever.flow` wraps a `StepProgram` as a `Flow[StepInput, StepOutput]` (`reset()` calls `prog.init()`; `step(input)` calls `prog.step(...)`). `Masked(data, known)` passes explicit mask arrays directly into `step()`.
+
+Torch division by zero marks each affected element unknown. NumPy `step()` raises `ZeroDivisionError` for zero divisors in scalar pairs. An out-of-range weak Python integer constant raises `OverflowError` when combined with an integer array. Runtime tensor integer arithmetic wraps on overflow. Complex arithmetic on CPU and CUDA and integer scalar division on CUDA can differ from NumPy by a few units in the last place. For finite, well-scaled results, use a relative tolerance of four machine epsilons at the result precision.
+
+Torch supports `between`, `default`, `norm`, fixed-shape indexing and `prev`, so `sequence(...)` also works in a live batch. Indexing and norm axes refer to each row's sample. Use the NumPy backend for boolean masks and Behavior-valued keys. A nonmissing `prev(initial)` must match the sample shape and safely cast to the sample dtype.
+
+#### Strict input admission
+
+Set `strict_inputs=True` to check each tick's values and sample shapes for leaves whose dtype is a known boolean, integer, or floating dtype. Strict mode admits a value only if it is exactly representable in the input's declared dtype. A batch column adds one leading row axis. Known floating values must be finite. Pass `None` for a missing input. In a single step, `Masked(x, known=False)` marks the sample as missing. For numeric and boolean leaves, lists and tuples can nest only up to the leaf rank, and plain array payloads can have any shape. In a batch, a masked column still needs its row axis. On numeric and boolean leaves, the runtime checks only known elements in `Masked` and NumPy masked arrays. It preserves the shape and mask and fills unknown elements with zero of the declared dtype before evaluation. Pass one masked array or `Masked` for the whole column when it contains missing elements. Leaves with unknown dtype use default admission. Examples include an empty list or event stream with no `dtype=` and an empty array series with an incompatible initial value. Their shape is not checked either, even with `shape=`. Pass a supported `dtype=` to enable checking. Other leaf dtypes also accept this single-step missing placeholder and use the default rules for other values. For example, a NumPy string leaf yields `None` for `Masked(x, known=False)`. `StepInputTypeError.invalid` gives one reason for each invalid column, so you can correct the row and retry at the same time. Under `strict_inputs`, `refuse()` records a column that fails the strict check as missing instead of raising.
+
+Strict input checks use the dtype and shape of the discovered source leaf or the stream passed in `inputs=`.
+With automatic discovery, let `h` be a source leaf.
+
+```python
+behavior(h, dtype=bool)         # Checks the leaf against bool
+behavior(h.on([]), dtype=bool)  # Input checks ignore the view declaration
+```
+
+Strict mode checks input values; values returned by callbacks such as apply() are not checked.
+For numeric and boolean leaves, strict mode accepts exact built-in `bool`, `int`, `float`, `list`, `tuple`, and `range` values, NumPy scalars, NumPy arrays and masked arrays, supported buffers, exact `Masked` wrappers, and tensors on the Torch backend. Supported buffers include `bytes`, `bytearray`, `memoryview`, `array.array`, and `ctypes` values that expose a supported buffer.
+
+```python
+from retriever import Behavior
+from retriever.rt.step import StepInputTypeError, step_program
+
+door = Behavior.sampled([0.0], [False])
+program = step_program(door, inputs={"door": door}, schedule="tick", strict_inputs=True)
+state = program.init()
+
+try:
+    program.step(state, 1.0, {"door": "0"})
+except StepInputTypeError as error:
+    assert error.invalid == {"door": "unsupported input type str; pass a built-in number, list, tuple or array"}
+else:
+    raise AssertionError("expected the string to be rejected")
+
+state, is_open = program.step(state, 1.0, {"door": False})
+assert is_open is False
+```
+
+#### Finding when a check first failed
+
+Compile a NumPy or Torch program with `schedule="tick"` and `record_first=True` for every row-scalar node, or `record_first=["warm"]` for a named output and its subtree. After `step_batch()`, `prog.first_ticks(state)["warm"].first_false` gives the first known false step time for each row. `first_unknown` gives the first unknown step time. Both use NaN for “never,” and `known_now` is False where the node was unknown at the producing tick.
+
+Records follow `state.row_ids`. NumPy returns arrays, and Torch keeps its tensors on the state's device. A refilled row starts with a new record. `prog.node_keys()` lists the recorded nodes and their other routes. Name a check as its own output to give it a stable key.
+
+### Inspecting a stream graph
+
+Call `graph({"inside": position.between(hi=limit)})` from
+`retriever.flow.evaluation` to inspect the recorded dependencies without sampling.
+Each node has a `kind` of `source`, `constant`, `pointwise`, `memory`, `frozen`,
+or `opaque`. The `opaque` flag indicates that dependencies may be incomplete,
+even for a known operation such as `apply`.
+The node's `params` is a read-only mapping whose values are shared with the expression.
+
+Each edge keeps its operand index or parameter name in `slot` and describes
+its use in `role`. The upper bound above has role `hi` at slot 1. The latch
+reset has role `reset`, and named parameter edges keep their parameter name.
+Indexing labels the indexed stream `value` at slot 0. A dynamic key has role
+`mask` for a declared boolean dtype, `key` for an undeclared dtype, or `index`
+for other declared dtypes.
 
 ### Columnar storage (`retriever.storage`)
 
@@ -624,7 +709,7 @@ state, out = prog.step(state, 0.5, {"temp": 21.0})
 ```python
 from retriever.storage import Storage, sources
 
-store = Storage.from_numpy(times, {"temp": temps})   # or Storage.open("recording/rows.arrow")
+store = Storage.from_numpy([0.0, 1.0], {"temp": [18.0, 21.0]})
 temp = store.behavior("temp")
 rule = (temp > 20.0).held_for(1.0)
 sources(rule)   # ("temp",): columns read through operators and apply()
@@ -632,5 +717,123 @@ sources(rule)   # ("temp",): columns read through operators and apply()
 
 - Backends: `"arrow"` (memory-mapped IPC files and zero-copy cross-process sharing; needs `pip install "retriever-core[arrow]"` for `pyarrow>=18` and `numpy`), `"numpy"` (in-memory arrays and `.npz` files), and `"python"` (Python lists; needs neither numpy nor pyarrow).
 - `sources(stream)` walks `StreamExpr` operands and parameter streams (such as `hold`) and returns the source column names read by the expression in first-seen order.
+
+#### Variable-length string lists
+
+Pass a one-dimensional object array with one list per row to `Storage.from_numpy()`
+or `numpy_to_column()`. With at least one string item, Arrow saves the column as
+`list<string>` and reads it back as an object array of Python lists. A `None`
+row, an empty list, and a list containing `None` remain distinct. Use
+`numpy_to_column(..., encoding="json")` for lists with mixed item types.
+
+#### Build storage from records
+
+`Storage.from_records()` accepts an iterable of parsed rows, such as JSONL
+records. Each row is a mapping with string keys and a non-None timestamp
+under the top-level `time` key, which defaults to `"time_s"`.
+
+```python
+from retriever.storage import Storage
+
+store = Storage.from_records([
+    {"time_s": 0.0, "sensor": {"temp": 18.0}, "channels": [1, 2]},
+    {"time_s": 0.1, "channels": [1]},
+])
+assert store.names == ("time_s", "sensor.temp", "channels")
+assert store["sensor.temp"].tolist() == [18.0, None]
+```
+
+Nested keys join with `sep="."` by default. Data columns follow first
+appearance, and lists stay as row values. A missing key or a `None` value
+uses the missing-value handling of `from_pylists()`. An empty mapping adds
+no column and leaves that row masked in any columns under the key. Distinct
+paths that produce the same name raise `ValueError`, as do empty inputs or
+missing times.
+
+## Recipes
+
+These recipes use bool Behaviors on a shared tick schedule. A missing sample
+ends an unbroken True run in both `held_for()` and `held_time()`.
+
+```python
+import math
+
+from retriever import Behavior, sim
+
+ticks = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25]
+x = Behavior.sampled(ticks, [True, None, True, False, True, True])
+y = Behavior.sampled(ticks, [True, None, False, False, None, False])
+b = Behavior.sampled(ticks, [None, False, True, None, False, True])
+d, T = 0.25, 0.5
+```
+
+### Reset-wins latch
+
+True sets the latch unless the reset is True on the same tick. A missing
+input cannot set it, and a missing reset leaves it latched.
+
+```python
+latched = (x & ~y.default(False)).latch(y)
+assert [latched.at(t) for t in ticks] == [False, False, True, True, True, True]
+```
+
+### Dwell that restarts on a start event
+
+Arming requires `d` seconds of uninterrupted active time, with the timer
+restarted by each True start sample. Missing active ends the run and missing
+start leaves its timer alone.
+
+```python
+active, start = x, y
+clock = Behavior.time().on(active)
+dwell = active.held_time().minimum((clock - clock.last_when(start)).default(math.inf))
+armed = (active & (dwell >= d)).default(False)
+assert [armed.at(t) for t in ticks] == [False, False, False, False, False, True]
+```
+
+### Hold the last known value through missing samples
+
+For a bool `fast`, the result becomes True once the last known value has
+stayed True for `d` seconds. Missing samples retain that value and a known
+False ends the run.
+
+```python
+fast = x
+held = fast.last_when(fast.is_set()).held_for(d)
+assert [held.at(t) for t in ticks] == [False, True, True, False, False, True]
+```
+
+### Time of the first True
+
+The first True captures its timestamp. Missing samples cannot trigger the
+capture, and after capture the timestamp stays available.
+
+```python
+L = b.latch()
+first = Behavior.time().on(b).last_when(L & ~L.prev(initial=False).default(False))
+assert first.at(0.25) is None
+assert first.at(1.25) == 0.5
+```
+
+### Any True in each slow window
+
+At slow tick `t_k`, read whether any sample was True in
+`(t_{k-1}, t_k]`. Each window needs a fast tick. A missing sample still
+counts as a tick for resetting the latch but cannot set it.
+
+```python
+any_since = b.latch(reset=sim.clock.window_start(b, period=T))
+assert [any_since.at(t) for t in (0.0, 0.5, 1.0)] == [False, True, False]
+```
+
+### Rising edge as a bool Behavior
+
+A True sample fires at the first tick or after a False or missing prior sample. A missing
+current sample gives missing if an edge is still possible.
+
+```python
+edge = x & ~x.prev(initial=False).default(False)
+assert [edge.at(t) for t in ticks] == [True, False, True, False, True, False]
+```
 
 For lineage (FRP behaviors and events, stepper semantics), see [Concepts and Lineage](concepts_lineage.md).
