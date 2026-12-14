@@ -211,7 +211,6 @@ The stepper is useful for “record once, debug many times” workflows:
 Library helpers (stepper-first):
 
 - Preferred: `Pipeline.record(path, steps=..., dt=...)` and `Pipeline.replay(handle, path=...)`.
-- Legacy stream-only helper: `Pipeline.record_to(handle, path, ...)`.
 - Low-level: `retriever.rt.stepper.EventStreamRecorder`, `save_timed_buffer`/`load_timed_buffer`, `replay_flow`.
 
 Perception example:
