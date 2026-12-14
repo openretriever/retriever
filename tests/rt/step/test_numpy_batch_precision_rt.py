@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from retriever import Behavior
-from retriever.rt.step import step_program
+from retriever.rt.step import Masked, step_program
 
 
 def _select_batch(a, b):
@@ -35,3 +35,62 @@ def test_numpy_batch_keeps_exact_promotions(a, b, dtype, values):
     assert result.data.dtype == dtype
     assert result.data.tolist() == values
     assert result.known.all()
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(("dtype", "initial", "base"), [
+    (np.uint64, -1, 2**63 + 1),
+    (np.uint64, 0, 2**63 + 1),
+    (np.int64, -1.0, 2**53 + 3),
+])
+def test_prev_keeps_integer_comparisons_when_another_row_starts(dtype, initial, base, strict):
+    counter = Behavior.sampled([0.0], np.array([1], dtype=dtype))
+    stale = counter <= counter.prev(initial)
+    program = step_program({"stale": stale, "seen": stale.on(counter).latch()},
+                           inputs={"x": counter}, schedule="tick", strict_inputs=strict)
+    assert program._numpy_batch_ok
+    state = None
+    for tick, (ids, values, expected, seen) in enumerate([
+        (["a", "b"], [base, 7], [False, False], [False, False]),
+        (["c", "a"], [0, base + 1], [initial == 0, False], [initial == 0, False]),
+        (["a", "c"], [base, 1], [True, False], [True, initial == 0]),
+        (["b", "a"], [1, base + 1], [False, False], [False, True]),
+    ]):
+        state, out = program.step_batch(state, tick, {"x": np.array(values, dtype=dtype)}, row_ids=ids)
+        for name, truth in (("stale", expected), ("seen", seen)):
+            assert out[name].known.all()
+            np.testing.assert_array_equal(out[name].data, truth)
+
+
+def test_prev_rejects_lossy_output_when_another_row_starts():
+    counter = Behavior.sampled([0.0], np.array([1], dtype=np.uint64))
+    program = step_program(counter.prev(-1), inputs={"x": counter}, schedule="tick")
+    column = {"x": np.array([2**63 + 1, 1], dtype=np.uint64)}
+    state, _ = program.step_batch(None, 0.0, column, row_ids=["a", "b"])
+    with pytest.raises(ValueError, match=r"^step_batch: output precision: "):
+        program.step_batch(state, 1.0, column, row_ids=["a", "c"])
+
+
+def test_prev_handles_masked_vectors_and_new_rows_without_changing_the_slot_dtype():
+    x = Behavior.sampled([0.0], np.zeros((1, 2), dtype=np.uint64))
+    prog = step_program(x > x.prev([-1, 0]), inputs={"x": x}, schedule="tick")
+    base = 2**63 + 1
+    old = Masked(np.array([[base, base]], dtype=np.uint64), np.array([[True, False]]))
+    state, _ = prog.step_batch(None, 0.0, {"x": old}, row_ids=["a"])
+    new = np.array([[0, 0], [base + 1, base + 1]], dtype=np.uint64)
+    state, out = prog.step_batch(state, 1.0, {"x": new}, row_ids=["b", "a"])
+    np.testing.assert_array_equal(out.known, [[True, True], [True, False]])
+    np.testing.assert_array_equal(out.data[out.known], [True, False, True])
+    _, out = prog.step_batch(state, 2.0, {"x": new + 1}, row_ids=["b", "a"])
+    assert out.data.all() and out.known.all()
+
+
+def test_prev_checks_only_retained_known_values_for_permissive_inputs():
+    x = Behavior.sampled([0.0], [1])
+    prog = step_program(x.prev(-1), inputs={"x": x}, schedule="tick")
+    values = np.array([2**63 + 1, 7], dtype=np.uint64)
+    state, _ = prog.step_batch(None, 0.0, {"x": values}, row_ids=["a", "b"])
+    _, out = prog.step_batch(state, 1.0, {"x": values}, row_ids=["c", "b"])
+    np.testing.assert_array_equal(out.data, [-1, 7])
+    with pytest.raises(ValueError, match=r"^step_batch: output precision: "):
+        prog.step_batch(state, 1.0, {"x": values}, row_ids=["a", "c"])

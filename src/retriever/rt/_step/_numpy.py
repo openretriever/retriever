@@ -1495,7 +1495,31 @@ def _batch_record_first(value: _BV, t: float, slot: Any, dtype: Any, path: str, 
     return unknown, k.copy(), first_false
 
 
-def _reorder_batch_slot(op: str, slot: Any, src_idx: Any, keep_mask: Any, node: Any = None) -> Any:
+def _prev_needs_exact_merge(dtype: Any, initial: Any) -> bool:
+    """Would a new row promote 64-bit integer history to floating point?"""
+    return dtype.kind in "iu" and dtype.itemsize == 8 and _np().promote_types(dtype, initial).kind == "f"
+
+
+def _prev_fill(data: Any, known: Any, initial: Any, kept: Any, compare_only: bool) -> Any:
+    """Keep integer comparisons exact when initializing newly added rows."""
+    if not _prev_needs_exact_merge(data.dtype, initial.dtype):
+        return initial
+    if compare_only:
+        # Even an exactly representable counter can round the next reading
+        # during comparison. Box only the temporary merge, never the slot.
+        return initial.astype(object)
+    # Permissive inputs can differ from the compiled dtype. Apply the same
+    # precision check as _batch_output, ignoring dropped and masked values.
+    np = _np()
+    target = np.promote_types(data.dtype, initial.dtype)
+    _, reason = _cast_array(data[kept][known[kept]], target, "iu", "integer", np)
+    if reason is not None:
+        raise ValueError(f"step_batch: output precision: {reason}")
+    return initial
+
+
+def _reorder_batch_slot(op: str, slot: Any, src_idx: Any, keep_mask: Any,
+                        node: Any = None, *, compare_only: bool = False) -> Any:
     """Reorder a vectorized batch slot to match new row_ids, resetting new rows to start state."""
     np = _np()
     if slot is _START:
@@ -1519,13 +1543,13 @@ def _reorder_batch_slot(op: str, slot: Any, src_idx: Any, keep_mask: Any, node: 
         )
     if op == "prev":
         d, k = slot
-        init_raw = node.params.get("initial")
-        if init_raw is None:
+        if keep_all:
+            return d[src_idx], k[src_idx]
+        init = _ingest(node.params.get("initial"))
+        if not init.p:
             return _gather(d, 0), _gather(k, False)
-        init_v = _ingest(init_raw)
-        if not init_v.p:
-            return _gather(d, 0), _gather(k, False)
-        return _gather(d, init_v.d), _gather(k, init_v.k)
+        fill = _prev_fill(d, k, init.d, src_idx[keep_mask], compare_only)
+        return _gather(d, fill), _gather(k, init.k)
     if op == "rising":
         return _gather(slot, False)
     if op in ("held_time", "held_for"):
