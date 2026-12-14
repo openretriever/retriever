@@ -8,6 +8,7 @@ Orchestrates dora dataflow lifecycle:
 4. Manage shutdown
 """
 
+from dataclasses import replace
 import logging
 import subprocess
 import tempfile
@@ -15,13 +16,18 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from retriever.config import get_global_config
-from retriever.ir.core import IR, IRNode, IREdge, IRVizPolicy
+from retriever.ir.core import IR, IRNode
+from retriever.rt.backend._shared import (
+    extract_control_queues,
+    get_worker_log_params,
+    resolve_viz_policy,
+    stop_executors,
+    wait_for_executors,
+)
 from retriever.rt.backend.dora.compiler import compile_and_validate, get_node_paths
 from retriever.rt.backend.dora.executor import DoraExecutor
 from retriever.rt.backend.interface import ExecutionEngine
 from retriever.rt.lifecycle import is_main_thread_flow_node
-from retriever.rt.logging.manager import LogManager
 
 logger = logging.getLogger(__name__)
 
@@ -203,33 +209,13 @@ class DoraEngine(ExecutionEngine):
                 )
 
         # Create executor with logging params
-        log_params = None
-        if LogManager.is_initialized():
-            log_manager = LogManager()
-            log_params = {
-                "queue": log_manager.get_queue(),
-                "config": log_manager.get_config(),
-                "log_dir": log_manager.get_log_dir(),
-            }
+        log_params = get_worker_log_params()
 
         # Extract control queue references (not the channel object itself)
         # Queues must be inherited, not pickled
-        control_cmd_queue = None
-        control_resp_queue = None
-        control_log_queue = None
-        if "control_channel" in self.config:
-            ctrl_chan = self.config["control_channel"]
-            if hasattr(ctrl_chan, 'register_node'):
-                ctrl_chan.register_node(node.id)
-                control_cmd_queue = ctrl_chan.get_node_command_queue(node.id)
-                control_resp_queue = ctrl_chan.response_queue
-                if hasattr(ctrl_chan, "log_queue"):
-                    control_log_queue = ctrl_chan.log_queue
-            elif hasattr(ctrl_chan, 'command_queue') and hasattr(ctrl_chan, 'response_queue'):
-                control_cmd_queue = ctrl_chan.command_queue
-                control_resp_queue = ctrl_chan.response_queue
-                if hasattr(ctrl_chan, "log_queue"):
-                    control_log_queue = ctrl_chan.log_queue
+        control_cmd_queue, control_resp_queue, control_log_queue = extract_control_queues(
+            self.config, node.id
+        )
 
         executor = DoraExecutor(
             node_id=node.id,
@@ -252,28 +238,10 @@ class DoraEngine(ExecutionEngine):
     def _resolve_node_viz_policy(self, node: IRNode) -> IRNode:
         if node.viz_policy is not None:
             return node
-        default_viz = get_global_config().get("default_viz")
-        if default_viz is None:
+        policy = resolve_viz_policy(node)
+        if policy is None:
             return node
-        return IRNode(
-            id=node.id,
-            type=node.type,
-            module=node.module,
-            init_config=node.init_config,
-            config=node.config,
-            viz_policy=IRVizPolicy(
-                enabled=True,
-                hz=default_viz.hz,
-                fields=list(default_viz.fields) if default_viz.fields is not None else None,
-                path=default_viz.path,
-            ),
-            inputs=node.inputs,
-            outputs=node.outputs,
-            successors=node.successors,
-            predecessors=node.predecessors,
-            service_handlers=node.service_handlers,
-            service_callers=node.service_callers,
-        )
+        return replace(node, viz_policy=policy)
 
     def start(self) -> None:
         """Start dora dataflow and all executors."""
@@ -443,20 +411,7 @@ class DoraEngine(ExecutionEngine):
             return
 
         logger.info("Stopping all executors")
-
-        # Signal all executors to stop
-        for executor in self.executors:
-            if executor.is_alive():
-                executor.stop()
-
-        # Wait for executors to terminate
-        for executor in self.executors:
-            executor.join(timeout=5.0)
-            if executor.is_alive():
-                logger.warning(f"Force terminating executor: {executor.name}")
-                executor.terminate()
-                executor.join()
-
+        stop_executors(self.executors)
         self._running = False
         logger.info("All executors stopped")
 
@@ -548,19 +503,7 @@ class DoraEngine(ExecutionEngine):
         Args:
             timeout: Optional timeout in seconds
         """
-        if not self._running:
-            logger.warning("Engine not running")
-            return
-
-        logger.info("Waiting for execution")
-
-        start_time = time.time()
-
-        while self.is_alive():
-            if timeout and (time.time() - start_time) >= timeout:
-                logger.warning("Wait timeout reached")
-                return
-            time.sleep(0.1)
+        wait_for_executors(self.executors, self._running, timeout=timeout, sleep_fn=time.sleep)
 
     def is_alive(self) -> bool:
         """Check if any executor is still alive."""

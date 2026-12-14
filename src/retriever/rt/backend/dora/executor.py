@@ -7,27 +7,32 @@ Flow.step() may yield ServiceCall for async RPC - executor drives the generator.
 
 import time
 import uuid
-import types
 import dora
 import multiprocessing
 from typing import Dict, List, Optional, Any, Generator
 
-from retriever.config import get_global_config
 from retriever.flow.base import Flow
 from retriever.flow.clock import Clock
 from retriever.ir.core import IRNode, IRVizPolicy
 from retriever.rt.step import IOStep
 from retriever.flow.adapter import Adapter
 from retriever.flow.service import ServiceCall, parse_service_id
+from retriever.rt.backend._shared import (
+    build_rerun_path,
+    configure_worker_logging,
+    ensure_runtime_flow_initialized,
+    poll_control_command,
+    reset_adapters,
+    resolve_viz_policy,
+    setup_worker_control_channel,
+    shutdown_worker_otel,
+)
 from retriever.rt.backend.interface import Executor
 from retriever.rt.backend.dora.channel import DoraSubscriber, DoraPublisher
 from retriever.rt.backend.dora.scheduler import DoraScheduler
 from retriever.rt.backend.dora.serde import serialize_arrow, deserialize_arrow
 from retriever.rt.backend.dora.telemetry import DoraTelemetryWriter
 from retriever.error import FlowError, RTError, ErrCode
-from retriever.rt.lifecycle import instantiate_flow_from_node, initialize_flow_runtime
-from retriever.rt.logging.worker import configure_worker
-from retriever.rt.logging.handlers.otel import shutdown_otel
 
 # Control system (optional)
 try:
@@ -126,45 +131,17 @@ class DoraExecutor(multiprocessing.Process, Executor):
         return self.node_id
 
     def _ensure_runtime_flow_initialized(self) -> None:
-        if self.flow is None:
-            if self.flow_node is None:
-                raise RuntimeError(
-                    f"[{self.node_id}] No flow instance or flow node spec was provided"
-                )
-            self.flow = instantiate_flow_from_node(self.flow_node)
-
-        if CONTROL_AVAILABLE:
-            self._is_controllable = isinstance(self.flow, Controllable)
-        else:
-            self._is_controllable = False
-
-        initialize_flow_runtime(self.flow)
+        self.flow, self._is_controllable = ensure_runtime_flow_initialized(
+            self.node_id, self.flow, self.flow_node
+        )
 
     def _handle_control_messages(self) -> bool:
-        """
-        Check for and handle control messages (pause, resume, reset, etc.).
-
-        Returns:
-            False if executor should stop, True otherwise.
-        """
-        if not self._control_channel or not CONTROL_AVAILABLE:
+        """Check for and handle control messages; return False if executor should stop."""
+        if not CONTROL_AVAILABLE:
             return True
-
-        # Non-blocking check for commands
-        message = self._control_channel.receive_command(timeout=0)
-        if message is None:
-            return True
-
-        # Check if message is for this node or all nodes
-        if message.target and message.target != self.node_id:
-            return True
-
-        # Handle command
-        response = self._handle_control_command(message)
-        self._control_channel.send_response(response)
-
-        # STOP command returns False
-        return message.command != ControlCommand.STOP
+        return poll_control_command(
+            self.node_id, self._control_channel, self._handle_control_command
+        )
 
     def _handle_control_command(self, message) -> ControlResponse:
         """Handle a specific control command."""
@@ -247,29 +224,11 @@ class DoraExecutor(multiprocessing.Process, Executor):
         return True
 
     def _reset_adapters(self) -> None:
-        """
-        Reset all adapters to clear their internal state.
-
-        Adapters like Hold maintain state (last value, timestamps)
-        that should be cleared during pipeline reset.
-        """
-        for port_name, adapter in self.adapters.items():
-            if hasattr(adapter, 'reset'):
-                adapter.reset()
-                logger.debug(f"[{self.node_id}] Reset adapter for '{port_name}'")
+        """Reset all adapters to clear their internal state."""
+        reset_adapters(self.node_id, self.adapters)
 
     def _resolve_node_viz_policy(self) -> Optional[IRVizPolicy]:
-        if self.flow_node is not None and self.flow_node.viz_policy is not None:
-            return self.flow_node.viz_policy
-        default_viz = get_global_config().get("default_viz")
-        if default_viz is None:
-            return None
-        return IRVizPolicy(
-            enabled=True,
-            hz=default_viz.hz,
-            fields=list(default_viz.fields) if default_viz.fields is not None else None,
-            path=default_viz.path,
-        )
+        return resolve_viz_policy(self.flow_node)
 
     def run(self) -> None:
         """
@@ -289,39 +248,16 @@ class DoraExecutor(multiprocessing.Process, Executor):
         6. Finalize flow (flow.finalize())
         7. Shutdown OTel
         """
-        # Configure logging for this worker process
-        if self.log_params:
-            flow_type_name = (
-                type(self.flow).__name__
-                if self.flow is not None
-                else (self.flow_node.type if self.flow_node is not None else "UnknownFlow")
-            )
-            configure_worker(
-                self.node_id,
-                flow_type_name,
-                self.log_params['queue'],
-                self.log_params['config'],
-                self.log_params['log_dir'],
-            )
+        configure_worker_logging(self.node_id, self.flow, self.flow_node, self.log_params)
 
-        # Create control channel from queues (now that we're in the child process)
-        if self._control_channel is None and self._control_command_queue is not None and self._control_response_queue is not None:
-            from retriever.rt.control.channel import MPControlChannel
-            self._control_channel = MPControlChannel(
+        if CONTROL_AVAILABLE:
+            self._control_channel = setup_worker_control_channel(
+                self.node_id,
+                self._control_channel,
                 self._control_command_queue,
                 self._control_response_queue,
                 self._control_log_queue,
             )
-
-        # Wrap stdout/stderr for output capture (if control enabled)
-        if self._control_channel and CONTROL_AVAILABLE:
-            try:
-                import sys
-                from retriever.rt.control.output_capture import FlowOutputCapture
-                sys.stdout = FlowOutputCapture(self.node_id, self._control_channel, "stdout")
-                sys.stderr = FlowOutputCapture(self.node_id, self._control_channel, "stderr")
-            except Exception as e:
-                logger.warning(f"[{self.node_id}] Failed to enable output capture: {e}")
 
         logger.info(f"[{self.node_id}] Starting DoraExecutor")
         self._telemetry.emit(
@@ -358,11 +294,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
                     DoraPublisher(
                         self._send_output,
                         port,
-                        rerun_path=(
-                            f"{resolved_viz_policy.path}/{port}"
-                            if resolved_viz_policy is not None and resolved_viz_policy.path
-                            else f"flows/{self.node_id}/output/{port}"
-                        ),
+                        rerun_path=build_rerun_path(self.node_id, port, resolved_viz_policy),
                         rerun_policy=resolved_viz_policy,
                     )
                 ]
@@ -430,8 +362,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
                 payload={"state": "stopped"},
             )
             # Flush OTel before exit only if it was enabled/configured for this worker.
-            if self.log_params and getattr(self.log_params.get("config"), "otel_enabled", False):
-                shutdown_otel()
+            shutdown_worker_otel(self.log_params)
 
     def _next_event(self) -> Optional[Dict[str, Any]]:
         """Get next event from dora node."""

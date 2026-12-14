@@ -4,11 +4,11 @@ MPScheduler - Scheduler implementation for multiprocessing backend.
 Sleep-based timing for Rate, connection.wait() for Trigger/Hybrid.
 """
 
-import math
 import time
 from typing import Dict
 from multiprocessing.connection import wait as connection_wait
 from retriever.flow.clock import Clock, Rate, Trigger, Hybrid, Synchronized
+from retriever.rt.backend._shared import check_arrival, check_synchronized
 from retriever.rt.backend.interface import Scheduler, ScheduleResult, Subscriber
 from retriever.error import RTError, ErrCode
 
@@ -47,15 +47,7 @@ class MPScheduler(Scheduler):
         self, inputs: Dict[str, Subscriber], fields: list
     ) -> ScheduleResult:
         """Check new_arrival on fields, return result if found."""
-        for field in fields:
-            if field in inputs:
-                if inputs[field].new_arrival():
-                    return ScheduleResult(
-                        should_execute=True,
-                        fields_to_sample=[field],
-                        now=time.time(),
-                    )
-        return ScheduleResult(should_execute=False)
+        return check_arrival(inputs, fields)
 
     def next(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
         """
@@ -138,7 +130,7 @@ class MPScheduler(Scheduler):
         fields = self.clock.fields
 
         # Check for leftover arrivals (data already in buffer)
-        result = self._check_arrival(inputs, fields)
+        result = check_arrival(inputs, fields)
         if result.should_execute:
             return result
 
@@ -153,45 +145,12 @@ class MPScheduler(Scheduler):
 
         # Drain all inputs and check for arrivals
         self._drain_all(inputs)
-        return self._check_arrival(inputs, fields)
+        return check_arrival(inputs, fields)
 
     def _check_synchronized(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
         """Check if ALL trigger fields have a matching timestamp (Synchronized logic)."""
-        candidates = None
-        
-        for field in self.clock.fields:
-            if field not in inputs:
-                return ScheduleResult(should_execute=False)
-                
-            buffer = inputs[field].get_all()
-            if not buffer:
-                return ScheduleResult(should_execute=False)
-                
-            # Extract timestamps
-            timestamps = {ts for ts, _ in buffer}
-            
-            if candidates is None:
-                candidates = timestamps
-            else:
-                candidates &= timestamps
-                
-        if not candidates:
-            return ScheduleResult(should_execute=False)
-            
-        # Found common timestamps. Peeking does not consume, so track the last
-        # executed timestamp in next_tick to avoid re-executing the same one.
-        sorted_ts = sorted(ts for ts in candidates if math.isfinite(ts))
-
-        for ts in sorted_ts:
-            if self.next_tick is None or ts > self.next_tick:
-                self.next_tick = ts
-                return ScheduleResult(
-                    should_execute=True,
-                    fields_to_sample=self.clock.fields,
-                    now=ts
-                )
-                
-        return ScheduleResult(should_execute=False)
+        result, self.next_tick = check_synchronized(inputs, self.clock.fields, self.next_tick)
+        return result
 
     def _next_synchronized(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
         """Block until synchronized data available."""
@@ -265,7 +224,7 @@ class MPScheduler(Scheduler):
             )
 
         # Check for leftover trigger arrivals (data already in buffer)
-        result = self._check_arrival(inputs, trigger_fields)
+        result = check_arrival(inputs, trigger_fields)
         if result.should_execute:
             return result
 
@@ -279,7 +238,7 @@ class MPScheduler(Scheduler):
 
         # Drain all inputs and check for trigger arrivals
         self._drain_all(inputs)
-        result = self._check_arrival(inputs, trigger_fields)
+        result = check_arrival(inputs, trigger_fields)
         if result.should_execute:
             return result
 
