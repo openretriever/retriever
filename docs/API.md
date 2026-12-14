@@ -52,25 +52,33 @@ Guide: `docs/guide_flow.md`.
 
 Import path:
 ```python
-import retriever  # Global namespace
+from retriever.flow.pipeline import (
+    clear_default_pipeline,
+    connect,
+    default_pipeline,
+    reset,
+    reset_default_pipeline,
+    run,
+    step,
+)
 ```
 
 This is a notebook/REPL convenience layer, not the primary shared-example surface.
 Use it when you want a temporary thread-local graph without naming a `Pipeline`.
 
-- `retriever.connect(src, dst, map=None, sync=None)`: connects two `TemporalFlow`s on the thread-local default pipeline
-- `retriever.default_pipeline()`: returns the current thread-local pipeline, creating one lazily if needed
-- `retriever.clear_default_pipeline()`: drops the current thread-local handle
-- `retriever.reset_default_pipeline()`: eagerly creates a fresh empty default pipeline
-- `retriever.run(...)`: runs the thread-local default pipeline
-- `retriever.step(dt=0.1)`: manually steps the default pipeline in-process
-- `retriever.reset()`: resets the default pipeline state
+- `connect(src, dst, map=None, sync=None)`: connects two `TemporalFlow`s on the thread-local default pipeline
+- `default_pipeline()`: returns the current thread-local pipeline, creating one lazily if needed
+- `clear_default_pipeline()`: drops the current thread-local handle
+- `reset_default_pipeline()`: eagerly creates a fresh empty default pipeline
+- `run(...)`: runs the thread-local default pipeline
+- `step(dt=0.1)`: manually steps the default pipeline in-process
+- `reset()`: resets the default pipeline state
 
 For scripts and shared examples, prefer explicit `Pipeline(...)` plus `pipe.run(...)`,
 `pipe.step(...)`, and `pipe.reset_stepper()`.
 
-If you need a clean slate before wiring new notebook cells, prefer `retriever.reset_default_pipeline()`.
-If you only want to drop the current thread-local handle and let Retriever recreate it later, use `retriever.clear_default_pipeline()`.
+If you need a clean slate before wiring new notebook cells, prefer `reset_default_pipeline()`.
+If you only want to drop the current thread-local handle and let Retriever recreate it later, use `clear_default_pipeline()`.
 
 ---
 

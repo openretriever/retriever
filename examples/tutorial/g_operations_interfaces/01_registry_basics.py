@@ -22,14 +22,14 @@ import retriever
 from retriever.flow import Flow, Pipeline, Rate, Trigger, Latest, compose
 
 
-CounterValue = retriever.register_type(
+CounterValue = retriever.registry.register_type(
     "CounterValue",
     category="examples",
     description="Tiny demo type",
 )(compose("CounterValue", value=int))
 
 
-@retriever.register_flow("counter", category="examples", description="Counts up each tick")
+@retriever.registry.register_flow("counter", category="examples", description="Counts up each tick")
 class Counter(Flow[None, CounterValue]):
     def reset(self) -> None:
         self.i = 0
@@ -39,20 +39,20 @@ class Counter(Flow[None, CounterValue]):
         return CounterValue(value=self.i)
 
 
-@retriever.register_flow("printer", category="examples", description="Prints values")
+@retriever.registry.register_flow("printer", category="examples", description="Prints values")
 class Printer(Flow[CounterValue, None]):
     def step(self, input: CounterValue) -> None:
         print(f"[printer] value={input.value}")
         return None
 
 
-@retriever.register_pipeline("registry_demo", category="examples", description="Pipeline registered by name")
+@retriever.registry.register_pipeline("registry_demo", category="examples", description="Pipeline registered by name")
 def build_registry_demo_ir():
     pipe = Pipeline("registry_demo")
 
     # Get flows from the registry (instances).
-    counter = retriever.get_flow("counter") @ Rate(hz=10)
-    printer = retriever.get_flow("printer") @ Trigger("value")
+    counter = retriever.registry.get_flow("counter") @ Rate(hz=10)
+    printer = retriever.registry.get_flow("printer") @ Trigger("value")
 
     pipe.connect(counter, printer, sync=Latest())
     return pipe.validate()
@@ -60,22 +60,22 @@ def build_registry_demo_ir():
 
 def main() -> None:
     print("=== Types ===")
-    print("registered type names:", sorted(retriever.list_types().keys())[:10], "...")
-    T = retriever.get_type("CounterValue")
+    print("registered type names:", sorted(retriever.registry.list_types().keys())[:10], "...")
+    T = retriever.registry.get_type("CounterValue")
     print("get_type('CounterValue'):", T)
-    print("get_type_info('CounterValue'):", retriever.get_type_info("CounterValue"))
+    print("get_type_info('CounterValue'):", retriever.registry.get_type_info("CounterValue"))
 
     print("\n=== Flows ===")
-    flows = retriever.list_flows(category="examples")
+    flows = retriever.registry.list_flows(category="examples")
     print("examples flows:", sorted(flows.keys()))
 
     print("\n=== Pipelines ===")
-    pipes = retriever.list_pipelines(category="examples")
+    pipes = retriever.registry.list_pipelines(category="examples")
     print("examples pipelines:", sorted(pipes.keys()))
 
-    ir = retriever.build_ir("registry_demo")
+    ir = retriever.registry.build_ir("registry_demo")
     print(f"[IR] name={ir.metadata.name!r} nodes={len(ir.nodes)} edges={len(ir.edges)}")
-    surface = retriever.build_pipeline_surface("registry_demo")
+    surface = retriever.registry.build_pipeline_surface("registry_demo")
     print(
         "[surface] inputs=",
         [(port.node_type, port.port) for port in surface.inputs],
@@ -85,8 +85,8 @@ def main() -> None:
 
     print("\n=== Run (in-process stepper, 3 steps) ===")
     pipe = Pipeline("registry_demo_stepper")
-    counter = retriever.get_flow("counter") @ Rate(hz=10)
-    printer = retriever.get_flow("printer") @ Trigger("value")
+    counter = retriever.registry.get_flow("counter") @ Rate(hz=10)
+    printer = retriever.registry.get_flow("printer") @ Trigger("value")
     pipe.connect(counter, printer, sync=Latest())
     try:
         for i in range(3):

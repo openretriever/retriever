@@ -66,9 +66,9 @@ def main() -> None:
     out_path = Path("logs/tutorial_spatial_types/tut037_spatial_type_summary.json")
 
     public_cls = PoseStamped
-    registry_cls = retriever.get_type("PoseStamped")
+    registry_cls = retriever.registry.get_type("PoseStamped")
     print("=== Registry Parity ===")
-    print(f"PoseStamped import == get_type('PoseStamped'): {public_cls is registry_cls}")
+    print(f"PoseStamped import == registry.get_type('PoseStamped'): {public_cls is registry_cls}")
 
     pipe = Pipeline("tut037_spatial_types")
     src = PoseSource() @ Rate(hz=5)
