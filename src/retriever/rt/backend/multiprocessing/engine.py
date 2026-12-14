@@ -7,13 +7,19 @@ Orchestrates pipeline execution using Python's multiprocessing module.
 import time
 from typing import Dict, List, Any, Optional
 
-from retriever.config import get_global_config
-from retriever.ir.core import IR, IRNode, IREdge, IRVizPolicy
+from retriever.ir.core import IR, IRNode, IRVizPolicy
+from retriever.rt.backend._shared import (
+    build_rerun_path,
+    extract_control_queues,
+    get_worker_log_params,
+    resolve_viz_policy,
+    stop_executors,
+    wait_for_executors,
+)
 from retriever.rt.backend.interface import ExecutionEngine
 from retriever.rt.backend.multiprocessing.channel import MPChannel
 from retriever.rt.backend.multiprocessing.executor import MPExecutor
 from retriever.rt.backend.multiprocessing.mp_context import MP_CTX
-from retriever.rt.logging.manager import LogManager
 
 import logging
 logger = logging.getLogger(__name__)
@@ -122,12 +128,9 @@ class MPEngine(ExecutionEngine):
                     # Support broadcasting
                     if port_name not in outputs:
                         outputs[port_name] = []
-                        root_path = (
-                            resolved_viz_policy.path
-                            if resolved_viz_policy is not None and resolved_viz_policy.path
-                            else f"flows/{node.id}/output"
+                        channel.rerun_path = build_rerun_path(
+                            node.id, port_name, resolved_viz_policy
                         )
-                        channel.rerun_path = f"{root_path}/{port_name}"
                         channel.rerun_policy = resolved_viz_policy
                     else:
                         channel.rerun_path = None
@@ -135,35 +138,13 @@ class MPEngine(ExecutionEngine):
                     outputs[port_name].append(channel)
 
             # Create executor with logging params
-            log_params = None
-            if LogManager.is_initialized():
-                log_manager = LogManager()
-                log_params = {
-                    'queue': log_manager.get_queue(),
-                    'config': log_manager.get_config(),
-                    'log_dir': log_manager.get_log_dir(),
-                }
+            log_params = get_worker_log_params()
 
             # Extract control queue references (not the channel object itself)
             # Queues must be inherited, not pickled
-            control_cmd_queue = None
-            control_resp_queue = None
-            control_log_queue = None
-            if "control_channel" in self.config:
-                ctrl_chan = self.config["control_channel"]
-                if hasattr(ctrl_chan, 'register_node'):
-                    # Per-node queue channel: register this node and get its queue
-                    ctrl_chan.register_node(node.id)
-                    control_cmd_queue = ctrl_chan.get_node_command_queue(node.id)
-                    control_resp_queue = ctrl_chan.response_queue
-                    if hasattr(ctrl_chan, "log_queue"):
-                        control_log_queue = ctrl_chan.log_queue
-                elif hasattr(ctrl_chan, 'command_queue') and hasattr(ctrl_chan, 'response_queue'):
-                    # Legacy shared queue channel
-                    control_cmd_queue = ctrl_chan.command_queue
-                    control_resp_queue = ctrl_chan.response_queue
-                    if hasattr(ctrl_chan, "log_queue"):
-                        control_log_queue = ctrl_chan.log_queue
+            control_cmd_queue, control_resp_queue, control_log_queue = extract_control_queues(
+                self.config, node.id
+            )
 
             executor = MPExecutor(
                 node_id=node.id,
@@ -182,17 +163,7 @@ class MPEngine(ExecutionEngine):
             logger.debug(f"Created executor for {node.id}")
 
     def _resolve_node_viz_policy(self, node: IRNode) -> Optional[IRVizPolicy]:
-        if node.viz_policy is not None:
-            return node.viz_policy
-        default_viz = get_global_config().get("default_viz")
-        if default_viz is None:
-            return None
-        return IRVizPolicy(
-            enabled=True,
-            hz=default_viz.hz,
-            fields=list(default_viz.fields) if default_viz.fields is not None else None,
-            path=default_viz.path,
-        )
+        return resolve_viz_policy(node)
 
     def start(self):
         """Start all executors."""
@@ -214,20 +185,7 @@ class MPEngine(ExecutionEngine):
             return
 
         logger.info("Stopping all executors")
-
-        # Signal all executors to stop
-        for executor in self.executors:
-            if executor.is_alive():
-                executor.stop()
-
-        # Wait for executors to terminate
-        for executor in self.executors:
-            executor.join(timeout=5.0)
-            if executor.is_alive():
-                logger.warning(f"Force terminating executor: {executor.name}")
-                executor.terminate()
-                executor.join()
-
+        stop_executors(self.executors)
         self._running = False
         logger.info("All executors stopped")
 
@@ -240,19 +198,7 @@ class MPEngine(ExecutionEngine):
         Args:
             timeout: Optional timeout in seconds
         """
-        if not self._running:
-            logger.warning("Engine not running")
-            return
-
-        logger.info("Waiting for execution")
-
-        start_time = time.time()
-
-        while self.is_alive():
-            if timeout and (time.time() - start_time) >= timeout:
-                logger.warning("Wait timeout reached")
-                return
-            time.sleep(0.1)
+        wait_for_executors(self.executors, self._running, timeout=timeout, sleep_fn=time.sleep)
 
     def is_alive(self) -> bool:
         """Check if any executor is still alive."""

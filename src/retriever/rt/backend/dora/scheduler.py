@@ -4,11 +4,11 @@ DoraScheduler - Scheduler implementation for dora backend.
 Non-blocking event-driven scheduling with external tick events.
 """
 
-import math
 import time
 from typing import Dict, Any, Optional
 
 from retriever.flow.clock import Clock, Rate, Trigger, Hybrid
+from retriever.rt.backend._shared import check_arrival, check_synchronized
 from retriever.rt.backend.interface import Scheduler, ScheduleResult, Subscriber
 from retriever.error import RTError, ErrCode
 
@@ -160,52 +160,12 @@ class DoraScheduler(Scheduler):
 
     def _check_trigger(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
         """Check if any trigger field has new data."""
-        for field in self.clock.fields:
-            if field in inputs and inputs[field].new_arrival():
-                return ScheduleResult(
-                    should_execute=True,
-                    fields_to_sample=[field],
-                    now=time.time(),
-                )
-        return ScheduleResult(should_execute=False)
-        
+        return check_arrival(inputs, self.clock.fields)
+
     def _check_synchronized(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
         """Check if ALL trigger fields have a matching timestamp."""
-        # 1. Collect all timestamps for each required field
-        candidates = None
-        
-        for field in self.clock.fields:
-            if field not in inputs:
-                return ScheduleResult(should_execute=False)
-                
-            buffer = inputs[field].get_all()
-            if not buffer:
-                return ScheduleResult(should_execute=False)
-                
-            # Extract timestamps
-            timestamps = {ts for ts, _ in buffer}
-            
-            if candidates is None:
-                candidates = timestamps
-            else:
-                candidates &= timestamps
-                
-        if not candidates:
-            return ScheduleResult(should_execute=False)
-            
-        # Found common timestamps!
-        sorted_ts = sorted(ts for ts in candidates if math.isfinite(ts))
-        
-        for ts in sorted_ts:
-            if self._last_tick_ts is None or ts > self._last_tick_ts:
-                self._last_tick_ts = ts
-                return ScheduleResult(
-                    should_execute=True,
-                    fields_to_sample=self.clock.fields,
-                    now=ts
-                )
-        
-        return ScheduleResult(should_execute=False)
+        result, self._last_tick_ts = check_synchronized(inputs, self.clock.fields, self._last_tick_ts)
+        return result
 
     def _check_hybrid(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
         """Check tick or trigger fields."""
@@ -222,12 +182,4 @@ class DoraScheduler(Scheduler):
             )
 
         # Check trigger fields
-        for field in self.clock.trigger_fields:
-            if field in inputs and inputs[field].new_arrival():
-                return ScheduleResult(
-                    should_execute=True,
-                    fields_to_sample=[field],
-                    now=time.time(),
-                )
-
-        return ScheduleResult(should_execute=False)
+        return check_arrival(inputs, self.clock.trigger_fields)

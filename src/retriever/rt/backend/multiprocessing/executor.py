@@ -10,13 +10,18 @@ from retriever.flow.base import Flow
 from retriever.flow.clock import Clock
 from retriever.flow.adapter import Adapter
 from retriever.ir.core import IRNode
+from retriever.rt.backend._shared import (
+    configure_worker_logging,
+    ensure_runtime_flow_initialized,
+    poll_control_command,
+    reset_adapters,
+    setup_worker_control_channel,
+    shutdown_worker_otel,
+)
 from retriever.rt.backend.interface import Executor, Subscriber, Publisher
-from retriever.rt.lifecycle import instantiate_flow_from_node, initialize_flow_runtime
 from retriever.rt.backend.multiprocessing.mp_context import MP_CTX
 from retriever.rt.backend.multiprocessing.scheduler import MPScheduler
 from retriever.rt.step import IOStep
-from retriever.rt.logging.worker import configure_worker
-from retriever.rt.logging.handlers.otel import shutdown_otel
 
 import logging
 logger = logging.getLogger(__name__)
@@ -99,48 +104,15 @@ class MPExecutor(MP_CTX.Process, Executor):
         return self.node_id
 
     def _ensure_runtime_flow_initialized(self) -> None:
-        if self.flow is None:
-            if self.flow_node is None:
-                raise RuntimeError(
-                    f"[{self.node_id}] No flow instance or flow node spec was provided"
-                )
-            self.flow = instantiate_flow_from_node(self.flow_node)
-
-        if CONTROL_AVAILABLE:
-            self._is_controllable = isinstance(self.flow, Controllable)
-        else:
-            self._is_controllable = False
-
-        initialize_flow_runtime(self.flow)
+        ensure_runtime_flow_initialized(self)
 
     def _process_control_commands(self) -> bool:
-        """
-        Process any pending control commands.
-
-        Returns:
-            False if executor should stop, True otherwise.
-        """
-        if not self._control_channel or not CONTROL_AVAILABLE:
+        """Process any pending control commands; return False if executor should stop."""
+        if not CONTROL_AVAILABLE:
             return True
-
-        # Non-blocking check for commands
-        message = self._control_channel.receive_command(timeout=0)
-        if message is None:
-            return True
-
-        # Check if this command targets us (with per-node queues, this should always match)
-        if message.target is not None and message.target != self.node_id:
-            return True
-
-        # Handle command
-        response = self._handle_control_command(message)
-        self._control_channel.send_response(response)
-
-        # STOP command returns False
-        if message.command == ControlCommand.STOP:
-            return False
-
-        return True
+        return poll_control_command(
+            self.node_id, self._control_channel, self._handle_control_command
+        )
 
     def _handle_control_command(self, message: ControlMessage) -> ControlResponse:
         """Handle a single control command."""
@@ -265,16 +237,8 @@ class MPExecutor(MP_CTX.Process, Executor):
                 logger.info(f"[{self.node_id}] Cleared {count} stale messages from '{port_name}'")
 
     def _reset_adapters(self) -> None:
-        """
-        Reset all adapters to clear their internal state.
-
-        Adapters like Hold maintain state (last value, timestamps)
-        that should be cleared during pipeline reset.
-        """
-        for port_name, adapter in self.adapters.items():
-            if hasattr(adapter, 'reset'):
-                adapter.reset()
-                logger.debug(f"[{self.node_id}] Reset adapter for '{port_name}'")
+        """Reset all adapters to clear their internal state."""
+        reset_adapters(self.node_id, self.adapters)
 
     def run(self):
         """
@@ -292,39 +256,16 @@ class MPExecutor(MP_CTX.Process, Executor):
         5. Finalize flow (flow.finalize())
         6. Shutdown OTel
         """
-        # Configure logging for this worker process
-        if self.log_params:
-            flow_type_name = (
-                type(self.flow).__name__
-                if self.flow is not None
-                else (self.flow_node.type if self.flow_node is not None else "UnknownFlow")
-            )
-            configure_worker(
-                self.node_id,
-                flow_type_name,
-                self.log_params['queue'],
-                self.log_params['config'],
-                self.log_params['log_dir'],
-            )
+        configure_worker_logging(self.node_id, self.flow, self.flow_node, self.log_params)
 
-        # Create control channel from queues (now that we're in the child process)
-        if self._control_channel is None and self._control_command_queue is not None and self._control_response_queue is not None:
-            from retriever.rt.control.channel import MPControlChannel
-            self._control_channel = MPControlChannel(
+        if CONTROL_AVAILABLE:
+            self._control_channel = setup_worker_control_channel(
+                self.node_id,
+                self._control_channel,
                 self._control_command_queue,
                 self._control_response_queue,
                 self._control_log_queue,
             )
-
-        # Wrap stdout/stderr for output capture (if control enabled)
-        if self._control_channel and CONTROL_AVAILABLE:
-            try:
-                import sys
-                from retriever.rt.control.output_capture import FlowOutputCapture
-                sys.stdout = FlowOutputCapture(self.node_id, self._control_channel, "stdout")
-                sys.stderr = FlowOutputCapture(self.node_id, self._control_channel, "stderr")
-            except Exception as e:
-                logger.warning(f"[{self.node_id}] Failed to enable output capture: {e}")
 
         tracer = None
         try:
@@ -402,8 +343,7 @@ class MPExecutor(MP_CTX.Process, Executor):
                 self.flow.finalize()
             logger.info(f"[{self.node_id}] MPExecutor terminated")
             # Flush OTel before exit only if it was enabled/configured for this worker.
-            if self.log_params and getattr(self.log_params.get("config"), "otel_enabled", False):
-                shutdown_otel()
+            shutdown_worker_otel(self.log_params)
 
     def stop(self):
         """Signal executor to stop gracefully."""
