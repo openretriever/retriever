@@ -1175,10 +1175,20 @@ class StepProgram:
                                          np.asarray([True], dtype=bool), float(t))
                 values[i] = tick_bv
             elif node.slot is None:
-                if op in _ARITH:
+                if op in _ARITH and all(a.d.ndim == 1 for a in args):
+                    s = node.stream
+                    values[i] = _numpy._batch_scalar_binop(
+                        _ARITH[op], args[0], args[1], batch_size, mask_zero_divisor=op == "truediv",
+                        bounds=_bv.int_result_bounds(op, s.dtype, s.shape), op=op, dtype=s.dtype)
+                elif op in _ARITH:
                     div = op == "truediv"
                     values[i] = _numpy._batch_binop(
                         _ARITH[op], args[0], args[1], divide=div, mask_zero_divisor=div)
+                elif op in _UNARY and args[0].d.ndim == 1:
+                    s = node.stream
+                    values[i] = _numpy._batch_scalar_unop(
+                        _UNARY[op], args[0], batch_size,
+                        bounds=_bv.int_result_bounds(op, s.dtype, s.shape), op=op, dtype=s.dtype)
                 elif op in _UNARY:
                     values[i] = _numpy._batch_unop(_UNARY[op], args[0])
                 elif op == "and":

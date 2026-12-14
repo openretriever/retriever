@@ -970,11 +970,6 @@ def _batch_binop(fn: Callable[[Any, Any], Any], a: _BV, b: _BV, *, divide: bool 
         with np.errstate(all="ignore"):
             r = np.asarray(fn(x, y)).reshape((1,))
         k = ak & bk
-        if divide and (not bool(ak.all()) or not bool(bk.all())):
-            with np.errstate(all="ignore"):
-                tiny = np.finfo(float).tiny
-                bad = (abs(x) * tiny >= abs(y)) | ~np.isfinite(r)
-            k = k & ~bad
         d, k = _batch_nan_rule(r, k)
         return _BV(d, k)
     if b.scalar is not None:
@@ -999,13 +994,117 @@ def _batch_binop(fn: Callable[[Any, Any], Any], a: _BV, b: _BV, *, divide: bool 
                 k = np.zeros(r.shape, dtype=bool)
         else:
             k = k & (bd != 0)
-    if divide and (not a.k.all() or not b.k.all()):
-        with np.errstate(all="ignore"):
-            tiny = np.finfo(float).tiny
-            bad = (np.absolute(np.asarray(x)) * tiny >= np.absolute(np.asarray(y))) | ~np.isfinite(r)
-        k = k & ~np.broadcast_to(bad, r.shape)
+    if divide:
+        a_mask_rows = (
+            ~a.k.all(axis=tuple(range(1, a.k.ndim))).reshape((a.k.shape[0],) + (1,) * (r.ndim - 1))
+            if a.scalar is None and a.d.ndim > 1 else None
+        )
+        b_mask_rows = (
+            ~b.k.all(axis=tuple(range(1, b.k.ndim))).reshape((b.k.shape[0],) + (1,) * (r.ndim - 1))
+            if b.scalar is None and b.d.ndim > 1 else None
+        )
+        if a_mask_rows is not None and b_mask_rows is not None:
+            masked_rows = a_mask_rows | b_mask_rows
+        else:
+            masked_rows = a_mask_rows if a_mask_rows is not None else b_mask_rows
+        if masked_rows is not None and bool(masked_rows.any()):
+            with np.errstate(all="ignore"):
+                tiny = np.finfo(float).tiny
+                bad = (np.absolute(np.asarray(x)) * tiny >= np.absolute(np.asarray(y))) | ~np.isfinite(r)
+            k = k & ~(np.broadcast_to(bad, r.shape) & np.broadcast_to(masked_rows, r.shape))
     d, k = _batch_nan_rule(r, np.asarray(k))
     return _BV(d, k)
+
+
+_EXACT_INT = 2 ** 53
+_CMP_OPS = frozenset(("lt", "le", "gt", "ge", "eq", "ne"))
+
+
+def _float64_exact(v: _BV) -> bool:
+    """True when ``v`` combines with float64 exactly as the Python scalar the reference uses."""
+    np = _np()
+    if v.scalar is not None:
+        x = v.scalar
+        return type(x) is float or (type(x) in (int, bool) and abs(x) <= _EXACT_INT)
+    return v.d.dtype == np.float64
+
+
+def _lane_operand(v: _BV, i: int) -> Any:
+    if v.scalar is not None:
+        return v.scalar
+    val = v.d[i if v.d.shape[0] != 1 else 0]
+    return val.item() if hasattr(val, "item") else val
+
+
+def _lane_known(v: _BV, i: int) -> bool:
+    return bool(v.k[i if v.k.shape[0] != 1 else 0])
+
+
+def _lanes_to_bv(values: List[Any], known: List[bool], dtype: Any = None) -> _BV:
+    np = _np()
+    present = [v for v in values if v is not None]
+    if not present:
+        dt = dtype if dtype is not None and checks_dtype(dtype) else float
+        return _BV(np.zeros((len(values),), dtype=dt), np.zeros((len(values),), dtype=bool))
+    proto = np.asarray(present)
+    fill = proto.dtype.type(0)
+    d = np.asarray([fill if v is None else v for v in values], dtype=proto.dtype)
+    k = np.asarray(known, dtype=bool)
+    d, k = _batch_nan_rule(d, k)
+    return _BV(d, k)
+
+
+def _batch_scalar_binop(fn: Callable[[Any, Any], Any], a: _BV, b: _BV, batch_size: int, *,
+                        mask_zero_divisor: bool, bounds: Optional[Tuple[int, int]], op: str,
+                        dtype: Any) -> _BV:
+    """A binary operator on scalar samples, with the reference's Python-scalar semantics."""
+    np = _np()
+    if (_float64_exact(a) and _float64_exact(b) and (a.scalar is None or b.scalar is None)) or (
+        op in _CMP_OPS and a.scalar is None and b.scalar is None
+        and a.d.dtype == b.d.dtype and a.d.dtype.kind in "biuf"
+    ):
+        return _batch_binop(fn, a, b, divide=op == "truediv", mask_zero_divisor=mask_zero_divisor)
+    values: List[Any] = []
+    known: List[bool] = []
+    for i in range(batch_size):
+        if not (_lane_known(a, i) and _lane_known(b, i)):
+            values.append(None)
+            known.append(False)
+            continue
+        x, y = _lane_operand(a, i), _lane_operand(b, i)
+        if mask_zero_divisor and y == 0:
+            values.append(None)
+            known.append(False)
+            continue
+        with np.errstate(all="ignore"):
+            r = fn(x, y)
+        if bounds is not None and type(r) is int and not bounds[0] <= r <= bounds[1]:
+            _bv.int_overflow(op, r, dtype)
+        values.append(r)
+        known.append(True)
+    return _lanes_to_bv(values, known, dtype)
+
+
+def _batch_scalar_unop(fn: Callable[[Any], Any], a: _BV, batch_size: int, *,
+                       bounds: Optional[Tuple[int, int]], op: str, dtype: Any) -> _BV:
+    """A unary operator on scalar samples, with the reference's Python-scalar semantics."""
+    np = _np()
+    if a.scalar is None and a.d.dtype == np.float64:
+        return _batch_unop(fn, a)
+    values: List[Any] = []
+    known: List[bool] = []
+    for i in range(batch_size):
+        if not _lane_known(a, i):
+            values.append(None)
+            known.append(False)
+            continue
+        with np.errstate(all="ignore"):
+            r = fn(_lane_operand(a, i))
+        if bounds is not None and type(r) is int and not bounds[0] <= r <= bounds[1]:
+            _bv.int_overflow(op, r, dtype)
+        values.append(r)
+        known.append(True)
+    return _lanes_to_bv(values, known, dtype)
 
 
 def _batch_unop(fn: Callable[[Any], Any], a: _BV) -> _BV:
@@ -1281,11 +1380,22 @@ def _batch_k_rising(args: List[_BV], slot: Any, batch_size: int) -> Tuple[_BV, A
     return _BV(edge, np.ones(batch_size, dtype=bool)), cur
 
 
+def _batch_pad_ndim(arr: Any, target_ndim: int) -> Any:
+    if arr.ndim < target_ndim:
+        return arr.reshape((arr.shape[0],) + (1,) * (target_ndim - arr.ndim) + arr.shape[1:])
+    return arr
+
+
 def _batch_k_held(node: _Node, t: float, args: List[_BV], slot: Any, batch_size: int) -> Tuple[_BV, Any]:
     np = _np()
     d_in, k_in = _batch_ensure_rows(args[0], batch_size)
     vv = (d_in if d_in.dtype == bool else d_in.astype(bool)) & k_in
-    since = np.full(vv.shape, np.nan, dtype=np.float64) if slot is _START else slot
+    if slot is _START:
+        since = np.full(vv.shape, np.nan, dtype=np.float64)
+    else:
+        ndim = max(vv.ndim, slot.ndim)
+        vv = _batch_pad_ndim(vv, ndim)
+        since = _batch_pad_ndim(slot, ndim)
     since = np.where(vv, np.where(np.isnan(since), t, since), np.nan)
     with np.errstate(invalid="ignore"):
         held = np.where(vv, t - since, 0.0)
@@ -1320,13 +1430,17 @@ def _batch_k_accumulated(node: _Node, t: float, args: List[_BV], slot: Any, batc
     if slot is _START:
         t_prev = np.full(batch_size, np.nan, dtype=np.float64)
         base = np.zeros(target_shape, dtype=np.float64)
+        ndim = len(target_shape)
     else:
         t_prev, base = slot
-        if base.ndim < len(target_shape):
-            base = base.reshape((batch_size,) + (1,) * (len(target_shape) - base.ndim) + base.shape[1:])
+        ndim = max(len(target_shape), base.ndim)
+        vv = _batch_pad_ndim(vv, ndim)
+        if rv is not None:
+            rv = _batch_pad_ndim(rv, ndim)
+        base = _batch_pad_ndim(base, ndim)
     dt = np.where(np.isnan(t_prev), 0.0, t - t_prev)
-    if len(target_shape) > 1:
-        dt = dt.reshape((batch_size,) + (1,) * (len(target_shape) - 1))
+    if ndim > 1:
+        dt = dt.reshape((batch_size,) + (1,) * (ndim - 1))
     if rv is not None:
         base = np.where(rv, 0.0, base)
     acc = np.asarray(base + np.where(vv, dt, 0.0))
@@ -1350,9 +1464,11 @@ def _batch_k_latch(node: _Node, args: List[_BV], slot: Any, batch_size: int) -> 
     if slot is _START:
         prev = np.zeros(target_shape, dtype=bool)
     else:
-        prev = slot
-        if prev.ndim < len(target_shape):
-            prev = prev.reshape((batch_size,) + (1,) * (len(target_shape) - prev.ndim) + prev.shape[1:])
+        ndim = max(len(target_shape), slot.ndim)
+        vv = _batch_pad_ndim(vv, ndim)
+        if rv is not None:
+            rv = _batch_pad_ndim(rv, ndim)
+        prev = _batch_pad_ndim(slot, ndim)
     if rv is not None:
         lat = vv | (prev & ~rv)
     else:
@@ -1377,6 +1493,10 @@ def _batch_k_hold(node: _Node, args: List[_BV], slot: Any, batch_size: int) -> T
             held_k = np.broadcast_to(init_v.k, d_in.shape).copy()
     else:
         held_d, held_k = slot
+        ndim = max(edge.ndim, held_d.ndim)
+        edge = _batch_pad_ndim(edge, ndim)
+        held_d = _batch_pad_ndim(held_d, ndim)
+        held_k = _batch_pad_ndim(held_k, ndim)
     held_d = np.where(edge, True, held_d)
     held_k = np.where(edge, True, held_k)
     return _BV(held_d, held_k), (held_d, held_k)
@@ -1393,14 +1513,26 @@ def _batch_k_last_when(node: _Node, args: List[_BV], slot: Any, batch_size: int)
         init_raw = node.params.get("initial")
         init_v = _ingest(init_raw)
         if not init_v.p:
+            if not bool(gv.any()):
+                held_d = np.zeros((batch_size,), dtype=val_d.dtype)
+                held_k = np.zeros((batch_size,), dtype=bool)
+                return _BV(held_d, held_k), (held_d, held_k)
             held_d = np.zeros(val_d.shape, dtype=val_d.dtype)
             held_k = np.zeros(val_k.shape, dtype=bool)
         else:
             held_d = np.broadcast_to(init_v.d, val_d.shape).copy()
             held_k = np.broadcast_to(init_v.k, val_k.shape).copy()
+        ndim = val_d.ndim
     else:
         held_d, held_k = slot
-    gv_b = gv.reshape((batch_size,) + (1,) * (val_d.ndim - 1)) if val_d.ndim > 1 else gv
+        if not bool(gv.any()):
+            return _BV(held_d, held_k), (held_d, held_k)
+        ndim = max(val_d.ndim, held_d.ndim)
+        val_d = _batch_pad_ndim(val_d, ndim)
+        val_k = _batch_pad_ndim(val_k, ndim)
+        held_d = _batch_pad_ndim(held_d, ndim)
+        held_k = _batch_pad_ndim(held_k, ndim)
+    gv_b = gv.reshape((batch_size,) + (1,) * (ndim - 1)) if ndim > 1 else gv
     held_d = np.where(gv_b, val_d, held_d)
     held_k = np.where(gv_b, val_k, held_k)
     return _BV(held_d, held_k), (held_d, held_k)
@@ -1415,6 +1547,11 @@ def _batch_k_running(node: _Node, args: List[_BV], slot: Any, batch_size: int, *
         acc_d, acc_k = d_in.copy(), k_in.copy()
     else:
         acc_d, acc_k = slot
+        ndim = max(d_in.ndim, acc_d.ndim)
+        d_in = _batch_pad_ndim(d_in, ndim)
+        k_in = _batch_pad_ndim(k_in, ndim)
+        acc_d = _batch_pad_ndim(acc_d, ndim)
+        acc_k = _batch_pad_ndim(acc_k, ndim)
         both = k_in & acc_k
         acc_d = np.where(both, fn(d_in, acc_d), np.where(k_in, d_in, acc_d))
         acc_k = k_in | acc_k
@@ -1434,8 +1571,14 @@ def _batch_k_captured(node: _Node, t: float, args: List[_BV], slot: Any, batch_s
         captured = np.zeros(batch_size, dtype=bool)
         cap_d = np.zeros(d_in.shape, dtype=d_in.dtype)
         cap_k = np.zeros(k_in.shape, dtype=bool)
+        ndim = d_in.ndim
     else:
         captured, cap_d, cap_k = slot
+        ndim = max(d_in.ndim, cap_d.ndim)
+        d_in = _batch_pad_ndim(d_in, ndim)
+        k_in = _batch_pad_ndim(k_in, ndim)
+        cap_d = _batch_pad_ndim(cap_d, ndim)
+        cap_k = _batch_pad_ndim(cap_k, ndim)
     if t >= cutoff and not bool(captured.all()):
         if p.get("skip_missing", False):
             if k_in.ndim == 1:
@@ -1448,7 +1591,7 @@ def _batch_k_captured(node: _Node, t: float, args: List[_BV], slot: Any, batch_s
         else:
             take = ~captured
         if bool(take.any()):
-            take_b = take.reshape((batch_size,) + (1,) * (d_in.ndim - 1)) if d_in.ndim > 1 else take
+            take_b = take.reshape((batch_size,) + (1,) * (ndim - 1)) if ndim > 1 else take
             cap_d = np.where(take_b, d_in, cap_d)
             cap_k = np.where(take_b, k_in, cap_k)
             captured = captured | take
