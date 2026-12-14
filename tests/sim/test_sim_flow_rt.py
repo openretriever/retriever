@@ -508,3 +508,19 @@ def test_recorded_run_normalizes_slashes_and_namespaces_bare_inputs(tmp_path):
     assert store["control.arm.force"].tolist() == [1.25, 1.25]
     assert store["input.x"].tolist() == [1.25, None]
     assert store.times.tolist() == [.5, .6]
+
+
+@pytest.mark.parametrize("optional", [(), ("body/r00/aux",)], ids=["no-optional", "optional"])
+def test_sim_flow_output_columns_are_a_picklable_copy(optional):
+    import copy
+    import pickle
+
+    from retriever.sim import SimFlow
+
+    box = Box()
+    out = SimFlow(box, optional=optional).step(None)
+    assert type(out.columns) is dict
+    assert pickle.loads(pickle.dumps(out)).columns["body/r00/x"] == 0.
+    assert copy.deepcopy(out).columns["body/r00/v"] == 0.
+    out.columns["body/r00/x"] = 5.
+    assert SimFlow(box).step(None).columns["body/r00/x"] == 0.
