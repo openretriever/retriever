@@ -104,9 +104,7 @@ class MPExecutor(MP_CTX.Process, Executor):
         return self.node_id
 
     def _ensure_runtime_flow_initialized(self) -> None:
-        self.flow, self._is_controllable = ensure_runtime_flow_initialized(
-            self.node_id, self.flow, self.flow_node
-        )
+        ensure_runtime_flow_initialized(self)
 
     def _process_control_commands(self) -> bool:
         """Process any pending control commands; return False if executor should stop."""

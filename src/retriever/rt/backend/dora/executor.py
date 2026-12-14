@@ -131,9 +131,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
         return self.node_id
 
     def _ensure_runtime_flow_initialized(self) -> None:
-        self.flow, self._is_controllable = ensure_runtime_flow_initialized(
-            self.node_id, self.flow, self.flow_node
-        )
+        ensure_runtime_flow_initialized(self)
 
     def _handle_control_messages(self) -> bool:
         """Check for and handle control messages; return False if executor should stop."""

@@ -114,28 +114,23 @@ class RerunThrottle:
             log_fn(path, value, time_seconds=timestamp, fields=fields)
 
 
-def ensure_runtime_flow_initialized(
-    node_id: str,
-    flow: Optional[Flow],
-    flow_node: Optional[IRNode],
-) -> Tuple[Flow, bool]:
-    """Instantiate flow if needed, detect Controllable support, and initialize runtime."""
-    if flow is None:
-        if flow_node is None:
+def ensure_runtime_flow_initialized(executor: Any) -> None:
+    """Instantiate flow on executor if needed, detect Controllable, and initialize runtime."""
+    if executor.flow is None:
+        if executor.flow_node is None:
             raise RuntimeError(
-                f"[{node_id}] No flow instance or flow node spec was provided"
+                f"[{executor.node_id}] No flow instance or flow node spec was provided"
             )
-        flow = instantiate_flow_from_node(flow_node)
+        executor.flow = instantiate_flow_from_node(executor.flow_node)
 
     try:
         from retriever.rt.control.controllable import Controllable
 
-        is_controllable = isinstance(flow, Controllable)
+        executor._is_controllable = isinstance(executor.flow, Controllable)
     except ImportError:
-        is_controllable = False
+        executor._is_controllable = False
 
-    initialize_flow_runtime(flow)
-    return flow, is_controllable
+    initialize_flow_runtime(executor.flow)
 
 
 def configure_worker_logging(
