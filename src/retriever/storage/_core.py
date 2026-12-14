@@ -326,7 +326,7 @@ class Column:
 
     @property
     def encoding(self) -> Optional[str]:
-        """``"json"`` for a column of JSON texts (field metadata ``retriever.encoding``), else ``None``."""
+        """``"json"`` for JSON texts, ``"string_list"`` for lists of strings, else ``None``."""
         return None if self._key else self._storage._encoding(self.name)
 
     def __len__(self) -> int:
@@ -918,7 +918,7 @@ class Storage:
                 base[name] = list(self._base[name][self._start:self._stop])
         out = Storage(backend=self.backend, base=base, meta=self._view_meta(), time=self._time,
                       length=self.num_rows, metadata=self.metadata, check=False)
-        out._encodings = {n: self._encoding(n) for n in self._names}
+        out._encodings = {n: self._encodings.get(n) for n in self._names}
         out._fieldmeta = {n: self._fieldmeta[n] for n in self._names if n in self._fieldmeta}
         out._writeable = self.backend == "numpy"
         return out
@@ -938,7 +938,7 @@ class Storage:
         """This view on another backend; column metadata, encodings and field metadata carry over."""
         if backend == self.backend:
             return self
-        encodings = {n: self._encoding(n) for n in self._names}
+        encodings = {n: self._encodings.get(n) for n in self._names}
         if backend == "python":
             base = {n: self.column(n).tolist() for n in self._names}
         elif backend == "numpy":
@@ -955,11 +955,6 @@ class Storage:
         return out
 
     def _encoding(self, name: str) -> Optional[str]:
-        if name not in self._encodings and self.backend != "arrow":
-            meta = self._meta[name]
-            if (meta.dtype is None or meta.dtype == object) and not (meta.shape and meta.dtype == object):
-                self._encodings[name] = _arrow.infer_object_encoding(self._base[name])
-                return self._encodings[name]
         return self._encodings.get(name)
 
     def _arrow_slice(self, name: str) -> Any:

@@ -221,15 +221,22 @@ class MCAPWriter:
         _, Writer, _ = _ensure_mcap()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._file = open(self.path, "wb")
-        self._writer = Writer(self._file)
-        self._writer.start()
+        try:
+            writer = Writer(self._file)
+            writer.start()
+        except BaseException:
+            self._file.close()
+            raise
+        self._writer = writer
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self._writer:
-            self._writer.finish()
-        if self._file:
-            self._file.close()
+        try:
+            if self._writer:
+                self._writer.finish()
+        finally:
+            if self._file:
+                self._file.close()
 
     def _get_schema_id(self, schema_name: str, schema_data: bytes = b"") -> int:
         """Get or create schema ID."""

@@ -43,6 +43,27 @@ def test_run_logical_keeps_each_rate():
     assert [r.inputs["slow"].value for r in res if "slow" in r.executed] == [1 + 3 * k for k in range(10)]
 
 
+@pytest.mark.parametrize("honor_rates", [False, True])
+def test_manual_step_can_honor_rates(honor_rates):
+    with Pipeline() as pipe:
+        fast = (Source() @ Rate(20)).named("fast")
+        slow = (Relay() @ Rate(10)).named("slow")
+        fast.then(slow, sync=Latest())
+    results = [pipe.step(now=i / 20, honor_rates=honor_rates) for i in range(6)]
+    assert _counts(results, "fast") == 6
+    assert _times(results, "slow") == (
+        [0., .1, .2] if honor_rates else [0., .05, .1, .15, .2, .25]
+    )
+
+
+def test_manual_step_coalesces_crossed_rate_ticks():
+    with Pipeline() as pipe:
+        (Source() @ Rate(10)).named("src")
+    results = [pipe.step(now=t, honor_rates=True) for t in (0., .25, .26, .35)]
+    assert _times(results, "src") == [0., .25, .35]
+    assert [r.outputs["src"].value for r in results if "src" in r.executed] == [1, 2, 3]
+
+
 def test_run_logical_is_repeatable():
     def trace():
         with Pipeline() as pipe:

@@ -214,8 +214,12 @@ def execute_ir(
 
     # Create execution engine
     engine = factory.create_engine(ir_struct, backend_config)
-    engine.build()
-    engine.start()
+    try:
+        engine.build()
+        engine.start()
+    except BaseException:
+        log_manager.shutdown()
+        raise
 
     if not blocking:
         logger.warning("Non-blocking mode: engine.stop() must be called manually to cleanup")

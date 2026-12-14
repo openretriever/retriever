@@ -154,17 +154,22 @@ def test_finite_retention_window_handles_overflowing_elapsed_time(tmp_path, late
     assert writer.close().rows == rows
 
 
-def test_record_config_rejects_recorded_run_while_format_detection_keeps_it(tmp_path):
+def test_record_config_supports_recorded_run_and_rejects_unknown_suffix(tmp_path):
     from pathlib import Path
     from retriever.config import RecordConfig, _detect_session_recording_format
 
     assert _detect_session_recording_format(Path("x.recorded-run")) == "recorded-run"
     assert RecordConfig(tmp_path / "x.mcap").format == "mcap"
     assert RecordConfig(tmp_path / "x.rrd").format == "rrd"
+    assert RecordConfig(tmp_path / "x.recorded-run").format == "recorded-run"
+    assert RecordConfig(tmp_path / "x.mcap", mirrors=(tmp_path / "y.recorded-run",)).format == "mcap"
     with pytest.raises(ValueError, match="Unsupported persisted recording path"):
-        RecordConfig(tmp_path / "x.recorded-run")
-    with pytest.raises(ValueError, match="Unsupported persisted recording path"):
-        RecordConfig(tmp_path / "x.mcap", mirrors=(tmp_path / "y.recorded-run",))
+        RecordConfig(tmp_path / "x.json")
+    nonempty = tmp_path / "existing.recorded-run"
+    nonempty.mkdir()
+    (nonempty / "marker").write_text("x")
+    with pytest.raises(ValueError, match="RowRecorder: destination must be a new path or an empty directory"):
+        RecordConfig(nonempty)
 
 
 def test_row_recorder_event_snapshots_mutable_elements_in_masked_object_array(tmp_path):

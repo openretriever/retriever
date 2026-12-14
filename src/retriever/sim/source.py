@@ -62,3 +62,15 @@ class SimEffects(Generic[E]):
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "writes", tuple((name, value) for name, value in self.writes))
+
+
+class SimAdapter(SimSource[V_co], Protocol[V_co, E]):
+    """A simulator that advances one adapter interval per call."""
+
+    def advance(self) -> None:
+        """Advance the simulator, which may run multiple internal substeps."""
+        ...
+
+    def apply(self, effects: SimEffects[E]) -> None:
+        """Apply the effects for the interval about to advance."""
+        ...
