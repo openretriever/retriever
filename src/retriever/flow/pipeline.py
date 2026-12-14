@@ -159,7 +159,7 @@ class Pipeline:
             self._context_token = None
         return False
 
-    def register_connection(self, *args, **kwargs):
+    def register_connection(self, *args: Any, **kwargs: Any):
         return self._builder.register_connection(*args, **kwargs)
 
     def get_handles(self) -> List[TemporalFlow]:
@@ -225,20 +225,7 @@ class Pipeline:
         Raises:
             FlowError: If sync is None and no global default_sync is configured.
         """
-        from retriever.config import get_global_config
-        from retriever.error import FlowError, ErrCode
-
-        # Resolve sync: explicit > global default > error
-        if sync is None:
-            sync = get_global_config().get("default_sync")
-            if sync is None:
-                raise FlowError(
-                    ErrCode.FLOW_CONNECTION_INVALID,
-                    "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
-                    "or pass sync= to each connect() call.",
-                    src=src.flow.__class__.__name__,
-                    dst=dst.flow.__class__.__name__,
-                )
+        sync = _resolve_sync(sync, src, dst)
 
         self._builder.register_connection(
             src=src,
@@ -850,12 +837,12 @@ class Pipeline:
             if suffix in {".mcap", ".rrd"}:
                 from retriever.recording import read_node_stream_from_recording
 
-                if timestamped:
-                    buffer = read_node_stream_from_recording(
-                        path, node_id, output_type=output_type, preserve_step_time=True
-                    )
-                else:
-                    buffer = read_node_stream_from_recording(path, node_id, output_type=output_type)
+                buffer = read_node_stream_from_recording(
+                    path,
+                    node_id,
+                    output_type=output_type,
+                    **(dict(preserve_step_time=True) if timestamped else {}),
+                )
             else:
                 buffer = load_timed_buffer(path)
 
@@ -883,10 +870,7 @@ class Pipeline:
             stacklevel=2,
         )
         for handle in inputs:
-            if timestamped:
-                self.replay(handle, path=path, timestamped=True)
-            else:
-                self.replay(handle, path=path)
+            self.replay(handle, path=path, **({"timestamped": True} if timestamped else {}))
 
     def reset_stepper(self) -> None:
         """Reset in-process stepper state (buffers + Flow.reset)."""
@@ -1069,6 +1053,25 @@ class Pipeline:
 # Default Pipeline Ergonomics (Global / Thread-local)
 # ==================================================================================
 
+def _resolve_sync(sync: Any, src: TemporalFlow, dst: TemporalFlow) -> Any:
+    """Resolve explicit or global default sync adapter, raising FlowError if unset."""
+    if sync is not None:
+        return sync
+    from retriever.config import get_global_config
+    from retriever.error import FlowError, ErrCode
+
+    resolved = get_global_config().get("default_sync")
+    if resolved is None:
+        raise FlowError(
+            ErrCode.FLOW_CONNECTION_INVALID,
+            "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
+            "or pass sync= to each connect() call.",
+            src=src.flow.__class__.__name__,
+            dst=dst.flow.__class__.__name__,
+        )
+    return resolved
+
+
 _default_pipeline_var: ContextVar[Optional[Pipeline]] = ContextVar(
     "default_pipeline", default=None
 )
@@ -1113,16 +1116,10 @@ def connect(
     1. If a PipelineBuilder is active (via `with Pipeline():` or `with PipelineBuilder():`), use it.
     2. Otherwise, use `retriever.default_pipeline()`.
     """
-    # Check for active context
-    ctx = PipelineBuilder.active()
-
-    if ctx is None:
-        # Fallback to default pipeline
-        ctx = default_pipeline()
-
-    # Reuse Pipeline.connect logic if available (handles defaults)
-    if isinstance(ctx, Pipeline):
-        return ctx.connect(
+    ctx = PipelineBuilder.active() or default_pipeline()
+    target = ctx if isinstance(ctx, Pipeline) else getattr(ctx, "owner", None)
+    if isinstance(target, Pipeline):
+        return target.connect(
             src,
             dst,
             map=map,
@@ -1144,19 +1141,7 @@ def connect(
             on_full=on_full,
         )
 
-    if sync is None:
-        from retriever.config import get_global_config
-        from retriever.error import FlowError, ErrCode
-
-        sync = get_global_config().get("default_sync")
-        if sync is None:
-            raise FlowError(
-                ErrCode.FLOW_CONNECTION_INVALID,
-                "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
-                "or pass sync= to each connect() call.",
-                src=src.flow.__class__.__name__,
-                dst=dst.flow.__class__.__name__,
-            )
+    sync = _resolve_sync(sync, src, dst)
 
     ctx.register_connection(
         src,

@@ -204,41 +204,25 @@ class Stream(Generic[T]):
         left, right = (other, self) if reflected else (self, other)
         return _snapshot_binary(op, value_fn, left, right)
 
-    def __add__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("add", operator.add, other)
+    # Operators (bound below via _bind_stream_ops) ----------------------
 
-    def __radd__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("add", operator.add, other, reflected=True)
-
-    def __sub__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("sub", operator.sub, other)
-
-    def __rsub__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("sub", operator.sub, other, reflected=True)
-
-    def __mul__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("mul", operator.mul, other)
-
-    def __rmul__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("mul", operator.mul, other, reflected=True)
-
-    def __truediv__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("truediv", operator.truediv, other)
-
-    def __rtruediv__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("truediv", operator.truediv, other, reflected=True)
-
-    def __lt__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("lt", operator.lt, other)
-
-    def __le__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("le", operator.le, other)
-
-    def __gt__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("gt", operator.gt, other)
-
-    def __ge__(self, other: Any) -> "Stream[Any]":
-        return self._stream_binary("ge", operator.ge, other)
+    if TYPE_CHECKING:
+        def __add__(self, other: Any) -> "Stream[Any]": ...
+        def __radd__(self, other: Any) -> "Stream[Any]": ...
+        def __sub__(self, other: Any) -> "Stream[Any]": ...
+        def __rsub__(self, other: Any) -> "Stream[Any]": ...
+        def __mul__(self, other: Any) -> "Stream[Any]": ...
+        def __rmul__(self, other: Any) -> "Stream[Any]": ...
+        def __truediv__(self, other: Any) -> "Stream[Any]": ...
+        def __rtruediv__(self, other: Any) -> "Stream[Any]": ...
+        def __lt__(self, other: Any) -> "Stream[Any]": ...
+        def __le__(self, other: Any) -> "Stream[Any]": ...
+        def __gt__(self, other: Any) -> "Stream[Any]": ...
+        def __ge__(self, other: Any) -> "Stream[Any]": ...
+        def __and__(self, other: Any) -> "Stream[Any]": ...
+        def __rand__(self, other: Any) -> "Stream[Any]": ...
+        def __or__(self, other: Any) -> "Stream[Any]": ...
+        def __ror__(self, other: Any) -> "Stream[Any]": ...
 
     def eq(self, other: Any) -> "Stream[Any]":
         """Pointwise ``==`` across Behaviors or EventStream (+) Behavior."""
@@ -247,18 +231,6 @@ class Stream(Generic[T]):
     def ne(self, other: Any) -> "Stream[Any]":
         """Pointwise ``!=`` across Behaviors or EventStream (+) Behavior."""
         return self._stream_binary("ne", operator.ne, other)
-
-    def __and__(self, other: Any) -> "Stream[Any]":
-        return _snapshot_binary("and", _bv.and3, self, other)
-
-    def __rand__(self, other: Any) -> "Stream[Any]":
-        return _snapshot_binary("and", _bv.and3, other, self)
-
-    def __or__(self, other: Any) -> "Stream[Any]":
-        return _snapshot_binary("or", _bv.or3, self, other)
-
-    def __ror__(self, other: Any) -> "Stream[Any]":
-        return _snapshot_binary("or", _bv.or3, other, self)
 
 
 class _HiddenAttribute:
@@ -859,12 +831,6 @@ class TimedBuffer(list, EventStream[T]):
         # NotImplemented lets ``[] + buf`` fall back to the left list's ``+``.
         return self._list_or_stream("__radd__", other)
 
-    def __sub__(self, other: Any) -> Any:
-        return self._list_or_stream("__sub__", other)
-
-    def __rsub__(self, other: Any) -> Any:
-        return self._list_or_stream("__rsub__", other)
-
     def __mul__(self, other: Any) -> Any:
         if _is_index(other):
             return list.__mul__(self, other)
@@ -874,44 +840,6 @@ class TimedBuffer(list, EventStream[T]):
         if _is_index(other):
             return list.__rmul__(self, other)
         return self._list_or_stream("__rmul__", other)
-
-    def __truediv__(self, other: Any) -> Any:
-        return self._list_or_stream("__truediv__", other)
-
-    def __rtruediv__(self, other: Any) -> Any:
-        return self._list_or_stream("__rtruediv__", other)
-
-    def __and__(self, other: Any) -> Any:
-        return self._list_or_stream("__and__", other)
-
-    def __rand__(self, other: Any) -> Any:
-        return self._list_or_stream("__rand__", other)
-
-    def __or__(self, other: Any) -> Any:
-        return self._list_or_stream("__or__", other)
-
-    def __ror__(self, other: Any) -> Any:
-        return self._list_or_stream("__ror__", other)
-
-    def __lt__(self, other: Any) -> Any:
-        if _is_stream_operand(other):
-            return EventStream.__lt__(self, other)
-        return list.__lt__(self, other)
-
-    def __le__(self, other: Any) -> Any:
-        if _is_stream_operand(other):
-            return EventStream.__le__(self, other)
-        return list.__le__(self, other)
-
-    def __gt__(self, other: Any) -> Any:
-        if _is_stream_operand(other):
-            return EventStream.__gt__(self, other)
-        return list.__gt__(self, other)
-
-    def __ge__(self, other: Any) -> Any:
-        if _is_stream_operand(other):
-            return EventStream.__ge__(self, other)
-        return list.__ge__(self, other)
 
     # Truth value and unary operators: as for a list. EventStream refuses a
     # truth value and maps unary operators per event; a buffer does neither.
@@ -924,14 +852,51 @@ class TimedBuffer(list, EventStream[T]):
             f"is a list; for per-event values use .map(...), e.g. {example})"
         )
 
-    def __neg__(self) -> Any:
-        return self._no_unary("unary -", "buf.map(lambda v: -v)")
 
-    def __abs__(self) -> Any:
-        return self._no_unary("abs()", "buf.map(abs)")
+def _bind_stream_and_buffer_ops() -> None:
+    def _stream_op(op: str, fn: Callable[[Any, Any], Any], reflected: bool = False) -> Callable[..., "Stream[Any]"]:
+        def _op(self: "Stream[Any]", other: Any) -> "Stream[Any]":
+            return self._stream_binary(op, fn, other, reflected=reflected)
+        return _op
 
-    def __invert__(self) -> Any:
-        return self._no_unary("unary ~", "buf.map(lambda v: not v)")
+    def _snapshot_op(op: str, fn: Callable[[Any, Any], Any], reflected: bool = False) -> Callable[..., "Stream[Any]"]:
+        def _op(self: "Stream[Any]", other: Any) -> "Stream[Any]":
+            left, right = (other, self) if reflected else (self, other)
+            return _snapshot_binary(op, fn, left, right)
+        return _op
+
+    for name, fn in (("add", operator.add), ("sub", operator.sub), ("mul", operator.mul), ("truediv", operator.truediv)):
+        setattr(Stream, f"__{name}__", _stream_op(name, fn))
+        setattr(Stream, f"__r{name}__", _stream_op(name, fn, reflected=True))
+    for name, fn in (("lt", operator.lt), ("le", operator.le), ("gt", operator.gt), ("ge", operator.ge)):
+        setattr(Stream, f"__{name}__", _stream_op(name, fn))
+    for name, fn in (("and", _bv.and3), ("or", _bv.or3)):
+        setattr(Stream, f"__{name}__", _snapshot_op(name, fn))
+        setattr(Stream, f"__r{name}__", _snapshot_op(name, fn, reflected=True))
+
+    for name in ("__sub__", "__rsub__", "__truediv__", "__rtruediv__", "__and__", "__rand__", "__or__", "__ror__"):
+        def _buf_op(self: "TimedBuffer[Any]", other: Any, _n: str = name) -> Any:
+            return self._list_or_stream(_n, other)
+        setattr(TimedBuffer, name, _buf_op)
+
+    for name in ("__lt__", "__le__", "__gt__", "__ge__"):
+        def _buf_cmp(self: "TimedBuffer[Any]", other: Any, _n: str = name) -> Any:
+            if _is_stream_operand(other):
+                return getattr(EventStream, _n)(self, other)
+            return getattr(list, _n)(self, other)
+        setattr(TimedBuffer, name, _buf_cmp)
+
+    for name, what, example in (
+        ("__neg__", "unary -", "buf.map(lambda v: -v)"),
+        ("__abs__", "abs()", "buf.map(abs)"),
+        ("__invert__", "unary ~", "buf.map(lambda v: not v)"),
+    ):
+        def _buf_unary(self: "TimedBuffer[Any]", _w: str = what, _e: str = example) -> Any:
+            return self._no_unary(_w, _e)
+        setattr(TimedBuffer, name, _buf_unary)
+
+
+_bind_stream_and_buffer_ops()
 
 
 Schedule = Callable[[], Optional[Sequence[float]]]
@@ -1473,168 +1438,132 @@ class Behavior(Stream[T]):
         # EventStream operand the result is an EventStream, with a Behavior,
         # number, numpy value, list or tuple it is a Behavior, so
         # ``(b >= 180.0).held_for(120.0)`` type-checks.
-
         @overload
         def __add__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __add__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __add__(self, other: Any) -> Stream[Any]: ...
-        def __add__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __add__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __radd__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __radd__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __radd__(self, other: Any) -> Stream[Any]: ...
-        def __radd__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __radd__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __sub__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __sub__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __sub__(self, other: Any) -> Stream[Any]: ...
-        def __sub__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __sub__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __rsub__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __rsub__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __rsub__(self, other: Any) -> Stream[Any]: ...
-        def __rsub__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __rsub__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __mul__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __mul__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __mul__(self, other: Any) -> Stream[Any]: ...
-        def __mul__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __mul__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __rmul__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __rmul__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __rmul__(self, other: Any) -> Stream[Any]: ...
-        def __rmul__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __rmul__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __truediv__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __truediv__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __truediv__(self, other: Any) -> Stream[Any]: ...
-        def __truediv__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __truediv__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __rtruediv__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __rtruediv__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __rtruediv__(self, other: Any) -> Stream[Any]: ...
-        def __rtruediv__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __rtruediv__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __lt__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __lt__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __lt__(self, other: Any) -> Stream[Any]: ...
-        def __lt__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __lt__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __le__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __le__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __le__(self, other: Any) -> Stream[Any]: ...
-        def __le__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __le__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __gt__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __gt__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __gt__(self, other: Any) -> Stream[Any]: ...
-        def __gt__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __gt__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __ge__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __ge__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __ge__(self, other: Any) -> Stream[Any]: ...
-        def __ge__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __ge__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def eq(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def eq(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def eq(self, other: Any) -> Stream[Any]: ...
-        def eq(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def eq(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def ne(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def ne(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def ne(self, other: Any) -> Stream[Any]: ...
-        def ne(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def ne(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __and__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __and__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __and__(self, other: Any) -> Stream[Any]: ...
-        def __and__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __and__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __rand__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __rand__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __rand__(self, other: Any) -> Stream[Any]: ...
-        def __rand__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __rand__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __or__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __or__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __or__(self, other: Any) -> Stream[Any]: ...
-        def __or__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
-
+        def __or__(self, other: Any) -> Stream[Any]: raise NotImplementedError
         @overload
         def __ror__(self, other: EventStream[Any]) -> EventStream[Any]: ...
         @overload
         def __ror__(self, other: _BehaviorOperand) -> Behavior[Any]: ...
         @overload
         def __ror__(self, other: Any) -> Stream[Any]: ...
-        def __ror__(self, other: Any) -> Stream[Any]:
-            raise NotImplementedError
+        def __ror__(self, other: Any) -> Stream[Any]: raise NotImplementedError
 
     def __neg__(self) -> "Behavior[Any]":
         return Behavior._pointwise("neg", lambda v: _bv.unop(operator.neg, v), (self,))
