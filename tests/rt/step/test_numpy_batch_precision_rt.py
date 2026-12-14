@@ -94,3 +94,23 @@ def test_prev_checks_only_retained_known_values_for_permissive_inputs():
     np.testing.assert_array_equal(out.data, [-1, 7])
     with pytest.raises(ValueError, match=r"^step_batch: output precision: "):
         prog.step_batch(state, 1.0, {"x": values}, row_ids=["a", "c"])
+
+
+@pytest.mark.parametrize("partner", ["b", "c"])
+@pytest.mark.parametrize("other_stream", [True, False])
+def test_prev_compares_float_and_integer_readings_consistently(partner, other_stream):
+    x = Behavior.sampled([0.0], np.array([1], dtype=np.uint64))
+    y = Behavior.sampled([0.0], [1.0])
+    old = np.array([2**53 + 1, 1], dtype=np.uint64)
+    current = np.array([2**53, 2], dtype=np.float64)
+    if other_stream:
+        prog = step_program(y == x.prev(-1), inputs={"x": x, "y": y}, schedule="tick")
+        first = second = {"x": old, "y": current}
+    else:
+        # A permissive column may change dtype between ticks.
+        prog = step_program(x == x.prev(float(2**53)), inputs={"x": x}, schedule="tick")
+        first, second = {"x": old}, {"x": current}
+    state, start = prog.step_batch(None, 0.0, first, row_ids=["a", "b"])
+    _, out = prog.step_batch(state, 1.0, second, row_ids=["a", partner])
+    assert start.known[0] and not start.data[0]
+    assert out.known[0] and not out.data[0]

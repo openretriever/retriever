@@ -1198,9 +1198,7 @@ class StepProgram:
                 values[i] = tick_bv
             elif node.slot is None:
                 if op in _ARITH:
-                    div = op == "truediv"
-                    values[i] = _numpy._batch_binop(
-                        _ARITH[op], args[0], args[1], divide=div, mask_zero_divisor=div)
+                    values[i] = _numpy._batch_arith(node, _ARITH[op], args, self._numpy_prev_comparisons)
                 elif op in _UNARY:
                     values[i] = _numpy._batch_unop(_UNARY[op], args[0])
                 elif op == "and":

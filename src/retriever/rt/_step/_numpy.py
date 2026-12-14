@@ -959,6 +959,22 @@ def _batch_nan_rule(d: Any, k: Any) -> Tuple[Any, Any]:
     return d, k
 
 
+def _batch_arith(node: _Node, fn: Callable[[Any, Any], Any], args: List[_BV],
+                 prev_comparisons: set[int]) -> _BV:
+    a, b = args
+    # An initializer or the other operand can itself be floating point.
+    # Compare exactly on first and stable ticks as well as on row changes.
+    if not prev_comparisons.isdisjoint(node.args) and a.d.dtype != b.d.dtype and (
+        _prev_needs_exact_merge(a.d.dtype, b.d.dtype) or _prev_needs_exact_merge(b.d.dtype, a.d.dtype)
+    ):
+        if a.scalar is None:
+            a = _BV(a.d.astype(object), a.k)
+        else:
+            b = _BV(b.d.astype(object), b.k)
+    div = node.op == "truediv"
+    return _batch_binop(fn, a, b, divide=div, mask_zero_divisor=div)
+
+
 def _batch_binop(fn: Callable[[Any, Any], Any], a: _BV, b: _BV, *, divide: bool = False,
                  mask_zero_divisor: bool = False) -> _BV:
     np = _np()
