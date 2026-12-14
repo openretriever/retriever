@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import base64
 import errno
+import gzip
 import io
 import json
 import math
 import os
+import pickle
 import stat
 import zlib
 from collections.abc import Callable, Mapping
@@ -40,6 +42,7 @@ import numpy as np
 from retriever.types.schema import ClockDomain, SchemaRef, StreamId
 from retriever.registry.types import resolve_schema_ref
 from retriever.config import (
+    RecordConfig,
     _detect_session_recording_format,
     _reject_recorded_run_suffix,
     _validate_recorded_run_target,
@@ -556,16 +559,49 @@ class CompositeRecordingSink:
             raise first_error
 
 
-class McapRecordingSink:
-    """Persist step results to MCAP."""
+class _FileRecordingSink:
+    """Shared file-target lifecycle and stream-spec emission for persisted sinks."""
 
-    def __init__(self, path: str | Path, *, lossless: bool = False):
+    def __init__(self, path: str | Path):
         self.path = Path(path)
-        self.lossless = lossless
-        self._writer = None
         self._close_error: BaseException | None = None
         self._created_file: os.stat_result | None = None
         self._written_specs: set[str] = set()
+
+    def _begin_file_open(self) -> None:
+        if self._close_error is not None:
+            raise self._close_error
+        self.path = _resolve_recording_target(self.path)
+        _prepare_recording_target(self.path)
+        self._created_file = _create_recording_file(self.path)
+
+    def _emit_new_stream_specs(
+        self, result: Any, emit: Callable[[RecordingStreamSpec], None]
+    ) -> None:
+        for spec in infer_output_stream_specs(result):
+            if spec.node_id in self._written_specs:
+                continue
+            emit(spec)
+            self._written_specs.add(spec.node_id)
+
+    def _discard(self) -> None:
+        created = self._created_file
+        try:
+            self._close_discard()
+        finally:
+            _remove_claimed_recording(self.path, created)
+
+    def _close_discard(self) -> None:
+        self.close()
+
+
+class McapRecordingSink(_FileRecordingSink):
+    """Persist step results to MCAP."""
+
+    def __init__(self, path: str | Path, *, lossless: bool = False):
+        super().__init__(path)
+        self.lossless = lossless
+        self._writer = None
 
     def open(self) -> None:
         from retriever.lib.mcap import MCAPWriter
@@ -574,10 +610,8 @@ class McapRecordingSink:
             raise self._close_error
         if self._writer is not None:
             return
-        self.path = _resolve_recording_target(self.path)
-        _prepare_recording_target(self.path)
+        self._begin_file_open()
         writer = MCAPWriter(self.path, lossless=self.lossless)
-        self._created_file = _create_recording_file(self.path)
         try:
             writer.__enter__()
         except BaseException:
@@ -589,11 +623,10 @@ class McapRecordingSink:
         if self._writer is None:
             raise RuntimeError("MCAP recording sink is not open")
         timestamp_ns = int(float(getattr(result, "now", 0.0) or 0.0) * 1e9)
-        for spec in infer_output_stream_specs(result):
-            if spec.node_id in self._written_specs:
-                continue
-            self._writer.write_stream_spec(spec, timestamp_ns=timestamp_ns)
-            self._written_specs.add(spec.node_id)
+        self._emit_new_stream_specs(
+            result,
+            lambda spec: self._writer.write_stream_spec(spec, timestamp_ns=timestamp_ns),
+        )
         self._writer.write_step(result, step_idx)
 
     def close(self) -> None:
@@ -611,15 +644,8 @@ class McapRecordingSink:
             self._writer = None
             self._written_specs.clear()
 
-    def _discard(self) -> None:
-        created = self._created_file
-        try:
-            self.close()
-        finally:
-            _remove_claimed_recording(self.path, created)
 
-
-class RrdRecordingSink:
+class RrdRecordingSink(_FileRecordingSink):
     """Persist step results to a Rerun `.rrd` recording."""
 
     def __init__(
@@ -629,13 +655,10 @@ class RrdRecordingSink:
         app_id: str,
         auto_open: bool = False,
     ):
-        self.path = Path(path)
+        super().__init__(path)
         self.app_id = app_id
         self.auto_open = auto_open
         self._manager = None
-        self._close_error: BaseException | None = None
-        self._created_file: os.stat_result | None = None
-        self._written_specs: set[str] = set()
 
     def open(self) -> None:
         from retriever.lib.rerun import RerunConfig, RerunManager
@@ -644,8 +667,7 @@ class RrdRecordingSink:
             raise self._close_error
         if self._manager is not None:
             return
-        self.path = _resolve_recording_target(self.path)
-        _prepare_recording_target(self.path)
+        self._begin_file_open()
         cfg = RerunConfig(
             mode="record",
             recording_path=str(self.path),
@@ -653,7 +675,6 @@ class RrdRecordingSink:
             auto_open_on_exit=self.auto_open,
         )
         manager = RerunManager(cfg, app_id=self.app_id)
-        self._created_file = _create_recording_file(self.path)
         try:
             manager.init()
         except BaseException:
@@ -669,12 +690,13 @@ class RrdRecordingSink:
             raise RuntimeError("RRD recording sink is not open")
         self._manager.log_step_result(result, step_idx)
         self._manager.set_time(float(getattr(result, "now", 0.0) or 0.0), step_idx)
-        for spec in infer_output_stream_specs(result):
-            if spec.node_id in self._written_specs:
-                continue
-            payload = np.frombuffer(_serialize_rrd_stream_spec(spec), dtype=np.uint8).copy()
-            self._manager.log(_rrd_replay_spec_path(str(spec.node_id)), payload)
-            self._written_specs.add(spec.node_id)
+        self._emit_new_stream_specs(
+            result,
+            lambda spec: self._manager.log(
+                _rrd_replay_spec_path(str(spec.node_id)),
+                np.frombuffer(_serialize_rrd_stream_spec(spec), dtype=np.uint8).copy(),
+            ),
+        )
         for node_id, output in (getattr(result, "outputs", None) or {}).items():
             payload = np.frombuffer(_serialize_rrd_replay_value(output), dtype=np.uint8).copy()
             self._manager.log(_rrd_replay_payload_path(str(node_id)), payload)
@@ -682,12 +704,8 @@ class RrdRecordingSink:
     def close(self) -> None:
         self._close(open_recording=True)
 
-    def _discard(self) -> None:
-        created = self._created_file
-        try:
-            self._close(open_recording=False)
-        finally:
-            _remove_claimed_recording(self.path, created)
+    def _close_discard(self) -> None:
+        self._close(open_recording=False)
 
     def _close(self, *, open_recording: bool) -> None:
         self._created_file = None
@@ -707,6 +725,61 @@ class RrdRecordingSink:
             if not self._manager._initialized:
                 self._manager = None
                 self._written_specs.clear()
+
+
+def save_timed_buffer(path: str | Path, buffer: Sequence[tuple[float, Any]]) -> None:
+    """Save a timestamped ``TimedBuffer[T]`` to disk (gzip+pickle debug artifact)."""
+    target = Path(path)
+    _reject_recorded_run_suffix(target, writer="save_timed_buffer")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(target, "wb") as f:
+        pickle.dump(buffer, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def load_timed_buffer(path: str | Path) -> list[tuple[float, Any]]:
+    """Load a ``TimedBuffer`` previously written by :func:`save_timed_buffer`."""
+    with gzip.open(Path(path), "rb") as f:
+        return pickle.load(f)
+
+
+class TimedBufferRecordingSink:
+    """In-memory single-node stream sink backed by ``save_timed_buffer`` (`.pkl.gz`)."""
+
+    def __init__(
+        self,
+        node_id: str,
+        output_type: Optional[Type[Any]] = None,
+        *,
+        path: str | Path | None = None,
+        name: str = "stream",
+    ):
+        self.node_id = node_id
+        self._output_type = output_type
+        self.path = Path(path) if path is not None else None
+        self.name = name
+        self.buffer: list[tuple[float, Any]] = []
+
+    @property
+    def output_type(self) -> Type[Any]:
+        if self._output_type is None:
+            raise TypeError("Handle output type is not available; add Flow type parameters [I, O].")
+        return self._output_type
+
+    def open(self) -> None:
+        return None
+
+    def write_step(self, result: Any, step_idx: int = 0) -> None:  # noqa: ARG002
+        out = result.outputs.get(self.node_id)
+        if out is None:
+            out = self.output_type()
+        self.buffer.append((result.now, out))
+
+    def save(self, path: str | Path) -> None:
+        save_timed_buffer(path, self.buffer)
+
+    def close(self) -> None:
+        if self.path is not None:
+            self.save(self.path)
 
 
 class McapRecordingReader:
@@ -892,13 +965,21 @@ def _rrd_chunk_times(batch: Any) -> list[Any]:
     return [None] * batch.num_rows
 
 
+def coerce_record_config(record_config: str | Path | Any) -> Any:
+    """Normalize a path or RecordConfig-like object into a RecordConfig."""
+    if isinstance(record_config, (str, Path)):
+        return RecordConfig(path=record_config)
+    return record_config
+
+
 def build_recording_artifacts(record_config: Any) -> tuple[RecordingArtifactSpec, ...]:
-    """Resolve persisted artifacts from a RecordConfig-like object."""
+    """Resolve persisted artifacts from a RecordConfig-like object or path."""
+    cfg = coerce_record_config(record_config)
     seen: set[RecordingArtifactSpec] = set()
     artifacts: list[RecordingArtifactSpec] = []
-    for i, path in enumerate(record_config.artifact_paths()):
+    for i, path in enumerate(cfg.artifact_paths()):
         resolved = Path(path)
-        fmt = getattr(record_config, "format", None) if i == 0 else None
+        fmt = getattr(cfg, "format", None) if i == 0 else None
         fmt = fmt or detect_recording_format(resolved)
         if fmt is None:
             raise ValueError(
@@ -913,21 +994,22 @@ def build_recording_artifacts(record_config: Any) -> tuple[RecordingArtifactSpec
 
 
 def build_recording_sink(record_config: Any, *, app_id: str) -> CompositeRecordingSink:
-    """Create persisted recording sinks from a RecordConfig-like object."""
+    """Create persisted recording sinks from a RecordConfig-like object or path."""
+    cfg = coerce_record_config(record_config)
     sinks: list[RecordingSink] = []
-    for artifact in build_recording_artifacts(record_config):
+    for artifact in build_recording_artifacts(cfg):
         if detect_recording_format(artifact.path) == "recorded-run" and artifact.format != "recorded-run":
             raise ValueError("RecordConfig: a .recorded-run path requires the recorded-run format")
         if artifact.format == "mcap":
             sinks.append(McapRecordingSink(
-                artifact.path, lossless=bool(getattr(record_config, "mcap_lossless", False))
+                artifact.path, lossless=bool(getattr(cfg, "mcap_lossless", False))
             ))
         elif artifact.format == "rrd":
             sinks.append(
                 RrdRecordingSink(
                     artifact.path,
                     app_id=app_id,
-                    auto_open=bool(getattr(record_config, "auto_open", False)),
+                    auto_open=bool(getattr(cfg, "auto_open", False)),
                 )
             )
         elif artifact.format == "recorded-run":
@@ -1264,12 +1346,16 @@ __all__ = [
     "RecordingSink",
     "RecordingStreamSpec",
     "RrdRecordingReader",
+    "TimedBufferRecordingSink",
     "build_recording_artifacts",
     "build_recording_sink",
+    "coerce_record_config",
     "detect_recording_format",
     "infer_output_stream_specs",
+    "load_timed_buffer",
     "open_recording_reader",
     "read_node_stream_from_recording",
+    "save_timed_buffer",
     "schema_ref_for_value",
     "view_recording",
 ]

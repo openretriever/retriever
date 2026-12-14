@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import json
 import math
 import os
@@ -470,6 +471,7 @@ class Storage:
         # (weak values: an entry lives while a view or a Behavior holds it).
         self._times_cache: Any = weakref.WeakValueDictionary()
         self._encodings: Dict[str, Optional[str]] = {}
+        self._inferred_encodings: Dict[str, Optional[str]] = {}
         self._fieldmeta: Dict[str, Dict[str, str]] = {}
         self._buffer: Any = None
         self._writeable = False  # only a numpy-backend copy() owns writeable arrays
@@ -798,6 +800,8 @@ class Storage:
         view._stop = self._stop if stop is None else stop
         view._names = self._names if names is None else names
         view._cache = {}  # _times_cache stays shared with the parent
+        if start is not None or stop is not None:
+            view._inferred_encodings = {}
         return view
 
     @property
@@ -913,12 +917,22 @@ class Storage:
             elif self.backend == "numpy":
                 values = self._numpy(name)
                 assert np is not None  # set above for every backend but "python"
-                base[name] = np.ma.copy(values) if np.ma.isMaskedArray(values) else np.array(values, copy=True)
+                if values.dtype == object:
+                    if np.ma.isMaskedArray(values):
+                        base[name] = np.ma.array(
+                            copy.deepcopy(np.ma.getdata(values)),
+                            mask=np.array(np.ma.getmaskarray(values), copy=True),
+                        )
+                    else:
+                        base[name] = copy.deepcopy(values)
+                else:
+                    base[name] = np.ma.copy(values) if np.ma.isMaskedArray(values) else np.array(values, copy=True)
             else:
-                base[name] = list(self._base[name][self._start:self._stop])
+                base[name] = copy.deepcopy(self._base[name][self._start:self._stop])
         out = Storage(backend=self.backend, base=base, meta=self._view_meta(), time=self._time,
                       length=self.num_rows, metadata=self.metadata, check=False)
-        out._encodings = {n: self._encodings.get(n) for n in self._names}
+        out._encodings = {n: self._encodings[n] for n in self._names if n in self._encodings}
+        out._inferred_encodings = {}
         out._fieldmeta = {n: self._fieldmeta[n] for n in self._names if n in self._fieldmeta}
         out._writeable = self.backend == "numpy"
         return out
@@ -938,7 +952,7 @@ class Storage:
         """This view on another backend; column metadata, encodings and field metadata carry over."""
         if backend == self.backend:
             return self
-        encodings = {n: self._encodings.get(n) for n in self._names}
+        encodings = {n: self._encodings[n] for n in self._names if n in self._encodings}
         if backend == "python":
             base = {n: self.column(n).tolist() for n in self._names}
         elif backend == "numpy":
@@ -951,11 +965,23 @@ class Storage:
         out = Storage(backend=backend, base=base, meta=self._view_meta(), time=self._time,
                       length=self.num_rows, metadata=self.metadata, keepalive=self._keepalive, check=False)
         out._encodings = encodings
+        out._inferred_encodings = {}
         out._fieldmeta = {n: self._fieldmeta[n] for n in self._names if n in self._fieldmeta}
         return out
 
     def _encoding(self, name: str) -> Optional[str]:
-        return self._encodings.get(name)
+        if name in self._encodings:
+            return self._encodings[name]
+        if self.backend != "arrow":
+            meta = self._meta[name]
+            if (meta.dtype is None or meta.dtype == object) and not (meta.shape and meta.dtype == object):
+                if not self._writeable and name in self._inferred_encodings:
+                    return self._inferred_encodings[name]
+                inferred = _arrow.infer_object_encoding(self._base[name][self._start:self._stop])
+                if not self._writeable:
+                    self._inferred_encodings[name] = inferred
+                return inferred
+        return None
 
     def _arrow_slice(self, name: str) -> Any:
         arr = self._base[name]

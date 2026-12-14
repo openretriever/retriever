@@ -150,10 +150,13 @@ def test_copy_writable_object_column_reclassifies_after_edit(tmp_path):
     vals = np.empty(1, dtype=object)
     vals[0] = ["red"]
     store = Storage.from_numpy(np.array([0.0]), {"vals": vals})
-    assert store.column("vals").encoding is None  # read encoding before copy()
+    assert store.column("vals").encoding == "string_list"  # inferred before copy()
+    assert "vals" not in store._encodings
 
     copied = store.copy()
+    assert "vals" not in copied._encodings
     copied.column("vals").numpy()[0] = [123]
+    assert copied.column("vals").encoding is None
     assert copied.column("vals").tolist() == [[123]]
     int_path = tmp_path / "edited_int.arrow"
     copied.save(int_path)
@@ -171,6 +174,7 @@ def test_copy_writable_object_column_reclassifies_after_edit(tmp_path):
 
     control_empty = store.copy()
     control_empty.column("vals").numpy()[0] = []
+    assert control_empty.column("vals").encoding is None
     empty_path = tmp_path / "edited_empty.arrow"
     control_empty.save(empty_path)
     reopened_empty = Storage.open(empty_path)
@@ -182,13 +186,65 @@ def test_copy_writable_object_column_reclassifies_after_edit(tmp_path):
     empty_vals[0] = []
     empty_store = Storage.from_numpy(np.array([0.0]), {"vals": empty_vals})
     assert empty_store.column("vals").encoding is None
+    assert "vals" not in empty_store._encodings
     edited_blue = empty_store.copy()
+    assert "vals" not in edited_blue._encodings
     edited_blue.column("vals").numpy()[0] = ["blue"]
+    assert edited_blue.column("vals").encoding == "string_list"
     neg_path = tmp_path / "edited_from_empty.arrow"
     edited_blue.save(neg_path)
     reopened_neg = Storage.open(neg_path)
     assert reopened_neg.to_arrow().schema.field("vals").type == pa.list_(pa.string())
     assert reopened_neg.column("vals").tolist() == [["blue"]]
+
+
+def test_inferred_encoding_cache_is_separated_and_readonly_copies_preserve_string_list(tmp_path):
+    vals = np.empty(2, dtype=object)
+    vals[0] = ["red"]
+    vals[1] = [123]
+    mixed = Storage.from_numpy(np.array([0.0, 1.0]), {"vals": vals})
+    assert mixed.column("vals").encoding is None
+    assert mixed.rows(0, 1).column("vals").encoding == "string_list"
+    assert mixed.rows(1, 2).column("vals").encoding is None
+    assert "vals" not in mixed._encodings
+
+    np_ro = Storage.from_pylists([0.0], {"vals": [["red"]]}, backend="numpy")
+    assert np_ro.column("vals").encoding == "string_list"
+    assert "vals" not in np_ro._encodings
+    assert np_ro.copy(backend="arrow").to_arrow().schema.field("vals").type == pa.list_(pa.string())
+
+    py_ro = Storage.from_pylists([0.0], {"vals": [["red"]]}, backend="python")
+    assert py_ro.column("vals").encoding == "string_list"
+    assert "vals" not in py_ro._encodings
+    py_copy = py_ro.copy()
+    assert py_copy.column("vals").encoding == "string_list"
+    assert py_copy.to_arrow().schema.field("vals").type == pa.list_(pa.string())
+
+    # Explicit Arrow list<string> (even when all rows are empty lists) stays explicit across copies.
+    arrow_empty = Storage.from_arrow(
+        pa.table({"time_s": [0.0], "vals": pa.array([[]], type=pa.list_(pa.string()))})
+    )
+    np_from_arrow = arrow_empty.copy(backend="numpy")
+    assert np_from_arrow._encodings["vals"] == "string_list"
+    assert np_from_arrow.column("vals").encoding == "string_list"
+    path = tmp_path / "explicit_empty_string_list.arrow"
+    np_from_arrow.save(path)
+    assert Storage.open(path).to_arrow().schema.field("vals").type == pa.list_(pa.string())
+
+
+def test_copy_isolates_nested_lists_from_source_encoding_cache():
+    vals = np.empty(1, dtype=object)
+    vals[0] = ["red"]
+    store = Storage.from_numpy(np.array([0.0]), {"vals": vals})
+    assert store.column("vals").encoding == "string_list"
+
+    copied = store.copy()
+    copied.column("vals").numpy()[0][0] = 123
+    assert store.column("vals").tolist() == [["red"]]
+    assert store.column("vals").encoding == "string_list"
+    assert store.to_arrow().schema.field("vals").type == pa.list_(pa.string())
+    assert copied.column("vals").encoding is None
+    assert copied.to_arrow().schema.field("vals").type == pa.list_(pa.int64())
 
 
 def test_column_index_takes_sample_dims_only():

@@ -144,10 +144,14 @@ def test_event_stream_recorder_supports_single_step_and_multi_step_recording():
 
         recorder.buffer.clear()
         recorder.record(steps=3, dt=0.1)
+        assert [out.value for _ts, out in recorder.buffer] == [3, 4, 5]
+
+        recorder.buffer = []
+        recorder.record(steps=2, dt=0.1)
     finally:
         pipe.close_stepper()
 
-    assert [out.value for _ts, out in recorder.buffer] == [3, 4, 5]
+    assert [out.value for _ts, out in recorder.buffer] == [6, 7]
 
 
 def test_pipeline_record_config_can_emit_rrd_and_mcap(tmp_path):
