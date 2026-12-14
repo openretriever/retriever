@@ -112,7 +112,7 @@ def test_retriever_connect_uses_default_pipeline_by_default():
     from retriever.flow.pipeline import reset_default_pipeline
 
     reset_default_pipeline()
-    retriever.init(default_sync=Latest())
+    retriever.config.init(default_sync=Latest())
 
     src = Source() @ Rate(hz=10)
     add = AddOne() @ Rate(hz=10)
@@ -146,7 +146,7 @@ def test_retriever_connect_respects_active_pipeline_context():
     from retriever.flow.pipeline import reset_default_pipeline
 
     reset_default_pipeline()
-    retriever.init(default_sync=Latest())
+    retriever.config.init(default_sync=Latest())
     default = retriever.default_pipeline()
 
     pipe = Pipeline("demo")
@@ -163,15 +163,15 @@ def test_retriever_connect_respects_active_pipeline_context():
 
 def test_reset_default_pipeline_clears_accumulated_graph():
     import retriever
-    from retriever.flow.pipeline import reset_default_pipeline
+    from retriever.flow.pipeline import connect, default_pipeline, reset_default_pipeline
 
     reset_default_pipeline()
-    retriever.init(default_sync=Latest())
-    old = retriever.default_pipeline()
+    retriever.config.init(default_sync=Latest())
+    old = default_pipeline()
 
     src = Source() @ Rate(hz=10)
     add = AddOne() @ Rate(hz=10)
-    retriever.connect(src, add)
+    connect(src, add)
 
     assert len(old.get_handles()) == 2
     assert len(old.get_connections()) == 1

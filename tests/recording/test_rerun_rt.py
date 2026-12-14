@@ -432,7 +432,7 @@ def test_execute_ir_preserves_default_viz_as_runtime_fallback(monkeypatch):
 
     monkeypatch.setattr(runtime_module, "get_backend", lambda backend: (lambda: DummyFactory()))
 
-    retriever.init(default_viz=VizConfig(hz=2.0, fields=["value"], path="custom/root"))
+    retriever.config.init(default_viz=VizConfig(hz=2.0, fields=["value"], path="custom/root"))
     try:
         pipe = Pipeline("rerun_runtime_env")
         with pipe:
@@ -449,4 +449,4 @@ def test_execute_ir_preserves_default_viz_as_runtime_fallback(monkeypatch):
         )
         assert isinstance(engine, DummyEngine)
     finally:
-        retriever.init(default_viz=None)
+        retriever.config.init(default_viz=None)

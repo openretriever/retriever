@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from retriever import get_type, get_type_info, resolve_schema_ref
+from retriever.registry import get_type, get_type_info, resolve_schema_ref
 from retriever.flow import Flow
 from retriever.flow.io import is_flow_io
 from retriever.rt.step import IOView

@@ -608,7 +608,7 @@ class RerunManager:
 
         Resolution order:
         1. Per-node policy from .then(viz=...) — explicit suppress (False) or Hz cap.
-        2. Global default_viz from retriever.init(default_viz=...) — Hz cap for all nodes.
+        2. Global default_viz from retriever.config.init(default_viz=...) — Hz cap for all nodes.
         3. No policy set → log everything (backward-compatible default).
 
         Rate-limiting is applied based on the resolved hz value and the step's

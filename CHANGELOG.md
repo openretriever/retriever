@@ -5,6 +5,27 @@ under "Changed" or "Breaking changes".
 
 ## [Unreleased]
 
+### Changed
+
+- Narrowed top-level `retriever.__all__` to core authoring and stream primitives
+  (`Flow`, `Pipeline`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`,
+  `Prev`, `Hold`, `Window`, `Events`, `RecordConfig`, `VizConfig`, `io`,
+  `compose`, `select`, `TemporalFlow`, `PipelineBuilder`, `Stream`, `Behavior`,
+  `EventStream`, `stream`, `behavior`, `event_stream`).
+- Added lazy submodule namespace loading on `retriever` (`hub`, `registry`,
+  `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
+  `__dir__`.
+
+### Deprecated
+
+- Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
+  `default_pipeline`, `reset_default_pipeline`, `clear_default_pipeline`, `run`,
+  `step`, `reset`, `view` -> `retriever.flow.pipeline`), config helpers (`init`,
+  `set_global_config` -> `retriever.config`), and registry helpers
+  (`register_flow`, `get_flow`, `register_pipeline`, `get_pipeline`,
+  `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
+  `DeprecationWarning` shims.
+
 ## [0.2.0] — Unreleased
 
 ### Added

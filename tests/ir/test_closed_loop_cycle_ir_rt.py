@@ -30,7 +30,7 @@ class Controller(Flow[Observation, Action]):
         return Action(action=1 if obs < 3 else 0)
 
 
-from retriever import set_global_config
+from retriever.config import set_global_config
 
 
 def test_cycle_pipeline_is_valid_and_reports_scc_group():

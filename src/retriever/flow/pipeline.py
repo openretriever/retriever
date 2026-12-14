@@ -216,7 +216,7 @@ class Pipeline:
             sync: Sync adapter(s). Can be:
                   - Single adapter: applied to all edges (e.g., `Latest()`)
                   - Dict[str, Adapter]: per-port adapters (e.g., `{"a": Hold(), "b": Latest()}`)
-                  If None, falls back to `retriever.init(default_sync=...)`.
+                  If None, falls back to `retriever.config.init(default_sync=...)`.
                   Shared examples should prefer explicit `sync=` on every edge.
             edge_config: Optional per-port queue/adapter overrides.
             qsize: Queue size for buffering.
@@ -234,7 +234,7 @@ class Pipeline:
             if sync is None:
                 raise FlowError(
                     ErrCode.FLOW_CONNECTION_INVALID,
-                    "sync= is required. Set a shared default with retriever.init(default_sync=...) "
+                    "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
                     "or pass sync= to each connect() call.",
                     src=src.flow.__class__.__name__,
                     dst=dst.flow.__class__.__name__,
@@ -911,7 +911,7 @@ class Pipeline:
 
         Args:
             backend: Backend name ("multiprocessing", "dora", "in-process").
-                     Defaults to the global `retriever.init(backend=...)` value
+                     Defaults to the global `retriever.config.init(backend=...)` value
                      when set, otherwise "multiprocessing".
             duration: Optional duration in seconds (None = run indefinitely).
             blocking: If True, wait for completion.
@@ -1152,7 +1152,7 @@ def connect(
         if sync is None:
             raise FlowError(
                 ErrCode.FLOW_CONNECTION_INVALID,
-                "sync= is required. Set a shared default with retriever.init(default_sync=...) "
+                "sync= is required. Set a shared default with retriever.config.init(default_sync=...) "
                 "or pass sync= to each connect() call.",
                 src=src.flow.__class__.__name__,
                 dst=dst.flow.__class__.__name__,
