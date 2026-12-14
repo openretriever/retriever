@@ -977,6 +977,12 @@ class StepProgram:
     }) | frozenset(_ARITH) | frozenset(_UNARY)
 
     def _can_vectorize_numpy_batch(self) -> bool:
+        # The vectorized NumPy batch path is off: it diverged from the per-row reference on
+        # sample-shape changes (one row's reset reached another row), scalar dtype promotion
+        # (float32, narrow ints, int overflow) and division beside a missing row. step_batch
+        # uses the per-row reference until a differential-tested path replaces it (follow-up
+        # to PR #65).
+        return False
         if self._torch is not None or self._schedule_mode != "tick":
             return False
         for v in self._consts.values():
