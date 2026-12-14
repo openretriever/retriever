@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import json
 import math
 import os
@@ -916,9 +917,18 @@ class Storage:
             elif self.backend == "numpy":
                 values = self._numpy(name)
                 assert np is not None  # set above for every backend but "python"
-                base[name] = np.ma.copy(values) if np.ma.isMaskedArray(values) else np.array(values, copy=True)
+                if values.dtype == object:
+                    if np.ma.isMaskedArray(values):
+                        base[name] = np.ma.array(
+                            copy.deepcopy(np.ma.getdata(values)),
+                            mask=np.array(np.ma.getmaskarray(values), copy=True),
+                        )
+                    else:
+                        base[name] = copy.deepcopy(values)
+                else:
+                    base[name] = np.ma.copy(values) if np.ma.isMaskedArray(values) else np.array(values, copy=True)
             else:
-                base[name] = list(self._base[name][self._start:self._stop])
+                base[name] = copy.deepcopy(self._base[name][self._start:self._stop])
         out = Storage(backend=self.backend, base=base, meta=self._view_meta(), time=self._time,
                       length=self.num_rows, metadata=self.metadata, check=False)
         out._encodings = {n: self._encodings[n] for n in self._names if n in self._encodings}

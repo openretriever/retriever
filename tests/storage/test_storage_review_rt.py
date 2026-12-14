@@ -232,6 +232,21 @@ def test_inferred_encoding_cache_is_separated_and_readonly_copies_preserve_strin
     assert Storage.open(path).to_arrow().schema.field("vals").type == pa.list_(pa.string())
 
 
+def test_copy_isolates_nested_lists_from_source_encoding_cache():
+    vals = np.empty(1, dtype=object)
+    vals[0] = ["red"]
+    store = Storage.from_numpy(np.array([0.0]), {"vals": vals})
+    assert store.column("vals").encoding == "string_list"
+
+    copied = store.copy()
+    copied.column("vals").numpy()[0][0] = 123
+    assert store.column("vals").tolist() == [["red"]]
+    assert store.column("vals").encoding == "string_list"
+    assert store.to_arrow().schema.field("vals").type == pa.list_(pa.string())
+    assert copied.column("vals").encoding is None
+    assert copied.to_arrow().schema.field("vals").type == pa.list_(pa.int64())
+
+
 def test_column_index_takes_sample_dims_only():
     store = Storage.from_numpy(np.arange(3.0), {"pose": np.arange(21.0).reshape(3, 7)})
     assert store.column("pose")[..., :3].numpy().tolist() == [[0, 1, 2], [7, 8, 9], [14, 15, 16]]

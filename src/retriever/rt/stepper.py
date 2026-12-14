@@ -879,7 +879,14 @@ class EventStreamRecorder(Generic[T]):
             name=name,
         )
         self.name = name
-        self.buffer: TimedBuffer[T] = self._sink.buffer
+
+    @property
+    def buffer(self) -> TimedBuffer[T]:
+        return self._sink.buffer
+
+    @buffer.setter
+    def buffer(self, value: TimedBuffer[T]) -> None:
+        self._sink.buffer = value
 
     @property
     def output_type(self) -> Type[T]:
