@@ -55,6 +55,9 @@ def load_plugins(*, force: bool = False, group: str = "retriever.plugins") -> in
     try:
         entry_points = list(_iter_entry_points(group))
     except Exception:
+        # A failed listing, even a forced refresh after an earlier success,
+        # leaves the registries unrefreshed, so the next call lists again.
+        _PLUGINS_LOADED = False
         if force or not _DISCOVERY_FAILURE_WARNED:
             logger.warning(
                 "Failed to list retriever plugins; continuing with the local registries only.",

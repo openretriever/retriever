@@ -68,3 +68,26 @@ def test_a_failed_listing_is_retried_and_the_plugin_runs_once_listing_works(monk
     assert calls == ["retriever.plugins"]
     warnings = [r for r in caplog.records if "Failed to list retriever plugins" in r.getMessage()]
     assert len(warnings) == 3
+
+
+def test_a_failed_forced_refresh_after_a_success_is_retried_by_an_ordinary_lookup(monkeypatch):
+    calls = []
+    listing = {"fail": False}
+
+    def entry_points(group):
+        if listing["fail"]:
+            raise RuntimeError("broken entry point metadata")
+        return [_EntryPoint(lambda: calls.append(group))]
+
+    monkeypatch.setattr(helpers, "_iter_entry_points", entry_points)
+    monkeypatch.setattr(helpers, "_PLUGINS_LOADED", False)
+    monkeypatch.setattr(helpers, "_DISCOVERY_FAILURE_WARNED", False)
+
+    assert helpers.load_plugins() == 1                        # success
+    listing["fail"] = True
+    assert helpers.load_plugins(force=True) == 0              # forced refresh fails
+    assert helpers._PLUGINS_LOADED is False
+    listing["fail"] = False
+    assert isinstance(list_flows(), dict)                     # ordinary lookup retries the listing
+    assert calls == ["retriever.plugins", "retriever.plugins"]
+    assert helpers._PLUGINS_LOADED is True
