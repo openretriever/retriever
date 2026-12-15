@@ -3,20 +3,16 @@ import logging
 import pickle
 import codecs
 import time
-from typing import Any, Type, Optional, Union, Dict, Tuple, Callable
+from typing import Any, Type, Optional, Union, Dict
 
 try:
     import jax
-    import jax.numpy as jnp
     import flax.linen as nn
     from flax.training import train_state
-    import optax
 except ImportError:
     jax = None
-    jnp = None
     nn = None
     train_state = None
-    optax = None
 
 from retriever.flow import Flow, io
 
@@ -123,70 +119,3 @@ def from_jax(module: Any, sample_input: Any = None, **kwargs) -> Flow[JaxIO, Jax
         raise ImportError("JAX/Flax not installed. Cannot use from_jax.")
         
     return JaxFlow(module=module, init_req=sample_input, **kwargs)
-
-# Alias for backward compatibility
-from_flax = from_jax
-
-
-# ============================================================================
-# PART 2: SPLIT LEARNING HELPERS
-# ============================================================================
-
-class JaxSplitOptimizer:
-    """Helper for the SOURCE node in split learning (handles update step)."""
-    def __init__(self, optimizer: "optax.GradientTransformation", params: Any):
-        if jax is None: raise ImportError("JAX is required")
-        
-        self.tx = optimizer
-        self.opt_state = self.tx.init(params)
-        self.params = params
-        
-        # We need a way to store "vjp" functions or similar if we were doing
-        # single-process split, but for async multi-process, we just receive gradients.
-        # Since Flax is functional, we update params explicitly.
-        
-        @jax.jit
-        def apply_updates(params, updates, opt_state):
-            updates, new_opt_state = self.tx.update(updates, opt_state, params)
-            new_params = optax.apply_updates(params, updates)
-            return new_params, new_opt_state
-            
-        self._apply_updates = apply_updates
-
-    def step(self, grad_tree: Any) -> Any:
-        # Update params using the received gradients
-        self.params, self.opt_state = self._apply_updates(self.params, grad_tree, self.opt_state)
-        return self.params
-
-
-class JaxRemoteGrad:
-    """
-    Helper for the COMPUTE node in split learning.
-    Since JAX is functional, we can't just "attach" gradients like PyTorch.
-    We need to define a function that takes hidden_state -> loss
-    and differentiate it with respect to hidden_state.
-    """
-    
-    @staticmethod
-    def value_and_grad_wrt_input(
-        apply_fn: Callable, 
-        params: Any, 
-        hidden_state: Any, 
-        target: Any
-    ) -> Tuple[Any, Any]:
-        """
-        Computes loss and gradient with respect to the INPUT (hidden_state),
-        not the params (since params are fixed on this node usually, or updated separately).
-        
-        If we are doing split learning where Compute node ALSO has params (part B),
-        we might need grad wrt params AND input. 
-        """
-        
-        def loss_fn(h):
-            pred = apply_fn(params, h)
-            # Simple MSE for demonstration, or user provides loss fn
-            return jnp.mean((pred - target) ** 2)
-            
-        grad_fn = jax.value_and_grad(loss_fn)
-        loss, input_grad = grad_fn(hidden_state)
-        return loss, input_grad

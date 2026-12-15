@@ -96,44 +96,6 @@ class DoraGraph:
         }
 
 
-def compile_to_yaml(ir: IR) -> str:
-    """
-    Compile IR to dora dataflow YAML.
-
-    Converts validated IR graph into dora-compatible YAML format:
-    - Each IRNode → DoraNode with dynamic source
-    - Each IREdge → DoraInput in inputs with queue_size
-    - Rate/Hybrid clocks → dora/timer inputs
-
-    Args:
-        ir: Validated IR
-
-    Returns:
-        YAML string ready to write to file
-    """
-    logger.info(f"Compiling IR to dora YAML: '{ir.metadata.name}'")
-
-    # Compile IR to DoraGraph
-    dora_graph = _compile_graph(ir, node_path_overrides=None)
-
-    # Convert to YAML
-    yaml_str = yaml.dump(
-        dora_graph.to_yaml_dict(),
-        default_flow_style=False,
-        sort_keys=False
-    )
-
-    # Add header comment
-    header = f"""# Dora Dataflow YAML
-# Generated from: {ir.metadata.name}
-# Nodes: {len(ir.nodes)}, Edges: {len(ir.edges)}
-
-"""
-
-    logger.info(f"Compiled {len(dora_graph.nodes)} nodes to YAML")
-    return header + yaml_str
-
-
 def resolve_node_path(
     node: IRNode,
     node_path_overrides: Optional[Mapping[str, Any]],

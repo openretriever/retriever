@@ -26,6 +26,16 @@ under "Changed" or "Breaking changes".
   `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
   `DeprecationWarning` shims.
 
+### Removed
+
+- Unexported, undocumented code with no callers, importable by module path in
+  0.1.0: `retriever.flow.types.EventManager` and `events_from_iter`,
+  `retriever.flow.config.ResourceType`, `retriever.ir.execution.partition_chains`
+  (use `ChainPartitioner`), `retriever.rt.backend.dora.compiler.compile_to_yaml`,
+  `retriever.lib.jax.from_flax` (use `from_jax`), and the split-learning helpers
+  `JaxSplitOptimizer`, `JaxRemoteGrad`, `SplitOptimizer` and `RemoteAutograd`.
+  `retriever.lib.jax` no longer needs `optax` to import.
+
 ## [0.2.0] — Unreleased
 
 ### Added
