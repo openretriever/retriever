@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import logging
 import warnings
+from collections.abc import Iterable, Mapping
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Type, Union
 
+from retriever.flow.base import Flow
 from retriever.flow.builder import PipelineBuilder
 from retriever.flow.temporal import TemporalFlow
 
@@ -111,6 +113,29 @@ class Pipeline:
         """
         self._apply_clock_defaults()
         return self._builder.validate(lower_composite_flows=lower_composite_flows)
+
+    def as_flow(
+        self,
+        *,
+        input_ports: Iterable[str] | Mapping[str, str] = (),
+        output_ports: Iterable[str] | Mapping[str, str] = (),
+    ) -> Flow[Any, Any]:
+        """Expose this pipeline as a typed flow with explicit boundary ports.
+
+        Each selector has the form `node_id.port`. A mapping uses external
+        port names as keys. For an iterable, names are inferred from the ports.
+        The inner flows keep their own clocks. Build a fresh pipeline for
+        each independent instance because the wrapper uses its live flows.
+        """
+        from retriever.registry.pipeline import _build_live_pipeline_flow
+
+        return _build_live_pipeline_flow(
+            self.get_name(),
+            self,
+            surface_policy="explicit",
+            input_selectors=input_ports,
+            output_selectors=output_ports,
+        )
 
     def visualize(
         self,
