@@ -959,6 +959,22 @@ def _batch_nan_rule(d: Any, k: Any) -> Tuple[Any, Any]:
     return d, k
 
 
+def _batch_arith(node: _Node, fn: Callable[[Any, Any], Any], args: List[_BV],
+                 prev_predicates: set[int]) -> _BV:
+    a, b = args
+    # An initializer or the other operand can itself be floating point.
+    # Compare exactly on first and stable ticks as well as on row changes.
+    if not prev_predicates.isdisjoint(node.args) and a.d.dtype != b.d.dtype and (
+        _prev_needs_exact_merge(a.d.dtype, b.d.dtype) or _prev_needs_exact_merge(b.d.dtype, a.d.dtype)
+    ):
+        if a.scalar is None:
+            a = _BV(a.d.astype(object), a.k)
+        else:
+            b = _BV(b.d.astype(object), b.k)
+    div = node.op == "truediv"
+    return _batch_binop(fn, a, b, divide=div, mask_zero_divisor=div)
+
+
 def _batch_binop(fn: Callable[[Any, Any], Any], a: _BV, b: _BV, *, divide: bool = False,
                  mask_zero_divisor: bool = False) -> _BV:
     np = _np()
@@ -1638,7 +1654,44 @@ def _batch_record_first(value: _BV, t: float, slot: Any, dtype: Any, path: str, 
     return unknown, k.copy(), first_false
 
 
-def _reorder_batch_slot(op: str, slot: Any, src_idx: Any, keep_mask: Any, node: Any = None) -> Any:
+def _prev_needs_exact_merge(dtype: Any, initial: Any) -> bool:
+    """Would a new row promote 64-bit integer history to floating point?"""
+    return dtype.kind in "iu" and dtype.itemsize == 8 and _np().promote_types(dtype, initial).kind == "f"
+
+
+def _can_batch_prev_output(source: Any, initial: Any) -> bool:
+    """Batch planning must not impose a common dtype on scalar steps."""
+    if source is None:
+        return False
+    if source.kind not in "iu" or source.itemsize != 8:
+        return True
+    try:
+        value = _ingest(initial)
+        return not value.p or not _prev_needs_exact_merge(source, value.d.dtype)
+    except (TypeError, ValueError):
+        return False
+
+
+def _prev_fill(data: Any, known: Any, initial: Any, kept: Any, predicate_only: bool) -> Any:
+    """Keep integer comparisons exact when initializing newly added rows."""
+    if not _prev_needs_exact_merge(data.dtype, initial.dtype):
+        return initial
+    if predicate_only:
+        # Even an exactly representable counter can round the next reading
+        # during comparison. Box only the temporary merge, never the slot.
+        return initial.astype(object)
+    # Permissive inputs can differ from the compiled dtype. Apply the same
+    # precision check as _batch_output, ignoring dropped and masked values.
+    np = _np()
+    target = np.promote_types(data.dtype, initial.dtype)
+    _, reason = _cast_array(data[kept][known[kept]], target, "iu", "integer", np)
+    if reason is not None:
+        raise ValueError(f"step_batch: output precision: {reason}")
+    return initial
+
+
+def _reorder_batch_slot(op: str, slot: Any, src_idx: Any, keep_mask: Any,
+                        node: Any = None, *, predicate_only: bool = False) -> Any:
     """Reorder a vectorized batch slot to match new row_ids, resetting new rows to start state."""
     np = _np()
     if slot is _START:
@@ -1662,13 +1715,13 @@ def _reorder_batch_slot(op: str, slot: Any, src_idx: Any, keep_mask: Any, node: 
         )
     if op == "prev":
         d, k = slot
-        init_raw = node.params.get("initial")
-        if init_raw is None:
+        if keep_all:
+            return d[src_idx], k[src_idx]
+        init = _ingest(node.params.get("initial"))
+        if not init.p:
             return _gather(d, 0), _gather(k, False)
-        init_v = _ingest(init_raw)
-        if not init_v.p:
-            return _gather(d, 0), _gather(k, False)
-        return _gather(d, init_v.d), _gather(k, init_v.k)
+        fill = _prev_fill(d, k, init.d, src_idx[keep_mask], predicate_only)
+        return _gather(d, fill), _gather(k, init.k)
     if op == "rising":
         return _gather(slot, False)
     if op in ("held_time", "held_for"):
