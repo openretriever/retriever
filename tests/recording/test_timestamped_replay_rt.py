@@ -114,7 +114,8 @@ def test_timestamped_replay_from_recorded_file(tmp_path):
     source = Source() @ Rate(hz=10)
     sink = Sink() @ Trigger("value")
     pipe.connect(source, sink, sync=Latest())
-    pipe.replay_from(path, inputs=[source], timestamped=True)
+    with pytest.warns(DeprecationWarning, match="replay_from"):
+        pipe.replay_from(path, inputs=[source], timestamped=True)
     try:
         for now in [0.0, 0.25, 1.0]:
             pipe.step(now=now)
@@ -247,7 +248,8 @@ def test_replay_from_default_supports_existing_replay_override(tmp_path):
     pipe = CustomPipeline("override")
     source = Source() @ Rate(hz=10)
     path = tmp_path / "session.mcap"
-    pipe.replay_from(path, inputs=[source])
+    with pytest.warns(DeprecationWarning, match="replay_from"):
+        pipe.replay_from(path, inputs=[source])
     assert pipe.called == (source, path)
 
 
