@@ -101,7 +101,9 @@ class _WrapperInput:
     latest_timestamp: float | None
 
 
-_CURRENT_WRAPPER_INPUTS: ContextVar[tuple[object, str, dict[str, _WrapperInput]] | None] = ContextVar(
+_CURRENT_WRAPPER_INPUTS: ContextVar[
+    tuple[object, str, dict[str, _WrapperInput], dict[str, "StepResult"]] | None
+] = ContextVar(
     "retriever_current_wrapper_inputs",
     default=None,
 )
@@ -111,6 +113,12 @@ def current_wrapper_inputs(flow: object) -> tuple[str, dict[str, _WrapperInput]]
     """Return the wrapper node ID and sampling metadata for its bound inputs."""
     context = _CURRENT_WRAPPER_INPUTS.get()
     return (context[1], context[2]) if context is not None and context[0] is flow else None
+
+
+def _record_wrapper_step(flow: object, result: StepResult) -> None:
+    context = _CURRENT_WRAPPER_INPUTS.get()
+    if context is not None and context[0] is flow:
+        context[3][context[1]] = result
 
 
 class InMemoryChannel:
@@ -314,12 +322,17 @@ class _SampledInput:
 
 @dataclass(frozen=True)
 class StepResult:
-    """Result of one `Pipeline.step()` call."""
+    """Result of one `Pipeline.step()` call.
+
+    `children` holds the actual inner result for each composite node executed
+    in this step. An idle composite can have an empty child `executed` list.
+    """
 
     now: float
     executed: List[str]
     inputs: Dict[str, Any]
     outputs: Dict[str, Any]
+    children: Dict[str, StepResult] = field(default_factory=dict)
     _flow_ids: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
     _injected_nodes: tuple[str, ...] = field(default=(), kw_only=True, repr=False, compare=False)
 
@@ -671,6 +684,7 @@ class PipelineStepper:
             injected_nodes: list[str] = []
             inputs_snapshot: Dict[str, Any] = {}
             outputs_snapshot: Dict[str, Any] = {}
+            children: Dict[str, StepResult] = {}
 
             for node_id in self._node_order:
                 handle = self._flows[node_id]
@@ -710,7 +724,9 @@ class PipelineStepper:
                 inputs_snapshot[node_id] = signal.instance
 
                 if composite:
-                    input_token = _CURRENT_WRAPPER_INPUTS.set((handle.flow, node_id, boundary_inputs))
+                    input_token = _CURRENT_WRAPPER_INPUTS.set(
+                        (handle.flow, node_id, boundary_inputs, children)
+                    )
                     try:
                         signal.transform(handle.flow.step)
                     finally:
@@ -744,6 +760,7 @@ class PipelineStepper:
                 executed=executed,
                 inputs=inputs_snapshot,
                 outputs=outputs_snapshot,
+                children=children,
                 _flow_ids=self._node_order,
                 _injected_nodes=tuple(injected_nodes),
             )

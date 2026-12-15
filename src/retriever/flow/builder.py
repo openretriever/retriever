@@ -706,27 +706,33 @@ class PipelineBuilder:
         return deepcopy(hub_import)
 
     def _lower_composite_flow_nodes(self, ir: IR) -> IR:
+        used_ids = {node.id for node in ir.nodes}
+        changed = False
         for node_id, handle in self._handles.items():
-            flow = handle.flow
-            if not self._is_composite_flow_wrapper(flow):
-                continue
-            if ir.get_node(node_id) is None:
-                continue
-            ir = self._inline_composite_flow_node(ir, node_id, flow)
+            if self._is_composite_flow_wrapper(handle.flow):
+                self._inline_composite_flow_node(ir, node_id, handle.flow, used_ids)
+                changed = True
+        if changed:
+            self._refresh_lowered_ir(ir)
         return ir
 
     @staticmethod
     def _is_composite_flow_wrapper(flow: Any) -> bool:
         return bool(getattr(flow, "_pipeline_flow_wrapper", False))
 
-    def _inline_composite_flow_node(self, ir: IR, node_id: str, flow: Any) -> IR:
+    def _inline_composite_flow_node(
+        self, ir: IR, node_id: str, flow: Any, used_ids: Set[str]
+    ) -> None:
         nested_ctx = flow._pipeline_flow_context
         token = _lowering_child.set(True)
         try:
-            nested_ir = nested_ctx.validate(lower_composite_flows=True)
+            nested_ir = nested_ctx.validate(lower_composite_flows=False)
         finally:
             _lowering_child.reset(token)
-        node_map = self._make_lowered_node_map(ir, node_id, nested_ir.nodes)
+        node_map = self._make_lowered_node_map(node_id, nested_ir.nodes, used_ids)
+        wrapper = ir.get_node(node_id)
+        viz = wrapper.config.get("viz") or {}
+        ancestors = viz.get("pipeline_groups", [])
         pipeline_group = self._build_lowered_pipeline_group(flow, node_id, node_map)
 
         input_bindings = {
@@ -746,7 +752,8 @@ class PipelineBuilder:
         ]
 
         cloned_nodes = [
-            self._clone_lowered_node(node, node_map, pipeline_group) for node in nested_ir.nodes
+            self._clone_lowered_node(node, node_map, pipeline_group, ancestors)
+            for node in nested_ir.nodes
         ]
         cloned_edges = [self._clone_lowered_edge(edge, node_map) for edge in nested_ir.edges]
         rewired_edges = []
@@ -821,8 +828,12 @@ class PipelineBuilder:
 
         ir.nodes = kept_nodes + cloned_nodes
         ir.edges = kept_edges + cloned_edges + rewired_edges
-        self._refresh_lowered_ir(ir)
-        return ir
+        # Rewire one authored boundary before descending. Its ports can belong
+        # to another wrapper whose public names need a second translation.
+        for local_id, lowered_id in node_map.items():
+            child = nested_ctx.get_handle_for_node(local_id).flow
+            if self._is_composite_flow_wrapper(child):
+                self._inline_composite_flow_node(ir, lowered_id, child, used_ids)
 
     @staticmethod
     def _build_lowered_pipeline_group(
@@ -875,11 +886,10 @@ class PipelineBuilder:
 
     def _make_lowered_node_map(
         self,
-        ir: IR,
         wrapper_node_id: str,
         nested_nodes: List[IRNode],
+        used_ids: Set[str],
     ) -> Dict[str, str]:
-        used_ids = {node.id for node in ir.nodes if node.id != wrapper_node_id}
         node_map: Dict[str, str] = {}
         for nested_node in nested_nodes:
             base = f"{wrapper_node_id}__{nested_node.id}"
@@ -896,23 +906,25 @@ class PipelineBuilder:
         self,
         node: IRNode,
         node_map: Dict[str, str],
-        pipeline_group: Optional[Dict[str, Any]] = None,
+        pipeline_group: Optional[Dict[str, Any]],
+        ancestors: List[Dict[str, Any]],
     ) -> IRNode:
         config = deepcopy(node.config)
         if pipeline_group is not None:
             viz = config.get("viz")
             if not isinstance(viz, dict):
                 viz = {}
-            existing_groups = viz.get("pipeline_groups")
-            pipeline_groups = list(existing_groups) if isinstance(existing_groups, list) else []
-            pipeline_groups = [
+            lowered_id = node_map[node.id]
+            viz["pipeline_groups"] = [
+                {**deepcopy(group), "lowered_node_id": lowered_id}
+                for group in ancestors
+            ] + [
                 {
                     **deepcopy(pipeline_group),
                     "local_node_id": node.id,
-                    "lowered_node_id": node_map[node.id],
+                    "lowered_node_id": lowered_id,
                 }
-            ] + pipeline_groups
-            viz["pipeline_groups"] = pipeline_groups
+            ]
             config["viz"] = viz
 
         return IRNode(
