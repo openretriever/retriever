@@ -5,30 +5,13 @@ under "Changed" or "Breaking changes".
 
 ## [Unreleased]
 
-### Changed
-
-- Narrowed top-level `retriever.__all__` to core authoring and stream primitives
-  (`Flow`, `Pipeline`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`,
-  `Prev`, `Hold`, `Window`, `Events`, `RecordConfig`, `VizConfig`, `io`,
-  `compose`, `select`, `TemporalFlow`, `PipelineBuilder`, `Stream`, `Behavior`,
-  `EventStream`, `stream`, `behavior`, `event_stream`).
-- Added lazy submodule namespace loading on `retriever` (`hub`, `registry`,
-  `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
-  `__dir__`.
-
-### Deprecated
-
-- Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
-  `default_pipeline`, `reset_default_pipeline`, `clear_default_pipeline`, `run`,
-  `step`, `reset`, `view` -> `retriever.flow.pipeline`), config helpers (`init`,
-  `set_global_config` -> `retriever.config`), and registry helpers
-  (`register_flow`, `get_flow`, `register_pipeline`, `get_pipeline`,
-  `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
-  `DeprecationWarning` shims.
-
 ## [0.2.0] — Unreleased
 
 ### Added
+- `Pipeline.as_flow(input_ports=..., output_ports=...)` exposes a pipeline as
+  one typed `Flow` whose ports are `node_id.port` selectors; inner flows keep
+  their own clocks. `StepResult.children` holds the inner step result of each
+  composite node that ran. Binding one inner input twice raises `ValueError` (#71).
 
 - Add `step_program(..., strict_inputs=True)` to check each tick's sample shapes
   and exact representation for leaves with a known boolean, integer, or
@@ -128,6 +111,20 @@ under "Changed" or "Breaking changes".
 
 ### Changed
 
+- Narrowed top-level `retriever.__all__` to core authoring and stream primitives
+  (`Flow`, `Pipeline`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`,
+  `Prev`, `Hold`, `Window`, `Events`, `RecordConfig`, `VizConfig`, `io`,
+  `compose`, `select`, `TemporalFlow`, `PipelineBuilder`, `Stream`, `Behavior`,
+  `EventStream`, `stream`, `behavior`, `event_stream`).
+- Added lazy submodule namespace loading on `retriever` (`hub`, `registry`,
+  `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
+  `__dir__`.
+- CI uses `actions/setup-python` 7 (#55).
+- The concepts and lineage docs relate the design to the Big World Hypothesis
+  (Javed and Sutton, 2024) (#72).
+- Root tests are organized into subsystem folders. The docs state that
+  module-level `connect` uses the active `with Pipeline():` block, while `run`,
+  `step` and `reset` always use the thread-local default pipeline (#73).
 - Stream graph equality now compares operation parameter types and contents. Different container types (such as `dict` and `OrderedDict`) or different `OrderedDict` entry orders make graphs unequal.
 
 - `RecordConfig.format` now chooses the primary artifact's format. Paths ending in `.recorded-run` always select the Arrow recorded-run format.
@@ -158,6 +155,16 @@ under "Changed" or "Breaking changes".
   has branches with different shapes or no lossless common dtype, preventing
   broadcasting or rounding. For example, step
   `select(choose, constant(7), constant([1, 2]))` with `choose=[True, False]`.
+
+### Deprecated
+
+- Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
+  `default_pipeline`, `reset_default_pipeline`, `clear_default_pipeline`, `run`,
+  `step`, `reset`, `view` -> `retriever.flow.pipeline`), config helpers (`init`,
+  `set_global_config` -> `retriever.config`), and registry helpers
+  (`register_flow`, `get_flow`, `register_pipeline`, `get_pipeline`,
+  `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
+  `DeprecationWarning` shims.
 
 ### Breaking changes
 
@@ -191,6 +198,17 @@ under "Changed" or "Breaking changes".
 
 ### Fixed
 
+- Presence checks in vectorized `step_batch` read only the known mask, even
+  when lax inputs change dtype between rows. A `prev` whose scalar initial value
+  cannot share its source's dtype uses the per-row path instead of breaking
+  single steps (#67).
+- `SimFlow` copies each sample's columns into a plain dict, so its outputs can
+  be pickled, deep-copied and recorded. The runtime tracer keeps checking for
+  an OpenTelemetry provider installed after the first step (#68).
+- Vectorized NumPy `step_batch` matches the per-row path: a masked row's
+  division check no longer drops valid results in other rows, scalar samples
+  keep Python-number arithmetic and the stream dtype on all-missing batches,
+  and stateful slots stay in their row across sample-shape changes (#70).
 - Live `StepFlow` ticks can continue while any memory schedule still has work.
 - Scalar `Behavior.select` samples only the chosen branch. Torch single steps
   preserve the chosen value's shape and dtype, including a scalar mask for a
