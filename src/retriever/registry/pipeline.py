@@ -14,7 +14,7 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, make_dataclass, replace
-from typing import Any, Callable, Dict, Optional, Union, Iterable, Tuple, Literal, Type
+from typing import Any, Callable, Dict, Optional, Union, Iterable, Sequence, Tuple, Literal, Type
 
 from retriever.flow.builder import PipelineBuilder
 from retriever.ir import IR
@@ -387,10 +387,12 @@ def _select_surface_ports(
     ir: IR, selectors: PortSelectors, *, direction: Literal["input", "output"]
 ) -> Tuple[PipelineSurfacePort, ...]:
     if not isinstance(selectors, Mapping):
-        return _assign_external_names(tuple(
+        named = _assign_external_names(tuple(
             _resolve_surface_selector(ir, selector, direction=direction)
             for selector in selectors
         ))
+        _check_one_name_per_input(named, direction)
+        return named
 
     named = []
     for name, selector in selectors.items():
@@ -403,9 +405,16 @@ def _select_surface_ports(
             raise ValueError(f"Invalid external pipeline port name {name!r}")
         port = _resolve_surface_selector(ir, selector, direction=direction)
         named.append(replace(port, external_name=name))
-    if direction == "input" and len({(p.node_id, p.port) for p in named}) != len(named):
-        raise ValueError("Each pipeline input port can have only one external name")
+    _check_one_name_per_input(named, direction)
     return tuple(named)
+
+
+def _check_one_name_per_input(
+    ports: Sequence[PipelineSurfacePort], direction: Literal["input", "output"]
+) -> None:
+    # Two external inputs bound to one inner port would overwrite each other.
+    if direction == "input" and len({(p.node_id, p.port) for p in ports}) != len(ports):
+        raise ValueError("Each pipeline input port can have only one external name")
 
 
 def _resolve_surface_selector(

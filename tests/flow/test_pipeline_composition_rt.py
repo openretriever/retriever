@@ -222,6 +222,7 @@ def test_registered_surfaces_use_authored_composite_ports():
         ({"_internal": "bind.rgb"}, "Invalid external pipeline port name"),
         ({"frame": "bind.unknown"}, "did not match"),
         ({"frame": "bind.rgb", "other": "bind.rgb"}, "only one external name"),
+        (("bind.rgb", "bind.rgb"), "only one external name"),
     ],
 )
 def test_as_flow_rejects_invalid_input_bindings(selectors, error):
