@@ -18,6 +18,7 @@ T = TypeVar('T')
 # ============================================================
 
 _PLUGINS_LOADED = False
+_DISCOVERY_FAILURE_WARNED = False
 
 
 def _iter_entry_points(group: str) -> Iterable[Any]:
@@ -39,15 +40,32 @@ def load_plugins(*, force: bool = False, group: str = "retriever.plugins") -> in
       - Each entry point must resolve to a callable with signature `() -> None`
         that performs registration (e.g., calls `register_pipeline(...)`).
 
+    Loading is best-effort: a plugin that fails to load or register, or a
+    failure to list the entry points, logs a warning and is skipped. A failed
+    listing warns once until a listing succeeds or ``force=True`` is passed,
+    and the next call tries again.
+
     Returns:
         Number of successfully invoked plugin callables.
     """
-    global _PLUGINS_LOADED
+    global _PLUGINS_LOADED, _DISCOVERY_FAILURE_WARNED
     if _PLUGINS_LOADED and not force:
         return 0
 
+    try:
+        entry_points = list(_iter_entry_points(group))
+    except Exception:
+        if force or not _DISCOVERY_FAILURE_WARNED:
+            logger.warning(
+                "Failed to list retriever plugins; continuing with the local registries only.",
+                exc_info=True,
+            )
+            _DISCOVERY_FAILURE_WARNED = True
+        return 0
+    _DISCOVERY_FAILURE_WARNED = False
+
     invoked = 0
-    for ep in _iter_entry_points(group):
+    for ep in entry_points:
         try:
             plugin = ep.load()
         except Exception as e:
