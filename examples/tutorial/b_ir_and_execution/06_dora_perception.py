@@ -44,7 +44,7 @@ def build_perception_pipeline(*, show_window: bool, camera_index: int, use_real_
         camera_height=480,
         camera_index=camera_index,
     )
-    graph = pipe.get_graph()
+    graph = pipe.graph()
     print(f"✓ Graph created: {graph.get_node_count()} nodes, {graph.get_edge_count()} edges\n")
     return pipe
 

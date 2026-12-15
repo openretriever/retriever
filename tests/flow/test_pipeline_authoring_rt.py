@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from retriever.flow import Flow, Pipeline, Rate, Latest, io
+from retriever.flow.pipeline import connect, default_pipeline
 
 
 @io
@@ -117,9 +118,9 @@ def test_retriever_connect_uses_default_pipeline_by_default():
     src = Source() @ Rate(hz=10)
     add = AddOne() @ Rate(hz=10)
 
-    retriever.connect(src, add)
+    connect(src, add)
 
-    pipe = retriever.default_pipeline()
+    pipe = default_pipeline()
     assert src.pipeline is pipe
     assert add.pipeline is pipe
 
@@ -135,7 +136,7 @@ def test_flow_and_top_level_default_pipeline_share_one_context():
 
     reset_default_pipeline()
 
-    top = retriever.default_pipeline()
+    top = default_pipeline()
     flow = flow_default_pipeline()
 
     assert top is flow
@@ -147,13 +148,13 @@ def test_retriever_connect_respects_active_pipeline_context():
 
     reset_default_pipeline()
     retriever.config.init(default_sync=Latest())
-    default = retriever.default_pipeline()
+    default = default_pipeline()
 
     pipe = Pipeline("demo")
     with pipe:
         src = Source() @ Rate(hz=10)
         add = AddOne() @ Rate(hz=10)
-        retriever.connect(src, add)
+        connect(src, add)
 
     assert src.pipeline is pipe
     assert add.pipeline is pipe
@@ -195,4 +196,4 @@ def test_retriever_connect_requires_sync_or_global_default():
     add = AddOne() @ Rate(hz=10)
 
     with pytest.raises(FlowError, match="sync= is required"):
-        retriever.connect(src, add)
+        connect(src, add)

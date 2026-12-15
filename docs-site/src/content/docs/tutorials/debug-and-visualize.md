@@ -109,7 +109,7 @@ retriever run perception-stepper
 
 ### Checkpoint the step loop
 
-Retriever does not need a separate CLI debugger for this path. The graph is a Python object, so checkpointing is ordinary Python around `Pipeline.step(...)` or the top-level `retriever.step(...)` helper on the active pipeline:
+Retriever does not need a separate CLI debugger for this path. The graph is a Python object, so checkpointing is ordinary Python around `pipe.step(...)` on a named `Pipeline`, or `retriever.flow.pipeline.step(...)` on the thread-local default pipeline:
 
 ```python
 import json
