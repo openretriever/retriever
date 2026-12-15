@@ -60,6 +60,8 @@ in-process stepper and recording/replay — while the distributed backends
 trade strict synchrony for throughput with *declared* lag policies instead
 of silent queue growth.
 
+As Khurram Javed and Richard S. Sutton observe in *The Big World Hypothesis* [11], real-world environments are orders of magnitude larger and faster-evolving than any bounded agent. A robot cannot pause the world or maintain a complete synchronous global model. Multi-rate flow execution and native-time freshness tracking (`Clock` and `sync=`) provide the principled mechanism for a resource-bounded agent to allocate computation across timescales and remain reactive in an open-ended world.
+
 ## What is deliberately different
 
 - **Versus ReactiveX / Rx [7]:** Rx composes operator chains over untyped
@@ -92,6 +94,7 @@ of silent queue growth.
 9. PyTorch `nn.Module` documentation.
    <https://pytorch.org/docs/stable/generated/torch.nn.Module.html>
 10. ROS 2 design documentation. <https://design.ros2.org/>
+11. K. Javed and R. S. Sutton. *The Big World Hypothesis and Its Ramifications for Artificial Intelligence.* 2024. <https://oaklab.ai/posts/the-big-world-hypothesis>
 
 Further reading: Z. Wan and P. Hudak, *Functional Reactive Programming from
 First Principles* (PLDI 2000), for the semantics of sampling; E. Czaplicki
