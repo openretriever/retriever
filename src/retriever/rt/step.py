@@ -64,28 +64,37 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _DEFAULT_LATEST = Latest()
+_trace_api = None
 _tracer = None
 
 
 def _runtime_tracer():
-    """Resolve the optional tracer once, on the first transform."""
-    global _tracer
-    if _tracer is None:
+    """Return the OpenTelemetry tracer once a tracer provider is configured, else None.
+
+    The import is attempted once. Before an application installs a provider, OpenTelemetry
+    reports its proxy provider; the check repeats on later transforms, so a provider set
+    after the first step still receives spans.
+    """
+    global _trace_api, _tracer
+    if _tracer is not None:
+        return _tracer
+    if _trace_api is None:
         try:
             from opentelemetry import trace  # type: ignore
 
-            get_provider = getattr(trace, "get_tracer_provider", None)
-            noop_types = tuple(
-                t for t in (getattr(trace, "ProxyTracerProvider", None), getattr(trace, "NoOpTracerProvider", None))
-                if t is not None
-            )
-            if get_provider is not None and noop_types and isinstance(get_provider(), noop_types):
-                _tracer = False
-            else:
-                _tracer = trace.get_tracer("retriever.runtime")
+            _trace_api = trace
         except Exception:
-            _tracer = False
-    return _tracer if _tracer is not False else None
+            _trace_api = False
+    if _trace_api is False:
+        return None
+    try:
+        proxy = getattr(_trace_api, "ProxyTracerProvider", None)
+        if proxy is not None and isinstance(_trace_api.get_tracer_provider(), proxy):
+            return None
+        _tracer = _trace_api.get_tracer("retriever.runtime")
+    except Exception:
+        return None
+    return _tracer
 
 
 # =============================================================================
