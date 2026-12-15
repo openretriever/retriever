@@ -214,7 +214,10 @@ def test_numpy_batch_preserves_float32_with_weak_scalar_constants():
     program = step_program(x * 2.0 + 1.0, inputs={"x": x}, schedule="tick")
     assert program._numpy_batch_ok
     _, out = program.step_batch(None, 0.0, {"x": np.array([1.5, 2.5], dtype=np.float32)}, row_ids=[0, 1])
-    assert out.data.dtype == np.float32
+    reference = step_program(x * 2.0 + 1.0, inputs={"x": x}, schedule="tick")
+    reference._numpy_batch_ok = False
+    _, expected = reference.step_batch(None, 0.0, {"x": np.array([1.5, 2.5], dtype=np.float32)}, row_ids=[0, 1])
+    assert out.data.dtype == expected.data.dtype
     np.testing.assert_allclose(out.data, [4.0, 6.0])
 
 
@@ -301,3 +304,135 @@ def test_numpy_batch_scalar_bool_sum_returns_int64():
     _, out = program.step_batch(None, 0.0, {"b": [True, False]}, row_ids=[0, 1])
     assert out.data.dtype == np.int64
     np.testing.assert_array_equal(out.data, [1, 0])
+
+
+def _fast_and_reference(make, inputs, *, strict=False):
+    fast = step_program(make(), inputs=inputs, schedule="tick", strict_inputs=strict)
+    reference = step_program(make(), inputs=inputs, schedule="tick", strict_inputs=strict)
+    reference._numpy_batch_ok = False
+    assert fast._numpy_batch_ok
+    return fast, reference
+
+
+def _lane_crossing_reset(program):
+    f_rows = {"f": [[True, True], [True, True]], "r": [False, False]}
+    state, _ = program.step_batch(None, 0.0, f_rows, row_ids=["a", "b"])
+    return program.step_batch(state, 1.0, {"f": [False, False], "r": [True, False]}, row_ids=["a", "b"])
+
+
+def test_numpy_batch_reset_stays_in_its_row_when_a_sample_shape_changes():
+    f = Behavior.sampled([0.0], [False])
+    r = Behavior.sampled([0.0], [False])
+    program = step_program(f.latch(reset=r.on(f)), inputs={"f": f, "r": r}, schedule="tick")
+    assert program._numpy_batch_ok
+    _, out = _lane_crossing_reset(program)
+    np.testing.assert_array_equal(out.data, [[False, False], [True, True]])
+    np.testing.assert_array_equal(out.known, [[True, True], [True, True]])
+
+
+def test_strict_numpy_batch_rejects_a_sample_shape_change():
+    from retriever.rt.step import StepInputTypeError
+
+    f = Behavior.sampled([0.0], [False])
+    r = Behavior.sampled([0.0], [False])
+    program = step_program(f.latch(reset=r.on(f)), inputs={"f": f, "r": r}, schedule="tick", strict_inputs=True)
+    assert program._numpy_batch_ok
+    with pytest.raises(StepInputTypeError, match="expected batch shape"):
+        _lane_crossing_reset(program)
+
+
+@pytest.mark.parametrize("make_expr", [
+    lambda f, r: f.latch(reset=r.on(f)),
+    lambda f, r: f.accumulated_when(reset=r.on(f)),
+    lambda f, r: f.held_time(),
+    lambda f, r: Behavior.hold(False, r.on(f)),
+    lambda f, r: f.last_when(r.on(f)),
+    lambda f, r: f.running_max(),
+], ids=["latch", "accumulated_when", "held_time", "hold", "last_when", "running_max"])
+def test_numpy_batch_stateful_ops_match_reference_across_sample_shape_changes(make_expr):
+    f = Behavior.sampled([0.0], [False])
+    r = Behavior.sampled([0.0], [False])
+    fast, reference = _fast_and_reference(lambda: make_expr(f, r), {"f": f, "r": r})
+    ticks = [
+        (0.0, {"f": [[True, True], [True, True]], "r": [False, False]}),
+        (1.0, {"f": [False, False], "r": [True, False]}),
+        (2.0, {"f": [[False, True], [True, False]], "r": [False, False]}),
+    ]
+    st_f = st_r = None
+    for t, cols in ticks:
+        st_f, out_f = fast.step_batch(st_f, t, cols, row_ids=["a", "b"])
+        st_r, out_r = reference.step_batch(st_r, t, cols, row_ids=["a", "b"])
+        np.testing.assert_array_equal(out_f.known, out_r.known)
+        np.testing.assert_array_equal(out_f.data[out_f.known], out_r.data[out_r.known])
+
+
+@pytest.mark.parametrize("make, value, expected", [
+    (lambda x: x + 1.0, 16777216.0, 16777217.0),
+    (lambda x: x > 0.1, 0.1, True),
+], ids=["float32-add", "float32-compare"])
+def test_numpy_batch_promotes_declared_float32_like_the_reference(make, value, expected):
+    x = Behavior.sampled([0.0], np.zeros((1,), dtype=np.float32))
+    fast, reference = _fast_and_reference(lambda: make(x), {"x": x}, strict=True)
+    column = {"x": np.array([value, value], dtype=np.float32)}
+    _, out = fast.step_batch(None, 0.0, column, row_ids=[0, 1])
+    _, ref = reference.step_batch(None, 0.0, column, row_ids=[0, 1])
+    np.testing.assert_array_equal(out.data, [expected, expected])
+    np.testing.assert_array_equal(out.data, ref.data)
+    assert out.data.dtype == ref.data.dtype
+    assert fast.step(fast.init(), 0.0, {"x": np.float32(value)})[1] == expected
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.int8, np.uint8, np.int32])
+@pytest.mark.parametrize("op", ["add", "neg"])
+def test_numpy_batch_raises_on_scalar_int_overflow_like_the_reference(dtype, op):
+    x = Behavior.sampled([0.0], np.zeros((1,), dtype=dtype))
+    make = (lambda: x + 1) if op == "add" else (lambda: -x)
+    fast, reference = _fast_and_reference(make, {"x": x}, strict=True)
+    info = np.iinfo(dtype)
+    edge = info.max if op == "add" else info.min
+    column = {"x": np.array([0, edge], dtype=dtype)}
+    outcomes = []
+    for program in (fast, reference):
+        try:
+            _, out = program.step_batch(None, 0.0, column, row_ids=[0, 1])
+            outcomes.append(("ok", out.data.tolist(), str(out.data.dtype)))
+        except OverflowError as exc:
+            outcomes.append(("OverflowError", str(exc)))
+    assert outcomes[0] == outcomes[1]
+
+
+def test_numpy_batch_bool_arithmetic_counts_like_python():
+    b = Behavior.sampled([0.0], [False])
+    fast, reference = _fast_and_reference(lambda: b + b, {"b": b}, strict=True)
+    column = {"b": np.array([True, False])}
+    _, out = fast.step_batch(None, 0.0, column, row_ids=[0, 1])
+    _, ref = reference.step_batch(None, 0.0, column, row_ids=[0, 1])
+    np.testing.assert_array_equal(out.data, ref.data)
+    assert out.data.dtype == ref.data.dtype
+
+
+@pytest.mark.parametrize("mask", [[False, True], [True, False]], ids=["missing-second", "missing-first"])
+def test_numpy_batch_scalar_division_stays_valid_beside_a_missing_row(mask):
+    a = Behavior.sampled([0.0], [1.0])
+    b = Behavior.sampled([0.0], [1.0])
+    program = step_program(a / b, inputs={"a": a, "b": b}, schedule="tick")
+    assert program._numpy_batch_ok
+    column = {"a": np.ma.array([1e100, 1e100], mask=mask), "b": [1e-208, 1e-208]}
+    _, out = program.step_batch(None, 0.0, column, row_ids=[0, 1])
+    present = [not m for m in mask]
+    np.testing.assert_array_equal(out.known, present)
+    assert out.data[present.index(True)] == pytest.approx(1e308)
+
+
+def test_numpy_batch_vector_division_isolates_masked_rows():
+    a = Behavior.sampled([0.0], [[1.0, 1.0]])
+    b = Behavior.sampled([0.0], [[1.0, 1.0]])
+    fast, reference = _fast_and_reference(lambda: a / b, {"a": a, "b": b})
+    column = {
+        "a": np.ma.array([[1e100, 1e100], [1e100, 1e100]], mask=[[False, False], [False, True]]),
+        "b": np.array([[1e-208, 1e-208], [1e-208, 1e-208]]),
+    }
+    _, out = fast.step_batch(None, 0.0, column, row_ids=[0, 1])
+    _, ref = reference.step_batch(None, 0.0, column, row_ids=[0, 1])
+    np.testing.assert_array_equal(out.known, ref.known)
+    np.testing.assert_allclose(out.data[out.known], ref.data[ref.known])
