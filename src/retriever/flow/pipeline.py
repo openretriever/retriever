@@ -1111,7 +1111,7 @@ def connect(
     Connect two flows in the active context (or default pipeline).
 
     1. If a PipelineBuilder is active (via `with Pipeline():` or `with PipelineBuilder():`), use it.
-    2. Otherwise, use `retriever.default_pipeline()`.
+    2. Otherwise, use `default_pipeline()`.
     """
     # Check for active context
     ctx = PipelineBuilder.active()
@@ -1191,7 +1191,7 @@ def run(
     Run the thread-local default pipeline.
 
     Equivalent to:
-        retriever.default_pipeline().run(...)
+        default_pipeline().run(...)
 
     This is a convenience surface for notebooks and small experiments. Shared
     scripts should usually keep an explicit `Pipeline` object and call
@@ -1216,7 +1216,7 @@ def step(*, now: Optional[float] = None, dt: Optional[float] = None):
     Execute one discrete debugging step on the default pipeline.
 
     Equivalent to:
-        retriever.default_pipeline().step(...)
+        default_pipeline().step(...)
     """
     return default_pipeline().step(now=now, dt=dt)
 
@@ -1226,7 +1226,7 @@ def reset() -> None:
     Reset execution state of the default pipeline (buffers, flows).
 
     Equivalent to:
-        retriever.default_pipeline().reset()
+        default_pipeline().reset()
     """
     return default_pipeline().reset()
 

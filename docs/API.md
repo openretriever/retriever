@@ -66,13 +66,15 @@ from retriever.flow.pipeline import (
 This is a notebook/REPL convenience layer, not the primary shared-example surface.
 Use it when you want a temporary thread-local graph without naming a `Pipeline`.
 
-- `connect(src, dst, map=None, sync=None)`: connects two `TemporalFlow`s on the thread-local default pipeline
+- `connect(src, dst, map=None, sync=None)`: connects two `TemporalFlow`s in the active `with Pipeline():` block, or on the thread-local default pipeline when no block is active
 - `default_pipeline()`: returns the current thread-local pipeline, creating one lazily if needed
 - `clear_default_pipeline()`: drops the current thread-local handle
 - `reset_default_pipeline()`: eagerly creates a fresh empty default pipeline
 - `run(...)`: runs the thread-local default pipeline
 - `step(dt=0.1)`: manually steps the default pipeline in-process
 - `reset()`: resets the default pipeline state
+
+Only `connect` uses an active `with Pipeline():` block. `run`, `step` and `reset` always act on the thread-local default pipeline, even inside such a block; call `pipe.run(...)`, `pipe.step(...)` or `pipe.reset_stepper()` on a named pipeline instead.
 
 For scripts and shared examples, prefer explicit `Pipeline(...)` plus `pipe.run(...)`,
 `pipe.step(...)`, and `pipe.reset_stepper()`.

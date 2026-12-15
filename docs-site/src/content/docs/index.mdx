@@ -93,7 +93,7 @@ The full positioning matrix lives on [Why Retriever](/concepts/why-retriever/). 
 | Hub ref inspection | `retriever hub parse openretriever/hello-world:HelloFlow` then `retriever hub inspect openretriever/hello-world --json` |
 | Applied robot examples | GoldenRetriever first proof, then the example catalog |
 
-For checkpointable debugging, use the Python stepping API: `Pipeline.step(...)` or `retriever.flow.pipeline.step(...)` on the active pipeline. Saved IR/HTML is for inspection and reproducibility. Python remains the executable graph source.
+For checkpointable debugging, use the Python stepping API: `pipe.step(...)` on a named `Pipeline`, or `retriever.flow.pipeline.step(...)` on the thread-local default pipeline. Saved IR/HTML is for inspection and reproducibility. Python remains the executable graph source.
 
 ## The Four Objects
 
