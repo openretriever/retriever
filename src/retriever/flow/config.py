@@ -6,6 +6,7 @@ FlowConfig encapsulates execution metadata for a flow.
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional, List, Dict, Any, Tuple, Literal, Union
+from enum import Enum
 
 from retriever.error import FlowError, ErrCode
 
@@ -125,6 +126,16 @@ class FlowRateConfig:
                 ErrCode.FLOW_CLOCK_INVALID,
                 "enforce_range=True requires rate_range to be set",
             )
+
+
+class ResourceType(Enum):
+    """Standard resource types"""
+    CPU = "cpu"
+    GPU = "gpu"
+    MEMORY = "memory"
+    GPU_MEMORY = "gpu_memory"
+    DISK = "disk"
+    NETWORK = "network"
 
 
 @dataclass
