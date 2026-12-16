@@ -24,7 +24,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    Dict,
     Generic,
     Iterable,
     List,
@@ -2773,68 +2772,7 @@ def _stream_from(
     return Behavior.constant(value)
 
 
-class EventManager:
-    """Manages event streams and their coordination.
-
-    Handles event-driven behaviors like obstacle detection triggering replanning.
-    This is a high-level pattern for registering handlers on named event streams.
-
-    Note: For actual multi-rate execution, use the Clock system (Rate, Trigger, Hybrid)
-    with the runtime's Scheduler. This class is for application-level event routing.
-    """
-
-    def __init__(self):
-        self.event_streams: Dict[str, EventStream] = {}
-        self.event_handlers: Dict[str, List[Callable[[Any, float], None]]] = {}
-
-    def register_event_stream(self, name: str, stream: EventStream):
-        """Register an event stream."""
-        self.event_streams[name] = stream
-        if name not in self.event_handlers:
-            self.event_handlers[name] = []
-
-    def add_event_handler(self, event_name: str, handler: Callable[[Any, float], None]):
-        """Add handler for specific event type."""
-        if event_name not in self.event_handlers:
-            self.event_handlers[event_name] = []
-        self.event_handlers[event_name].append(handler)
-
-    def process_events(self, current_time: float, window: float = 0.1):
-        """Process recent events and call handlers."""
-        for event_name, stream in self.event_streams.items():
-            recent_events = stream.within(duration=window, now=current_time)
-            handlers = self.event_handlers.get(event_name, [])
-
-            for ts, event_value in recent_events:
-                for handler in handlers:
-                    try:
-                        handler(event_value, ts)
-                    except Exception:
-                        logger.exception(f"Error in event handler for '{event_name}'")
-
-    def create_merged_event_stream(self, *event_names: str) -> EventStream[Tuple[str, Any]]:
-        """Create event stream that merges multiple named event streams."""
-        def merged_stream_fn() -> TimedBuffer[Tuple[str, Any]]:
-            all_events: TimedBuffer[Tuple[str, Any]] = TimedBuffer([])
-            for name in event_names:
-                if name in self.event_streams:
-                    stream_events = self.event_streams[name].events()
-                    tagged_events = [(t, (name, v)) for t, v in stream_events]
-                    all_events.extend(tagged_events)
-
-            return TimedBuffer(sorted(all_events, key=lambda x: x[0]))
-
-        return EventStream(merged_stream_fn)
-
-
 def behavior_from_events(stream: EventStream[T], adapter: "Adapter[T]") -> Behavior[T]:
     """Create a behavior by sampling an event stream with an adapter."""
     return Behavior(lambda t: stream.sample(adapter, now=t))
-
-
-def events_from_iter(events: Iterable[Tuple[float, T]]) -> EventStream[T]:
-    """Convenience: wrap a static iterable as an EventStream."""
-    buf = list(events)
-    buf.sort(key=lambda x: x[0])
-    return EventStream(lambda: TimedBuffer(buf))
 

@@ -58,26 +58,6 @@ def _ensure_mcap():
 # =============================================================================
 
 
-def _serialize_value(value: Any) -> bytes:
-    """Serialize a Python value to bytes for MCAP storage."""
-    if isinstance(value, np.ndarray):
-        # Use numpy's native format for arrays
-        import io
-
-        buf = io.BytesIO()
-        np.save(buf, value, allow_pickle=False)
-        return buf.getvalue()
-    elif is_dataclass(value) and not isinstance(value, type):
-        # Serialize dataclass as JSON with special handling for numpy
-        return _serialize_dataclass(value)
-    elif isinstance(value, (dict, list, tuple, str, int, float, bool, type(None))):
-        return json.dumps(value).encode("utf-8")
-    raise TypeError(
-        f"Unsupported value for stable MCAP recording: {type(value)!r}. "
-        "Use @io dataclasses, numpy arrays, or JSON-like values."
-    )
-
-
 def _uses_lossless_codec(schema_name: str, message_encoding: str | None) -> bool:
     return schema_name == _LOSSLESS_SCHEMA and message_encoding == _LOSSLESS_MESSAGE_ENCODING
 
@@ -141,27 +121,6 @@ def _restore_numpy(obj: Any) -> Any:
     elif isinstance(obj, list):
         return [_restore_numpy(x) for x in obj]
     return obj
-
-
-def _serialize_dataclass(obj: Any) -> bytes:
-    """Serialize a dataclass, handling numpy arrays specially."""
-
-    def convert(v):
-        if isinstance(v, np.ndarray):
-            return {"__numpy__": True, "data": v.tolist(), "dtype": str(v.dtype)}
-        elif is_dataclass(v) and not isinstance(v, type):
-            return {k: convert(getattr(v, k)) for k in v.__dataclass_fields__}
-        elif isinstance(v, (list, tuple)):
-            return [convert(x) for x in v]
-        elif isinstance(v, dict):
-            return {k: convert(val) for k, val in v.items()}
-        return v
-
-    result = {"__class__": type(obj).__name__}
-    for field in obj.__dataclass_fields__:
-        result[field] = convert(getattr(obj, field))
-
-    return json.dumps(result).encode("utf-8")
 
 
 def _decode_lossless_payload(envelope: Any) -> Any:

@@ -128,13 +128,6 @@ def _set_time_sequence_compat(rr_module, timeline: str, sequence: int) -> None:
         rr_module.set_time_sequence(timeline, sequence)
 
 
-def _set_time_named_seconds_compat(rr_module, timeline: str, time_seconds: float) -> None:
-    if hasattr(rr_module, "set_time"):
-        rr_module.set_time(timeline, timestamp=time_seconds)
-    else:
-        rr_module.set_time_seconds(timeline, time_seconds)
-
-
 def _ensure_rerun_from_env(default_app_id: str = "retriever_worker"):
     """
     Lazily connect to Rerun using Retriever's runtime environment variables.

@@ -4,7 +4,7 @@ Tests for migrated legacy modules now owned by retriever core.
 These tests cover the legacy surfaces that were folded into retriever core:
 - retriever.types.symbolic.skills (SkillSignature, GroundedSkill)
 - retriever.types.symbolic (ObjectType, Predicate, Object, Variable, GroundAtom)
-- retriever.flow.coordination (EventManager, FRP utilities)
+- retriever.flow.coordination (FRP utilities)
 """
 
 import pytest
@@ -211,21 +211,6 @@ class TestFRPUtilities:
         
         assert len(events) == 1
         assert events[0] == (1.5, "test_value")
-
-    def test_event_manager_handler_registration(self):
-        """Test EventManager handler registration."""
-        from retriever.flow.types import EventManager
-        
-        manager = EventManager()
-        handled_events = []
-        
-        def handler(value, timestamp):
-            handled_events.append((value, timestamp))
-        
-        manager.add_event_handler("obstacle_detected", handler)
-        
-        assert "obstacle_detected" in manager.event_handlers
-        assert len(manager.event_handlers["obstacle_detected"]) == 1
 
 
 if __name__ == "__main__":
