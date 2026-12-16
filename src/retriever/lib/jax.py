@@ -8,11 +8,9 @@ from typing import Any, Type, Optional, Union, Dict
 try:
     import jax
     import flax.linen as nn
-    from flax.training import train_state
 except ImportError:
     jax = None
     nn = None
-    train_state = None
 
 from retriever.flow import Flow, io
 
