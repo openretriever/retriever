@@ -313,6 +313,10 @@ def test_row_recorder_saves_before_it_warns(tmp_path):
     assert writer.close() == RecordReceipt(path, 1, 0)
 
 
+class _OwnError(Exception):
+    """An error type that only the value's own library knows."""
+
+
 class _Raises:
     """An object whose own methods fail."""
 
@@ -328,7 +332,7 @@ class _Raises:
 
 @pytest.mark.parametrize("value", [
     10**5000,
-    *(_Raises(error) for error in (AttributeError, KeyError, OSError, ZeroDivisionError)),
+    *(_Raises(error) for error in (AssertionError, AttributeError, KeyError, OSError, ZeroDivisionError, _OwnError)),
 ], ids=lambda value: getattr(getattr(value, "error", None), "__name__", "int"))
 def test_row_recorder_saves_values_that_have_no_text(tmp_path, value):
     pytest.importorskip("pyarrow")
@@ -345,7 +349,7 @@ def test_row_recorder_saves_values_that_have_no_text(tmp_path, value):
     assert trace.rows["x"].tolist() == trace.events["item"].tolist() == [f"<{type(value).__name__}>"]
 
 
-@pytest.mark.parametrize("error", [AttributeError, KeyError, OSError])
+@pytest.mark.parametrize("error", [AssertionError, AttributeError, KeyError, OSError, _OwnError])
 def test_row_recorder_saves_arrays_that_numpy_cannot_read(tmp_path, error):
     pytest.importorskip("pyarrow")
     from retriever.storage import RowRecorder, open_arrow_trace
@@ -387,6 +391,51 @@ def test_row_recorder_saves_a_row_whose_keys_cannot_be_its_column_name(tmp_path,
 
 
 @pytest.mark.filterwarnings("error")
+class _NoCompare:
+    """A key like ``pandas.NA``: it hashes, but comparing it with another value has no truth value."""
+
+    def __hash__(self):
+        return 7
+
+    def __eq__(self, other):
+        raise TypeError("ambiguous")
+
+    def __repr__(self):
+        return "<NA>"
+
+
+def test_row_recorder_saves_a_row_with_a_key_that_cannot_be_compared(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0., _NoCompare(): 5, "b": {_NoCompare(): 6}})
+    with pytest.warns(RuntimeWarning, match="stored as column '<NA>'; keys .* stored as column 'b.<NA>'"):
+        writer.close()
+    rows = open_arrow_trace(path).rows
+    assert (rows["<NA>"].tolist(), rows["b.<NA>"].tolist()) == ([5], [6])
+
+
+@pytest.mark.parametrize("error", [MemoryError, KeyboardInterrupt])
+def test_row_recorder_can_retry_after_an_error_that_is_not_the_value(tmp_path, error):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    value = _NoNumpy([1., 2.], error)
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0., "u": [value]})
+    kept = writer._rows[0][0]["u"][0]
+    with pytest.raises(error):
+        writer.close()
+    assert not path.exists()
+    kept.error = RuntimeError
+    with pytest.warns(RuntimeWarning, match="'u' is stored as JSON text"):
+        writer.close()
+    assert open_arrow_trace(path).rows["u"].tolist() == [[[1., 2.]]]
+
+
 def test_row_recorder_window_forgets_the_names_of_expired_rows(tmp_path):
     pytest.importorskip("pyarrow")
     from retriever.storage import RowRecorder, Storage

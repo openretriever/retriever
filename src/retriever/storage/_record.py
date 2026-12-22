@@ -13,7 +13,6 @@ from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
 from retriever._internal.optional import arrow_module, np_module
-from retriever._internal.sample_values import CONVERT_ERRORS
 from retriever.config import _validate_recorded_run_target
 from retriever.storage._arrow import ENCODING_JSON, make_metadata, write_table
 from retriever.storage._core import ROWS_FILE, Storage
@@ -45,7 +44,9 @@ def _repr(value: Any) -> str:
     """``repr`` text, or the type name when ``repr`` fails."""
     try:
         return repr(value)
-    except CONVERT_ERRORS:  # for example an int above the digit limit
+    except MemoryError:
+        raise
+    except Exception:  # for example an int above the digit limit
         return f"<{type(value).__name__}>"
 
 
@@ -68,7 +69,7 @@ def _flat_rows(rows: list[dict], time: str, notes: list[str]) -> Iterator[dict[s
                 name = ".".join(parts).encode("utf-8", "backslashreplace").decode()
                 while name in used:
                     name += "_"
-                if name != ".".join(parts) or parts != list(path):
+                if name != ".".join(parts) or not all(isinstance(key, str) for key in path):
                     notes.append(f"keys ({', '.join(map(_repr, path))}) are stored as column {name!r}")
                 names[path] = name
                 used.add(name)
@@ -90,23 +91,23 @@ def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
             plain = item.tolist()
             if type(plain) is not type(item):  # a np.longdouble gives itself
                 return plain
-        except CONVERT_ERRORS:
+        except MemoryError:
+            raise
+        except Exception:  # its own ``tolist`` can raise anything
             pass
         return text_of(item)
 
     def key_text(key: Any) -> str:
         try:
             return json.dumps({key: 0})[1:-4]
-        except CONVERT_ERRORS:  # for example a tuple
+        except (TypeError, ValueError):  # for example a tuple
             return json.dumps(text_of(key))
 
     def dump(value: Any) -> str:
         """JSON text of ``value``, split into its parts only where JSON refuses the whole."""
         try:
             return json.dumps(value, default=default)
-        except RecursionError:
-            raise
-        except CONVERT_ERRORS:  # a dict key, or an int above the digit limit
+        except (TypeError, ValueError):  # a dict key, or an int above the digit limit
             pass
         if isinstance(value, dict):
             return "{" + ", ".join([f"{key_text(key)}: {dump(item)}" for key, item in value.items()]) + "}"
@@ -118,7 +119,7 @@ def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
     for value in values:
         try:
             text = dump(value)
-        except CONVERT_ERRORS:  # nested too deep
+        except RecursionError:  # nested too deep
             text = json.dumps(text_of(value))
         texts.append(None if value is None else text)
     pa = arrow_module()
@@ -133,7 +134,9 @@ def _json_fallback(table: Storage, notes: list[str]) -> Any:
         try:
             part = table.select(name).to_arrow()
             field, column = part.schema.field(name), part.column(name)
-        except CONVERT_ERRORS:
+        except MemoryError:
+            raise
+        except Exception:
             column, metadata, has_repr = _json_column(table[name].tolist())
             field = pa.field(name, column.type, metadata=metadata)
             notes.append(f"column {name!r} is stored as JSON text" + (" with repr text" if has_repr else ""))
@@ -152,6 +155,8 @@ class RowRecorder:
     ``repr`` fails. The other parts keep their data. A dict key becomes text,
     so the keys ``1`` and ``"1"`` of one dict read back as one key.
     ``close()`` names these columns in a warning after it saves the recording.
+    It gives no warning for two losses: an empty mapping adds no column, and an
+    int above 2**53 in a number list is rounded when the column also has floats.
 
     Buffered rows and events are lost if the process crashes before ``close()``.
     Use ``keep_last_s`` to bound the time window retained in memory for long runs.
@@ -244,7 +249,9 @@ class RowRecorder:
             staging.mkdir()
             try:
                 arrow = table.to_arrow()
-            except CONVERT_ERRORS:
+            except MemoryError:
+                raise
+            except Exception:
                 arrow = _json_fallback(table, notes)
             write_table(staging / ROWS_FILE, arrow, self._compression)
             if items:
