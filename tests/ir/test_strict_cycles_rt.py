@@ -8,6 +8,7 @@ from retriever.flow import Flow, Latest, Pipeline, Prev, Rate, Trigger, io
 from retriever.flow.graph import PipelineEdge
 from retriever.ir.core import IR
 from retriever.registry.pipeline import build_pipeline_flow, register_pipeline
+from retriever.rt.stepper import replay_flow
 
 
 @io
@@ -24,6 +25,11 @@ class Inputs:
 class Add(Flow[Inputs, Value]):
     def step(self, inputs):
         return Value(value=(inputs.value or 0) + (inputs.extra or 0) + 1)
+
+
+class Both(Flow[Inputs, Inputs]):
+    def step(self, inputs):
+        return inputs
 
 
 class Source(Flow[None, Value]):
@@ -261,6 +267,95 @@ def test_cycle_hint_allows_for_a_trigger_input_fed_from_outside():
     assert "if unconnected trigger inputs are fed from outside the pipeline" in message
     assert "pipe.connect(a, b, sync=Prev())" in message
     assert "pipe.connect(b, a" not in message
+
+
+def test_cycle_hint_prefers_an_edge_that_wakes_no_node():
+    def loop(back, forward=None):
+        pipe = Pipeline(cycles="strict")
+        a = (Add() @ Rate(10)).named("A")
+        b = (Add() @ Trigger("value", "extra")).named("B")
+        c = (Add() @ Trigger("value")).named("C")
+        d = (replay_flow([(0, Value(42))], output_type=Value) @ Rate(10)).named("D")
+        pipe.connect(a, b, sync=forward or Latest())
+        pipe.connect(b, c, sync=Latest())
+        pipe.connect(c, a, sync=back)
+        pipe.connect(d, b, map={"value": "extra"}, sync=Latest())
+        return pipe
+
+    with pytest.raises(FlowError) as err:
+        loop(Latest()).validate()
+    assert "pipe.connect(c, a, sync=Prev())" in str(err.value)
+    # D also wakes B, but D has one item only, so A -> B must stay live.
+    assert "pipe.connect(a, b" not in str(err.value)
+    fixed = loop(Prev())
+    assert all(set(fixed.step(now=t).executed) == {"A", "B", "C", "D"} for t in range(1, 6))
+
+
+def test_cycle_hint_says_when_an_edge_is_safe_only_with_other_live_inputs():
+    pipe = Pipeline()
+    a, b = (Add() @ Trigger("value")).named("A"), (Add() @ Trigger("value", "extra")).named("B")
+    c = (Source() @ Rate(10)).named("C")
+    pipe.connect(a, b, sync=Latest())
+    pipe.connect(b, a, sync=Latest())
+    pipe.connect(c, b, map={"value": "extra"}, sync=Latest())
+    with pytest.warns(UserWarning) as seen:
+        pipe.validate()
+    message = str(seen[0].message)
+    assert "pipe.connect(a, b, sync=Prev())" in message
+    assert "while its other trigger inputs keep getting data" in message
+
+
+def test_cycle_hint_keeps_node_names_that_differ_only_in_case_apart():
+    pipe = Pipeline(cycles="strict")
+    upper = (Add() @ Rate(10)).named("A")
+    lower = (Add() @ Trigger("value")).named("a")
+    pipe.connect(upper, lower, sync=Latest())
+    pipe.connect(lower, upper, sync=Latest())
+    with pytest.raises(FlowError) as err:
+        pipe.validate()
+    assert "pipe.connect(pipe.get_handle_for_node('a'), pipe.get_handle_for_node('A'), sync=Prev())" in str(err.value)
+
+
+def test_cycle_hint_names_no_handle_for_a_node_inside_a_composite():
+    @register_pipeline("cycle_hint_composite", overwrite=True)
+    def inner_pipe():
+        with Pipeline("group") as inner:
+            (Relay() @ Trigger("value")).named("relay")
+        return inner
+
+    pipe = Pipeline(cycles="strict")
+    a = (Add() @ Rate(10)).named("A")
+    group = (build_pipeline_flow("cycle_hint_composite") @ Rate(10)).named("group_one")
+    pipe.connect(a, group, sync=Latest())
+    pipe.connect(group, a, sync=Latest())
+    with pytest.raises(FlowError) as err:
+        pipe.validate()
+    message = str(err.value)
+    assert "group_one__relay.value -> A.value: set sync=Prev() on the connect() call that makes this edge" in message
+    assert "pipe.connect(" not in message and "get_handle_for_node" not in message
+
+
+@pytest.mark.parametrize("composite", [False, True])
+def test_cycle_hint_maps_the_port_when_a_composite_is_elsewhere_in_the_pipeline(composite):
+    @register_pipeline("cycle_hint_elsewhere", overwrite=True)
+    def inner_pipe():
+        with Pipeline("group") as inner:
+            (Relay() @ Trigger("value")).named("relay")
+        return inner
+
+    pipe = Pipeline(cycles="strict")
+    a, b = (Both() @ Rate(10)).named("A"), (Both() @ Trigger("value")).named("B")
+    c = (Source() @ Rate(10)).named("C")
+    pipe.connect(a, b, map={"value": "value"}, sync=Latest())
+    pipe.connect(b, a, map={"value": "value"}, sync=Latest())
+    pipe.connect(c, a, map={"value": "value"}, sync=Latest())
+    if composite:
+        pipe.connect(c, (build_pipeline_flow("cycle_hint_elsewhere") @ Rate(10)).named("group_one"), sync=Latest())
+    with pytest.raises(FlowError) as err:
+        pipe.validate()
+    # Without map=, connect() would also join the "extra" ports.
+    assert "B.value -> A.value: pipe.connect(b, a, map={'value': 'value'}, sync=Prev())" in str(err.value)
+    assert "C.value -> A.value: pipe.connect(c, a, sync=Prev())" in str(err.value)
 
 
 def test_unmarked_cycle_still_builds_and_steps_as_before():

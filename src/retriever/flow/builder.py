@@ -291,7 +291,9 @@ class PipelineBuilder:
 
         ``triggers`` maps each node with no clock of its own to its trigger ports.
         """
+        from itertools import pairwise
         from keyword import iskeyword
+
         from retriever.flow.adapter import has_strict_prefix
 
         # Check this first: strict mode rejects such a loop with or without a Prev() edge.
@@ -306,7 +308,7 @@ class PipelineBuilder:
                                 "inside the loop, for example one with Rate. Strict mode requires this even if "
                                 "an edge uses sync=Prev() or a clock-driven node outside feeds the loop.")
 
-        def target(e):
+        def target(e: Any) -> Tuple[str, str]:
             return e.dst_node, IR.get_logical_port(e.dst_port)
 
         same_tick = [e for e in graph.edges if not has_strict_prefix(e.metadata.get("adapter", {}))]
@@ -314,18 +316,18 @@ class PipelineBuilder:
         wakes = [e for e in same_tick if target(e) in trigger_ports]
         unconnected = trigger_ports - set(map(target, graph.edges))
 
-        def with_shared_ports(edges):
+        def with_shared_ports(edges: Any) -> List[Any]:
             """Add the other edges into the same ports, since one port has one sync policy."""
             ports = set(map(target, edges))
             return [e for e in same_tick if target(e) in ports]
 
-        def keeps_running(delayed, external=False):
+        def keeps_running(delayed: Any, external: bool = False) -> bool:
             """Whether every consumer still gets a live trigger once ``delayed`` edges use Prev()."""
             delayed = set(delayed)
             running = graph.nodes.keys() - triggers.keys()
             if external:
                 running |= {n for n, _ in unconnected}
-            woken_by = {}
+            woken_by: Dict[str, Set[str]] = {}
             for e in wakes:
                 if e not in delayed:
                     woken_by.setdefault(e.src_node, set()).add(e.dst_node)
@@ -336,34 +338,43 @@ class PipelineBuilder:
                 new += woken
             return all(e.dst_node in running for e in wakes if e in delayed)
 
-        def handle_name(node):
+        lowered_names = [node.lower() for node in self._handles]
+        own = self.graph.nodes  # with every port, where a graph from lowered IR has the connected ports only
+
+        def handle_name(node: str) -> str:
             name = node.lower()
-            if name.isidentifier() and not iskeyword(name) and name != "pipe":
+            if name.isidentifier() and not iskeyword(name) and name != "pipe" and lowered_names.count(name) == 1:
                 return name
             return f"pipe.get_handle_for_node({node!r})"
 
-        def hint(e):
-            src, dst = e.src_node, e.dst_node
-            matching = graph.nodes[src].output_ports.keys() & graph.nodes[dst].input_ports.keys()
-            mapping = "" if e.src_port == e.dst_port and matching == {e.src_port} else (
-                f"map={{{e.src_port!r}: {e.dst_port!r}}}, "
+        def hint(e: Any) -> str:
+            src, (dst, dst_port) = e.src_node, target(e)
+            edge = f"{src}.{e.src_port} -> {dst}.{dst_port}: "
+            if src not in own or dst not in own:
+                return edge + "set sync=Prev() on the connect() call that makes this edge of a composite flow"
+            matching = own[src].output_ports.keys() & own[dst].input_ports.keys()
+            mapping = "" if e.src_port == dst_port and matching == {e.src_port} else (
+                f"map={{{e.src_port!r}: {dst_port!r}}}, "
             )
-            return (f"{src}.{e.src_port} -> {dst}.{e.dst_port}: "
-                    f"pipe.connect({handle_name(src)}, {handle_name(dst)}, {mapping}sync=Prev())")
+            return edge + f"pipe.connect({handle_name(src)}, {handle_name(dst)}, {mapping}sync=Prev())"
 
         for cycle, backward in graph.same_tick_cycle_hints():
             message = f"Same-tick data cycle: {' -> '.join(cycle)}; "
             backward = with_shared_ports(backward)
             edit = "Edit the existing connections (handles shown by node name): "
-            if keeps_running(backward):
+            if trigger_ports.isdisjoint(map(target, backward)):
                 message += ("backward edges in the legacy step order (candidates for sync=Prev()). "
                             + edit + "; ".join(map(hint, backward)))
             else:
                 # Delay one step of the cycle instead, with all of its parallel edges.
                 hops = [with_shared_ports(e for e in same_tick if (e.src_node, e.dst_node) == pair)
-                        for pair in zip(cycle, cycle[1:])]
+                        for pair in pairwise(cycle)]
+                # An edge that wakes no node is safe. Any other edge needs another input that stays live.
                 condition = ""
-                options = [hop for hop in hops if keeps_running(hop)]
+                options = [hop for hop in hops if trigger_ports.isdisjoint(map(target, hop))]
+                if not options:
+                    condition = " while its other trigger inputs keep getting data"
+                    options = [hop for hop in hops if keeps_running(hop)]
                 if not options:
                     condition = " if unconnected trigger inputs are fed from outside the pipeline"
                     options = [hop for hop in hops if keeps_running(hop, external=True)]
