@@ -13,14 +13,11 @@ from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
 from retriever._internal.optional import arrow_module, np_module
+from retriever._internal.sample_values import CONVERT_ERRORS
 from retriever.config import _validate_recorded_run_target
 from retriever.storage._arrow import ENCODING_JSON, make_metadata
 from retriever.storage._core import ROWS_FILE, Storage
 from retriever.storage._format import RECORDED_EVENTS_FORMAT, recorded_run_metadata
-
-
-# Raised when Arrow or numpy cannot convert a value (Arrow errors subclass these).
-_ENCODE_ERRORS = (TypeError, ValueError, OverflowError, RuntimeError)
 
 
 class RecordReceipt(NamedTuple):
@@ -44,6 +41,14 @@ def _snapshot(value: Any) -> Any:
     return deepcopy(value)
 
 
+def _repr(value: Any) -> str:
+    """``repr`` text, or the type name when ``repr`` fails."""
+    try:
+        return repr(value)
+    except CONVERT_ERRORS:  # for example an int above the digit limit
+        return f"<{type(value).__name__}>"
+
+
 def _flat_rows(rows: list[dict], time: str, notes: list[str]) -> Iterator[dict[str, Any]]:
     """Yield each row with one column name per key path, and note each path whose name is not its keys joined."""
     names, used = {(time,): time}, {time}
@@ -59,12 +64,12 @@ def _flat_rows(rows: list[dict], time: str, notes: list[str]) -> Iterator[dict[s
         flat = {}
         for path, value in leaves(row):
             if path not in names:
-                parts = [key if isinstance(key, str) else repr(key) for key in path]
+                parts = [key if isinstance(key, str) else _repr(key) for key in path]
                 name = ".".join(parts).encode("utf-8", "backslashreplace").decode()
                 while name in used:
                     name += "_"
                 if name != ".".join(parts) or parts != list(path):
-                    notes.append(f"keys ({', '.join(map(repr, path))}) are stored as column {name!r}")
+                    notes.append(f"keys ({', '.join(map(_repr, path))}) are stored as column {name!r}")
                 names[path] = name
                 used.add(name)
             flat[names[path]] = value
@@ -80,34 +85,34 @@ def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
         if hasattr(item, "tolist"):
             return item.tolist()
         has_repr = True
-        return repr(item)
+        return _repr(item)
 
     texts = []
     for value in values:
         try:
             text = json.dumps(value, default=default)
-        except _ENCODE_ERRORS:  # for example a tuple as a dict key
+        except CONVERT_ERRORS:  # for example a tuple as a dict key
             has_repr = True
-            text = json.dumps(repr(value))
+            text = json.dumps(_repr(value))
         texts.append(None if value is None else text)
     pa = arrow_module()
     return pa.array(texts, type=pa.string()), make_metadata(None, None, ENCODING_JSON), has_repr
 
 
-def _json_fallback(table: Storage, notes: list[str]) -> Storage:
-    """Store each column that Arrow refuses as JSON text, and note each such column."""
+def _json_fallback(table: Storage, notes: list[str]) -> Any:
+    """The Arrow table, with JSON text for each column that Arrow refuses and a note for each such column."""
     pa = arrow_module()
     arrow = table.select().to_arrow()
     for name in table.names[1:]:
         try:
             part = table.select(name).to_arrow()
             field, column = part.schema.field(name), part.column(name)
-        except _ENCODE_ERRORS:
+        except CONVERT_ERRORS:
             column, metadata, has_repr = _json_column(table[name].tolist())
             field = pa.field(name, column.type, metadata=metadata)
             notes.append(f"column {name!r} is stored as JSON text" + (" with repr text" if has_repr else ""))
         arrow = arrow.append_column(field, column)
-    return Storage.from_arrow(arrow, backend="arrow")
+    return arrow
 
 
 class RowRecorder:
@@ -116,9 +121,10 @@ class RowRecorder:
     ``close()`` joins nested keys with ``.`` to name the columns. A key that is
     not a string is stored as its ``repr`` text, and a name that another path
     already has gets a trailing ``_``. A column with no common Arrow type is
-    stored as JSON text. A value that JSON cannot hold, such as ``bytes``, is
-    stored as its ``repr`` text. ``close()`` names these columns in a warning
-    after it saves the recording.
+    stored as JSON text. There a value that JSON cannot hold, such as ``bytes``,
+    becomes its ``repr`` text, or its type name when ``repr`` fails. A dict key
+    becomes text, so the keys ``1`` and ``"1"`` of one dict read back as one key.
+    ``close()`` names these columns in a warning after it saves the recording.
 
     Buffered rows and events are lost if the process crashes before ``close()``.
     Use ``keep_last_s`` to bound the time window retained in memory for long runs.
@@ -210,10 +216,10 @@ class RowRecorder:
             staging = Path(tmp) / "run"
             staging.mkdir()
             try:
-                table.save(staging / ROWS_FILE, compression=self._compression)
-            except _ENCODE_ERRORS:
-                table = _json_fallback(table, notes)
-                table.save(staging / ROWS_FILE, compression=self._compression)
+                arrow = table.to_arrow()
+            except CONVERT_ERRORS:
+                arrow = _json_fallback(table, notes)
+            Storage.from_arrow(arrow, backend="arrow").save(staging / ROWS_FILE, compression=self._compression)
             if items:
                 metadata = recorded_run_metadata(time="time", fmt=RECORDED_EVENTS_FORMAT)
                 pa = arrow_module()

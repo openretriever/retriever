@@ -241,11 +241,12 @@ def test_storage_save_does_not_round_mixed_numbers(tmp_path, values):
 class _NoNumpy:
     """An array type that numpy cannot convert, like a tensor that needs a gradient."""
 
-    def __init__(self, items):
+    def __init__(self, items, error=RuntimeError):
         self.items = items
+        self.error = error
 
     def __array__(self, *args, **kwargs):
-        raise RuntimeError("not convertible")
+        raise self.error("not convertible")
 
     def tolist(self):
         return self.items
@@ -310,6 +311,53 @@ def test_row_recorder_saves_before_it_warns(tmp_path):
             writer.close()
     assert open_arrow_trace(path).rows["u"].tolist() == [repr(b"x")]
     assert writer.close() == RecordReceipt(path, 1, 0)
+
+
+class _Raises:
+    """An object whose own methods fail."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __repr__(self):
+        raise self.error("no repr")
+
+    def tolist(self):
+        raise self.error("no list")
+
+
+@pytest.mark.parametrize("value", [
+    10**5000,
+    *(_Raises(error) for error in (AttributeError, KeyError, OSError, ZeroDivisionError)),
+], ids=lambda value: getattr(getattr(value, "error", None), "__name__", "int"))
+def test_row_recorder_saves_values_that_have_no_text(tmp_path, value):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RecordReceipt, RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0., "u": 1, "x": value})
+    writer.event(value)
+    with pytest.warns(RuntimeWarning, match="'x' is stored as JSON text with repr text; some event payloads"):
+        assert writer.close() == RecordReceipt(path, 1, 1)
+    trace = open_arrow_trace(path)
+    assert trace.rows["u"].tolist() == [1]
+    assert trace.rows["x"].tolist() == trace.events["item"].tolist() == [f"<{type(value).__name__}>"]
+
+
+@pytest.mark.parametrize("error", [AttributeError, KeyError, OSError])
+def test_row_recorder_saves_arrays_that_numpy_cannot_read(tmp_path, error):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0., "x": _NoNumpy(1., error), "y": [_NoNumpy(2., error)]})
+    writer.append({"time_s": 1., "x": 3, "y": [4.]})
+    with pytest.warns(RuntimeWarning, match="'x' is stored as JSON text; column 'y'"):
+        writer.close()
+    rows = open_arrow_trace(path).rows
+    assert (rows["x"].tolist(), rows["y"].tolist()) == ([1., 3], [[2.], [4.]])
 
 
 @pytest.mark.parametrize(("row", "name", "keys"), [

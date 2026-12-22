@@ -12,6 +12,8 @@ _WEAK_TYPES = (bool, int, float, complex)
 _KIND_PY_TYPE = {"b": bool, "i": int, "u": int, "f": float, "c": complex}
 _PY_REP = {bool: True, int: 1, float: 1.0, complex: 1j}
 
+CONVERT_ERRORS = (ArithmeticError, AttributeError, LookupError, OSError, RuntimeError, TypeError, ValueError)
+"""What a value can raise when numpy, Arrow or JSON reads it. Not ``MemoryError``, which is no fault of the value."""
 
 NO_VALUE = object()
 """Marker: the operand is not a scalar constant."""
@@ -91,7 +93,7 @@ def value_meta(value: Any) -> Tuple[Any, Optional[Tuple[int, ...]]]:
     if isinstance(value, (list, tuple, np.ndarray)):
         try:
             arr = np.asarray(value)
-        except (ValueError, TypeError, RuntimeError):
+        except CONVERT_ERRORS:
             return None, None
         if arr.dtype.kind in _NUMERIC_KINDS:
             if isinstance(value, (list, tuple)):
@@ -164,7 +166,7 @@ def sampled_meta(values: Any) -> Tuple[Any, Optional[Tuple[int, ...]]]:
         return None, None
     try:
         arr = np.asarray(values)
-    except (ValueError, TypeError, RuntimeError):
+    except CONVERT_ERRORS:
         arr = None
     if arr is not None and arr.ndim >= 1 and arr.dtype.kind in _NUMERIC_KINDS:
         leaves: set = set()
