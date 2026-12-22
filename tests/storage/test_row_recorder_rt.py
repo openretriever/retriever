@@ -1,4 +1,5 @@
 import math
+import warnings
 from sys import float_info
 
 import pytest
@@ -235,3 +236,97 @@ def test_storage_save_does_not_round_mixed_numbers(tmp_path, values):
     table = Storage.from_pylists([0., 1.], {"u": values})
     with pytest.raises(TypeError, match="encoding='json'"):
         table.save(tmp_path / "rows.arrow")
+
+
+class _NoNumpy:
+    """An array type that numpy cannot convert, like a tensor that needs a gradient."""
+
+    def __init__(self, items):
+        self.items = items
+
+    def __array__(self, *args, **kwargs):
+        raise RuntimeError("not convertible")
+
+    def tolist(self):
+        return self.items
+
+
+@pytest.mark.parametrize(("values", "saved", "note"), [
+    ([1, "a"], [1, "a"], "JSON text"),
+    ([True, None, "a"], [True, None, "a"], "JSON text"),
+    ([1, [1, 2]], [1, [1, 2]], "JSON text"),
+    ([2**53 + 1, .5], [2**53 + 1, .5], "JSON text"),
+    (["\ud800", "a"], ["\ud800", "a"], "JSON text"),
+    ([_NoNumpy([1., 2.]), None], [[1., 2.], None], "JSON text"),
+    ([[_NoNumpy(1.)], [_NoNumpy(2.), 3.]], [[1.], [2., 3.]], "JSON text"),
+    ([b"\x00", 1], [repr(b"\x00"), 1], "JSON text with repr text"),
+    ([1 + 2j, 3.], ["(1+2j)", 3.], "JSON text with repr text"),
+    ([[{(1, 2): 3}], 4], ["[{(1, 2): 3}]", 4], "JSON text with repr text"),
+])
+def test_row_recorder_saves_a_column_without_a_common_type_as_json(tmp_path, values, saved, note):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RecordReceipt, RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    writer = RowRecorder(path, metadata={"episode": "test"})
+    for t, value in enumerate(values):
+        writer.append({"time_s": t, "u": value, "other": t})
+    with pytest.warns(RuntimeWarning) as seen:
+        assert writer.close() == RecordReceipt(path, len(values), 0)
+    assert [str(w.message) for w in seen] == [f"RowRecorder: column 'u' is stored as {note}"]
+    rows = open_arrow_trace(path).rows
+    assert rows.times.tolist() == list(range(len(values)))
+    assert rows.metadata["episode"] == "test"
+    assert (rows["u"].encoding, rows["u"].tolist()) == ("json", saved)
+    assert (rows["other"].dtype, rows["other"].tolist()) == (np.dtype("int64"), list(range(len(values))))
+
+
+def test_row_recorder_saves_events_that_json_cannot_hold(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RecordReceipt, RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0., "u": 1})
+    for item in ({"kind": "ok"}, None, {"raw": b"x", "n": np.int64(2)}, {(1, 2): 3}):
+        writer.event(item)
+    with pytest.warns(RuntimeWarning, match="event payloads are stored with repr text"):
+        assert writer.close() == RecordReceipt(path, 1, 4)
+    trace = open_arrow_trace(path)
+    assert trace.rows["u"].tolist() == [1]
+    assert trace.events["item"].tolist() == [{"kind": "ok"}, None, {"raw": repr(b"x"), "n": 2}, "{(1, 2): 3}"]
+
+
+def test_row_recorder_saves_before_it_warns(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RecordReceipt, RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0., "u": b"x"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(RuntimeWarning, match="column 'u'"):
+            writer.close()
+    assert open_arrow_trace(path).rows["u"].tolist() == [repr(b"x")]
+    assert writer.close() == RecordReceipt(path, 1, 0)
+
+
+@pytest.mark.parametrize(("row", "message"), [
+    ({7: 1}, "keys must be strings"),
+    ({"a": {7: 1}}, "keys must be strings"),
+    ({"new": 1, "a.b": 2}, "column name collision for 'a.b'"),
+])
+def test_row_recorder_rejects_bad_names_on_append_and_keeps_earlier_rows(tmp_path, row, message):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, Storage
+
+    path = tmp_path / "run"
+    with RowRecorder(path) as writer:
+        writer.append({"time_s": 0., "a": {"b": 1}})
+        with pytest.raises(ValueError, match=message):
+            writer.append({"time_s": 1., **row})
+        writer.append({"time_s": 2., "new": {"x": 3}})
+    rows = Storage.open(path)
+    assert rows.times.tolist() == [0., 2.]
+    assert rows["a.b"].tolist() == [1, None]

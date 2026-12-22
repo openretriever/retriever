@@ -318,9 +318,9 @@ from retriever.storage import (
 - `Storage`: immutable columns sharing one sorted time axis (`Storage.open`, `from_numpy`, `from_pylists`, `from_arrow`, `save`, `share`, zero-copy views `select`, `rows`, `between`, plus `.behavior(name)` and `.events(name)`).
 - `Storage.from_records(records, *, time="time_s", sep=".", metadata=None, backend=None) -> Storage` reads parsed row mappings with string keys and a nonmissing timestamp. It flattens nested mappings and keeps columns in first-seen order. Missing keys become masked values.
 - `RowRecorder(dir, *, time="time_s", keep_last_s=None, compression="zstd", metadata=None)` buffers rows for a new path or empty directory. `keep_last_s` bounds the retained time window. `compression=None` writes uncompressed Arrow IPC. `metadata` adds string metadata to the row table. A process crash before close loses buffered data.
-- `RowRecorder.append(row)` buffers a row with a finite, nondecreasing time.
+- `RowRecorder.append(row)` buffers a row with a finite, nondecreasing time. Keys must be strings, and two paths must not give the same dotted column name.
 - `RowRecorder.event(item)` attaches a payload to the most recent row.
-- `RowRecorder.close() -> RecordReceipt` saves `rows.arrow` and an `events.arrow` sidecar when events are present. Event columns are `row` (zero-based index of the retained row), `time`, and `item`.
+- `RowRecorder.close() -> RecordReceipt` saves `rows.arrow` and an `events.arrow` sidecar when events are present. Event columns are `row` (zero-based index of the retained row), `time`, and `item`. A column with no common Arrow type is stored as JSON text, and a value that JSON cannot hold is stored as its `repr` text. A `RuntimeWarning` names these columns after the recording is saved.
 - `RecordReceipt(path, rows, events)` reports the recording directory and persisted row and event counts.
 - `Column` / `ColumnMeta`: per-column view supporting sample-axis indexing (`col[..., :3]`), `.numpy()`, `.arrow()`, `.tolist()`, `.row_mask()`, `__dlpack__`, `.behavior()`, and `.events()`.
 - `EventTable`: lazy columnar `EventStream` backing `Storage.events(name)` with zero-copy `.between(t0, t1)`.

@@ -31,6 +31,10 @@ under "Changed" or "Breaking changes".
 - `RowRecorder.close()` and `Storage.save()` store a scalar column whose numeric
   type changes between rows (`0`, then `0.5`) with one exact common dtype. A
   `bool` mixed with numbers is stored as a number.
+- `RowRecorder.close()` no longer loses the recording when Arrow or JSON cannot
+  hold a value. It stores the column as JSON text, with `repr` text where JSON
+  has no form, and warns. `append()` rejects a row with a key that is not a
+  string or with two paths that give one column name.
 
 ## [0.2.0] — Unreleased
 

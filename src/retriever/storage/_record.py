@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
+import warnings
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,9 +14,13 @@ from typing import Any, NamedTuple
 
 from retriever._internal.optional import arrow_module, np_module
 from retriever.config import _validate_recorded_run_target
-from retriever.storage._arrow import numpy_to_column
+from retriever.storage._arrow import ENCODING_JSON, make_metadata
 from retriever.storage._core import ROWS_FILE, Storage
 from retriever.storage._format import RECORDED_EVENTS_FORMAT, recorded_run_metadata
+
+
+# Raised when Arrow or numpy cannot convert a value (Arrow errors subclass these).
+_ENCODE_ERRORS = (TypeError, ValueError, OverflowError, RuntimeError)
 
 
 class RecordReceipt(NamedTuple):
@@ -38,8 +44,61 @@ def _snapshot(value: Any) -> Any:
     return deepcopy(value)
 
 
+def _column_paths(row: Mapping[str, Any], prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, ...]]:
+    for key, value in row.items():
+        if not isinstance(key, str):
+            raise ValueError(f"RowRecorder: row keys must be strings (got {key!r})")
+        if isinstance(value, Mapping):
+            yield from _column_paths(value, (*prefix, key))
+        else:
+            yield (*prefix, key)
+
+
+def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
+    """One JSON text per value, its field metadata, and whether any part became ``repr`` text."""
+    has_repr = False
+
+    def default(item: Any) -> Any:
+        nonlocal has_repr
+        if hasattr(item, "tolist"):
+            return item.tolist()
+        has_repr = True
+        return repr(item)
+
+    texts = []
+    for value in values:
+        try:
+            text = json.dumps(value, default=default)
+        except _ENCODE_ERRORS:  # for example a tuple as a dict key
+            has_repr = True
+            text = json.dumps(repr(value))
+        texts.append(None if value is None else text)
+    pa = arrow_module()
+    return pa.array(texts, type=pa.string()), make_metadata(None, None, ENCODING_JSON), has_repr
+
+
+def _json_fallback(table: Storage) -> tuple[Storage, list[str]]:
+    """Store each column that Arrow refuses as JSON text. Return the table and one note per such column."""
+    pa = arrow_module()
+    arrow, notes = table.select().to_arrow(), []
+    for name in table.names[1:]:
+        try:
+            part = table.select(name).to_arrow()
+            field, column = part.schema.field(name), part.column(name)
+        except _ENCODE_ERRORS:
+            column, metadata, has_repr = _json_column(table[name].tolist())
+            field = pa.field(name, column.type, metadata=metadata)
+            notes.append(f"column {name!r} is stored as JSON text" + (" with repr text" if has_repr else ""))
+        arrow = arrow.append_column(field, column)
+    return Storage.from_arrow(arrow, backend="arrow"), notes
+
+
 class RowRecorder:
     """Buffer rows in memory and write Arrow on close.
+
+    A column with no common Arrow type is stored as JSON text. A value that
+    JSON cannot hold, such as ``bytes``, is stored as its ``repr`` text.
+    ``close()`` names these columns in a warning after it saves the recording.
 
     Buffered rows and events are lost if the process crashes before ``close()``.
     Use ``keep_last_s`` to bound the time window retained in memory for long runs.
@@ -58,6 +117,7 @@ class RowRecorder:
         self._compression = compression
         self._metadata = recorded_run_metadata(time=time, extra=metadata)
         self._rows: deque[tuple[dict, list]] = deque()
+        self._paths = {time: (time,)}
         self._receipt: RecordReceipt | None = None
 
     def __enter__(self) -> RowRecorder:
@@ -72,7 +132,7 @@ class RowRecorder:
             raise ValueError("RowRecorder: recording is closed")
 
     def append(self, row: Mapping[str, Any]) -> None:
-        """Append a row with a finite, nondecreasing time."""
+        """Append a row with a finite, nondecreasing time, string keys and distinct flattened names."""
         self._require_open()
         try:
             t = float(row[self._time])
@@ -84,6 +144,12 @@ class RowRecorder:
             raise ValueError("RowRecorder: expected finite, nondecreasing row times")
         sample = _snapshot(row)
         sample[self._time] = t
+        paths = dict(self._paths)
+        for path in _column_paths(sample):
+            name = ".".join(path)
+            if paths.setdefault(name, path) != path:
+                raise ValueError(f"RowRecorder: column name collision for {name!r}")
+        self._paths = paths
         self._rows.append((sample, []))
         keep = self._keep_last_s
         if keep is not None:
@@ -126,13 +192,18 @@ class RowRecorder:
         with TemporaryDirectory(prefix=".recording-", dir=self._path.parent) as tmp:
             staging = Path(tmp) / "run"
             staging.mkdir()
-            table.save(staging / ROWS_FILE, compression=self._compression)
+            notes: list[str] = []
+            try:
+                table.save(staging / ROWS_FILE, compression=self._compression)
+            except _ENCODE_ERRORS:
+                table, notes = _json_fallback(table)
+                table.save(staging / ROWS_FILE, compression=self._compression)
             if items:
                 metadata = recorded_run_metadata(time="time", fmt=RECORDED_EVENTS_FORMAT)
-                pa, np = arrow_module(), np_module()
-                payloads = np.empty(len(items), dtype=object)
-                payloads[:] = items
-                values, field_metadata = numpy_to_column(payloads, encoding="json")
+                pa = arrow_module()
+                values, field_metadata, has_repr = _json_column(items)
+                if has_repr:
+                    notes.append("some event payloads are stored with repr text")
                 schema = pa.schema([pa.field("row", pa.int64()), pa.field("time", pa.float64()),
                                     pa.field("item", values.type, metadata=field_metadata)], metadata=metadata)
                 events = pa.Table.from_arrays([indices, times, values], schema=schema)
@@ -146,4 +217,6 @@ class RowRecorder:
                 raise
         self._rows.clear()
         self._receipt = RecordReceipt(self._path, len(rows), len(items))
+        if notes:  # last, so that a warning raised as an error cannot lose the recording
+            warnings.warn(f"RowRecorder: {'; '.join(notes)}", RuntimeWarning, stacklevel=2)
         return self._receipt

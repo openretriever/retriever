@@ -91,7 +91,7 @@ def value_meta(value: Any) -> Tuple[Any, Optional[Tuple[int, ...]]]:
     if isinstance(value, (list, tuple, np.ndarray)):
         try:
             arr = np.asarray(value)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RuntimeError):
             return None, None
         if arr.dtype.kind in _NUMERIC_KINDS:
             if isinstance(value, (list, tuple)):
@@ -164,7 +164,7 @@ def sampled_meta(values: Any) -> Tuple[Any, Optional[Tuple[int, ...]]]:
         return None, None
     try:
         arr = np.asarray(values)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RuntimeError):
         arr = None
     if arr is not None and arr.ndim >= 1 and arr.dtype.kind in _NUMERIC_KINDS:
         leaves: set = set()
