@@ -312,21 +312,70 @@ def test_row_recorder_saves_before_it_warns(tmp_path):
     assert writer.close() == RecordReceipt(path, 1, 0)
 
 
-@pytest.mark.parametrize(("row", "message"), [
-    ({7: 1}, "keys must be strings"),
-    ({"a": {7: 1}}, "keys must be strings"),
-    ({"new": 1, "a.b": 2}, "column name collision for 'a.b'"),
+@pytest.mark.parametrize(("row", "name", "keys"), [
+    ({"a.b": 2}, "a.b_", "'a.b'"),
+    ({"a.b": 2, "a.b_": 3}, "a.b_", "'a.b'"),
+    ({"time": {"s": 2}}, "time.s_", "'time', 's'"),
+    ({7: 2}, "7", "7"),
+    ({"a": {7: 2}}, "a.7", "'a', 7"),
+    ({"a": {(1, "x"): 2}}, "a.(1, 'x')", "'a', (1, 'x')"),
+    ({"\ud800": 2}, "\\ud800", "'\\ud800'"),
 ])
-def test_row_recorder_rejects_bad_names_on_append_and_keeps_earlier_rows(tmp_path, row, message):
+def test_row_recorder_saves_a_row_whose_keys_cannot_be_its_column_name(tmp_path, row, name, keys):
     pytest.importorskip("pyarrow")
     from retriever.storage import RowRecorder, Storage
 
     path = tmp_path / "run"
-    with RowRecorder(path) as writer:
-        writer.append({"time_s": 0., "a": {"b": 1}})
-        with pytest.raises(ValueError, match=message):
-            writer.append({"time_s": 1., **row})
-        writer.append({"time_s": 2., "new": {"x": 3}})
+    writer = RowRecorder(path, time="time.s")
+    writer.append({"time.s": 0., "a": {"b": 1}})
+    writer.append({"time.s": 1., **row})
+    with pytest.warns(RuntimeWarning) as seen:
+        assert writer.close().rows == 2
     rows = Storage.open(path)
-    assert rows.times.tolist() == [0., 2.]
+    assert rows.times.tolist() == [0., 1.]
     assert rows["a.b"].tolist() == [1, None]
+    assert rows[name].tolist() == [None, 2]
+    assert str(seen[0].message).startswith(f"RowRecorder: keys ({keys}) are stored as column {name!r}")
+
+
+@pytest.mark.filterwarnings("error")
+def test_row_recorder_window_forgets_the_names_of_expired_rows(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, Storage
+
+    path = tmp_path / "run"
+    with RowRecorder(path, keep_last_s=1.) as writer:
+        writer.append({"time_s": 0., "arm": {"q": 1}, 7: 1})
+        for t in (10., 10.5, 11.):
+            writer.append({"time_s": t, "arm.q": t})
+    rows = Storage.open(path)
+    assert rows.names == ("time_s", "arm.q")
+    assert rows["arm.q"].tolist() == [10., 10.5, 11.]
+
+
+class _DictLike:
+    """Has the reads of a dict but is not a Mapping, like a pandas Series."""
+
+    def __init__(self, items):
+        self._items = items
+
+    def __getitem__(self, key):
+        return self._items[key]
+
+    def __setitem__(self, key, value):
+        self._items[key] = value
+
+    def items(self):
+        return self._items.items()
+
+
+@pytest.mark.parametrize("row", [_DictLike({"time_s": 1.}), [("time_s", 1.)], None])
+def test_row_recorder_rejects_a_row_that_is_not_a_mapping(tmp_path, row):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder
+
+    with RowRecorder(tmp_path / "run") as writer:
+        writer.append({"time_s": 0., "u": 1})
+        with pytest.raises(ValueError, match="expected a mapping"):
+            writer.append(row)
+    assert writer.close().rows == 1

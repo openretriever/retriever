@@ -44,14 +44,31 @@ def _snapshot(value: Any) -> Any:
     return deepcopy(value)
 
 
-def _column_paths(row: Mapping[str, Any], prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, ...]]:
-    for key, value in row.items():
-        if not isinstance(key, str):
-            raise ValueError(f"RowRecorder: row keys must be strings (got {key!r})")
-        if isinstance(value, Mapping):
-            yield from _column_paths(value, (*prefix, key))
-        else:
-            yield (*prefix, key)
+def _flat_rows(rows: list[dict], time: str, notes: list[str]) -> Iterator[dict[str, Any]]:
+    """Yield each row with one column name per key path, and note each path whose name is not its keys joined."""
+    names, used = {(time,): time}, {time}
+
+    def leaves(row: dict, prefix: tuple = ()) -> Iterator[tuple[tuple, Any]]:
+        for key, value in row.items():
+            if isinstance(value, dict):
+                yield from leaves(value, (*prefix, key))
+            else:
+                yield (*prefix, key), value
+
+    for row in rows:
+        flat = {}
+        for path, value in leaves(row):
+            if path not in names:
+                parts = [key if isinstance(key, str) else repr(key) for key in path]
+                name = ".".join(parts).encode("utf-8", "backslashreplace").decode()
+                while name in used:
+                    name += "_"
+                if name != ".".join(parts) or parts != list(path):
+                    notes.append(f"keys ({', '.join(map(repr, path))}) are stored as column {name!r}")
+                names[path] = name
+                used.add(name)
+            flat[names[path]] = value
+        yield flat
 
 
 def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
@@ -77,10 +94,10 @@ def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
     return pa.array(texts, type=pa.string()), make_metadata(None, None, ENCODING_JSON), has_repr
 
 
-def _json_fallback(table: Storage) -> tuple[Storage, list[str]]:
-    """Store each column that Arrow refuses as JSON text. Return the table and one note per such column."""
+def _json_fallback(table: Storage, notes: list[str]) -> Storage:
+    """Store each column that Arrow refuses as JSON text, and note each such column."""
     pa = arrow_module()
-    arrow, notes = table.select().to_arrow(), []
+    arrow = table.select().to_arrow()
     for name in table.names[1:]:
         try:
             part = table.select(name).to_arrow()
@@ -90,15 +107,18 @@ def _json_fallback(table: Storage) -> tuple[Storage, list[str]]:
             field = pa.field(name, column.type, metadata=metadata)
             notes.append(f"column {name!r} is stored as JSON text" + (" with repr text" if has_repr else ""))
         arrow = arrow.append_column(field, column)
-    return Storage.from_arrow(arrow, backend="arrow"), notes
+    return Storage.from_arrow(arrow, backend="arrow")
 
 
 class RowRecorder:
     """Buffer rows in memory and write Arrow on close.
 
-    A column with no common Arrow type is stored as JSON text. A value that
-    JSON cannot hold, such as ``bytes``, is stored as its ``repr`` text.
-    ``close()`` names these columns in a warning after it saves the recording.
+    ``close()`` joins nested keys with ``.`` to name the columns. A key that is
+    not a string is stored as its ``repr`` text, and a name that another path
+    already has gets a trailing ``_``. A column with no common Arrow type is
+    stored as JSON text. A value that JSON cannot hold, such as ``bytes``, is
+    stored as its ``repr`` text. ``close()`` names these columns in a warning
+    after it saves the recording.
 
     Buffered rows and events are lost if the process crashes before ``close()``.
     Use ``keep_last_s`` to bound the time window retained in memory for long runs.
@@ -117,7 +137,6 @@ class RowRecorder:
         self._compression = compression
         self._metadata = recorded_run_metadata(time=time, extra=metadata)
         self._rows: deque[tuple[dict, list]] = deque()
-        self._paths = {time: (time,)}
         self._receipt: RecordReceipt | None = None
 
     def __enter__(self) -> RowRecorder:
@@ -132,8 +151,10 @@ class RowRecorder:
             raise ValueError("RowRecorder: recording is closed")
 
     def append(self, row: Mapping[str, Any]) -> None:
-        """Append a row with a finite, nondecreasing time, string keys and distinct flattened names."""
+        """Append a row with a finite, nondecreasing time."""
         self._require_open()
+        if not isinstance(row, Mapping):
+            raise ValueError(f"RowRecorder: expected a mapping as the row (got {type(row).__name__})")
         try:
             t = float(row[self._time])
         except KeyError as exc:
@@ -144,12 +165,6 @@ class RowRecorder:
             raise ValueError("RowRecorder: expected finite, nondecreasing row times")
         sample = _snapshot(row)
         sample[self._time] = t
-        paths = dict(self._paths)
-        for path in _column_paths(sample):
-            name = ".".join(path)
-            if paths.setdefault(name, path) != path:
-                raise ValueError(f"RowRecorder: column name collision for {name!r}")
-        self._paths = paths
         self._rows.append((sample, []))
         keep = self._keep_last_s
         if keep is not None:
@@ -177,6 +192,7 @@ class RowRecorder:
         """Save the recording and return the persisted counts."""
         if self._receipt is not None:
             return self._receipt
+        notes: list[str] = []
         rows, indices, times, items = [], [], [], []
         for index, (row, events) in enumerate(self._rows):
             rows.append(row)
@@ -185,18 +201,18 @@ class RowRecorder:
                 times.append(row[self._time])
                 items.append(item)
         if rows:
-            table = Storage.from_records(rows, time=self._time, metadata=self._metadata, backend="python")
+            named = _flat_rows(rows, self._time, notes)
+            table = Storage.from_records(named, time=self._time, metadata=self._metadata, backend="python")
         else:
             table = Storage.from_pylists([], {}, time=self._time, metadata=self._metadata, backend="python")
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".recording-", dir=self._path.parent) as tmp:
             staging = Path(tmp) / "run"
             staging.mkdir()
-            notes: list[str] = []
             try:
                 table.save(staging / ROWS_FILE, compression=self._compression)
             except _ENCODE_ERRORS:
-                table, notes = _json_fallback(table)
+                table = _json_fallback(table, notes)
                 table.save(staging / ROWS_FILE, compression=self._compression)
             if items:
                 metadata = recorded_run_metadata(time="time", fmt=RECORDED_EVENTS_FORMAT)
