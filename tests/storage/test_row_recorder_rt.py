@@ -390,7 +390,6 @@ def test_row_recorder_saves_a_row_whose_keys_cannot_be_its_column_name(tmp_path,
     assert str(seen[0].message).startswith(f"RowRecorder: keys ({keys}) are stored as column {name!r}")
 
 
-@pytest.mark.filterwarnings("error")
 class _NoCompare:
     """A key like ``pandas.NA``: it hashes, but comparing it with another value has no truth value."""
 
@@ -417,6 +416,44 @@ def test_row_recorder_saves_a_row_with_a_key_that_cannot_be_compared(tmp_path):
     assert (rows["<NA>"].tolist(), rows["b.<NA>"].tolist()) == ([5], [6])
 
 
+class _PlainArray:
+    """An array type with the plain form of ``__array__``, which takes no dtype."""
+
+    def __array__(self):
+        return np.array(3.)
+
+    def __repr__(self):
+        return "plain"
+
+
+class _BadItems(dict):
+    def items(self):
+        raise KeyError("no items")
+
+
+class _GivesBadItems:
+    def tolist(self):
+        return _BadItems(a=1)
+
+
+@pytest.mark.parametrize(("value", "saved"), [
+    ([None, _PlainArray()], [None, "plain"]),
+    (_GivesBadItems(), None),
+], ids=["array without dtype", "dict without items"])
+def test_row_recorder_saves_the_other_columns_next_to_a_value_that_fails(tmp_path, value, saved):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0., "u": value, "other": 1})
+    with pytest.warns(RuntimeWarning, match="'u' is stored as JSON text with repr text"):
+        writer.close()
+    rows = open_arrow_trace(path).rows
+    assert rows["other"].tolist() == [1]
+    assert saved is None or rows["u"].tolist() == [saved]
+
+
 @pytest.mark.parametrize("error", [MemoryError, KeyboardInterrupt])
 def test_row_recorder_can_retry_after_an_error_that_is_not_the_value(tmp_path, error):
     pytest.importorskip("pyarrow")
@@ -436,6 +473,7 @@ def test_row_recorder_can_retry_after_an_error_that_is_not_the_value(tmp_path, e
     assert open_arrow_trace(path).rows["u"].tolist() == [[[1., 2.]]]
 
 
+@pytest.mark.filterwarnings("error")
 def test_row_recorder_window_forgets_the_names_of_expired_rows(tmp_path):
     pytest.importorskip("pyarrow")
     from retriever.storage import RowRecorder, Storage

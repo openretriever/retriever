@@ -226,9 +226,13 @@ def _python_meta(values: Sequence[Any]) -> ColumnMeta:
         nullable = any(_has_none(v) for v in values)
     if dtype is None and shape and nullable:
         # Fixed-shape lists with element masks can still have one numeric leaf type.
-        leaves = (item for row in values if row is not None
-                  for item in np.asarray(row, dtype=object).flat)
-        dtype, _ = uniform_meta(leaves)
+        try:
+            dtype, _ = uniform_meta(item for row in values if row is not None
+                                    for item in np.asarray(row, dtype=object).flat)
+        except MemoryError:
+            raise
+        except Exception:  # an item's own ``__array__`` can raise anything
+            pass
     return ColumnMeta(dtype, shape, nullable)
 
 

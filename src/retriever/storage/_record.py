@@ -119,7 +119,9 @@ def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
     for value in values:
         try:
             text = dump(value)
-        except RecursionError:  # nested too deep
+        except MemoryError:
+            raise
+        except Exception:  # for example nested too deep
             text = json.dumps(text_of(value))
         texts.append(None if value is None else text)
     pa = arrow_module()
@@ -155,8 +157,8 @@ class RowRecorder:
     ``repr`` fails. The other parts keep their data. A dict key becomes text,
     so the keys ``1`` and ``"1"`` of one dict read back as one key.
     ``close()`` names these columns in a warning after it saves the recording.
-    It gives no warning for two losses: an empty mapping adds no column, and an
-    int above 2**53 in a number list is rounded when the column also has floats.
+    Some losses give no warning. For example, an empty mapping adds no column,
+    and an int beyond 2**53 in a column of number lists can be rounded.
 
     Buffered rows and events are lost if the process crashes before ``close()``.
     Use ``keep_last_s`` to bound the time window retained in memory for long runs.

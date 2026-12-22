@@ -512,7 +512,7 @@ def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[s
         # Numbers whose type changed between rows: use the common dtype if it holds every value exactly.
         common = np.asarray(present)
         exact = [v.item() if isinstance(v, np.generic) else v for v in present]
-        if common.dtype.kind in "biuf" and all(a == b or b != b for a, b in zip(common.tolist(), exact)):
+        if common.dtype.kind in "biuf" and all(a == b or b != b for a, b in zip(common.tolist(), exact, strict=True)):
             missing = np.array([v is None for v in items])
             column = np.zeros(len(items), dtype=common.dtype)
             column[~missing] = common
