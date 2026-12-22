@@ -321,6 +321,7 @@ class PipelineBuilder:
 
         def keeps_running(delayed, external=False):
             """Whether every consumer still gets a live trigger once ``delayed`` edges use Prev()."""
+            delayed = set(delayed)
             running = graph.nodes.keys() - triggers.keys()
             if external:
                 running |= {n for n, _ in unconnected}
@@ -359,9 +360,8 @@ class PipelineBuilder:
                             + edit + "; ".join(map(hint, backward)))
             else:
                 # Delay one step of the cycle instead, with all of its parallel edges.
-                steps = [[e for e in same_tick if (e.src_node, e.dst_node) == pair]
-                         for pair in zip(cycle, cycle[1:])]
-                hops = [with_shared_ports(step) for step in steps]
+                hops = [with_shared_ports(e for e in same_tick if (e.src_node, e.dst_node) == pair)
+                        for pair in zip(cycle, cycle[1:])]
                 condition = ""
                 options = [hop for hop in hops if keeps_running(hop)]
                 if not options:
@@ -375,13 +375,6 @@ class PipelineBuilder:
                                 "all edges into one port share one sync policy, and each way to break this cycle "
                                 "with Prev() would leave a node with no live trigger input. "
                                 "Make one node in the cycle clock-driven, for example with Rate.")
-                    # Another source may keep the shared trigger port live without the cycle edge.
-                    moves = [" and ".join(f"move {e.src_node}.{e.src_port} -> {e.dst_node}.{e.dst_port} "
-                                          f"to an input port that does not trigger {e.dst_node}"
-                                          for e in step if e in wakes)
-                             for step in steps if keeps_running(step)]
-                    if moves:
-                        message += f" Or {'; or '.join(moves)}, and use sync=Prev() on that port."
             if self._cycles == "strict":
                 raise FlowError(ErrCode.FLOW_CONNECTION_INVALID, message)
             warnings.warn(message, UserWarning, stacklevel=3)
