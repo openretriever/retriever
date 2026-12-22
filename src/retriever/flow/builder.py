@@ -353,8 +353,9 @@ class PipelineBuilder:
                             + edit + "; ".join(map(hint, backward)))
             else:
                 # Delay one step of the cycle instead, with all of its parallel edges.
-                hops = [with_shared_ports(e for e in same_tick if (e.src_node, e.dst_node) == pair)
-                        for pair in zip(cycle, cycle[1:])]
+                steps = [[e for e in same_tick if (e.src_node, e.dst_node) == pair]
+                         for pair in zip(cycle, cycle[1:])]
+                hops = [with_shared_ports(step) for step in steps]
                 condition = ""
                 options = [hop for hop in hops if keeps_running(hop)]
                 if not options:
@@ -364,9 +365,17 @@ class PipelineBuilder:
                     message += (f"mark one of these sync=Prev(); each keeps its consumer running{condition}. "
                                 + edit + "; or ".join(" and ".join(map(hint, hop)) for hop in options))
                 else:
-                    message += ("no single edge is safe to mark sync=Prev(), because Prev() never triggers "
-                                "its consumer and each edge is a node's only live trigger input. "
+                    message += ("no single edge is safe to mark sync=Prev(). Prev() never triggers its consumer, "
+                                "all edges into one port share one sync policy, and each way to break this cycle "
+                                "with Prev() would leave a node with no live trigger input. "
                                 "Make one node in the cycle clock-driven, for example with Rate.")
+                    # Another source may keep the shared trigger port live without the cycle edge.
+                    moves = [" and ".join(f"move {e.src_node}.{e.src_port} -> {e.dst_node}.{e.dst_port} "
+                                          f"to an input port that does not trigger {e.dst_node}"
+                                          for e in step if e in wakes)
+                             for step in steps if keeps_running(step)]
+                    if moves:
+                        message += f" Or {'; or '.join(moves)}, and use sync=Prev() on that port."
             if self._cycles == "strict":
                 raise FlowError(ErrCode.FLOW_CONNECTION_INVALID, message)
             warnings.warn(message, UserWarning, stacklevel=3)

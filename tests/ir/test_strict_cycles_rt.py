@@ -213,6 +213,34 @@ def test_cycle_hint_says_when_no_single_edge_is_safe():
     assert "no single edge is safe to mark sync=Prev()" in message
     assert "clock-driven" in message
     assert "pipe.connect(" not in message
+    # Each node has one trigger source, so moving an edge would stop its consumer too.
+    assert "move " not in message
+
+
+def test_cycle_hint_offers_a_sampled_port_when_a_clock_shares_the_trigger_port():
+    def loop(port, back):
+        pipe = Pipeline()
+        a, b = (Add() @ Trigger("value")).named("A"), (Add() @ Trigger("value")).named("B")
+        c = (Source() @ Rate(10)).named("C")
+        pipe.connect(a, b, sync=Latest())
+        pipe.connect(c, a, sync=Latest())
+        pipe.connect(b, a, map={"value": port}, sync=back)
+        return pipe
+
+    with pytest.warns(UserWarning) as seen:
+        loop("value", Latest()).validate()
+    message = str(seen[0].message)
+    # C also triggers A, so B -> A is not the only live trigger input of A.
+    assert "no single edge is safe to mark sync=Prev()" in message
+    assert "only live trigger input" not in message
+    assert "edges into one port share one sync policy" in message
+    assert "move B.value -> A.value to an input port that does not trigger A" in message
+    assert "move A.value" not in message
+    fixed = loop("extra", Prev())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fixed.validate()
+    assert set(fixed.step(now=1).executed) == {"A", "B", "C"}
 
 
 def test_strict_asks_for_a_clock_inside_a_loop_that_an_outside_clock_feeds():
