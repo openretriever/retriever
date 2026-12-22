@@ -209,11 +209,33 @@ def test_cycle_hint_counts_two_sources_of_one_trigger_port_as_one_input():
 
 
 def test_cycle_hint_says_when_no_single_edge_is_safe():
-    for mode in ("warn", "strict"):
-        _, message = loop_hint(Trigger("value"), Trigger("value"), mode=mode)
-        assert "no single edge is safe to mark sync=Prev()" in message
-        assert "clock-driven" in message
-        assert "pipe.connect(" not in message
+    _, message = loop_hint(Trigger("value"), Trigger("value"), mode="warn")
+    assert "no single edge is safe to mark sync=Prev()" in message
+    assert "clock-driven" in message
+    assert "pipe.connect(" not in message
+
+
+def test_strict_asks_for_a_clock_inside_a_loop_that_an_outside_clock_feeds():
+    def loop(mode, back):
+        pipe = Pipeline(cycles=mode)
+        a, b = (Add() @ Trigger("value", "extra")).named("A"), (Add() @ Trigger("value")).named("B")
+        c = (Source() @ Rate(10)).named("C")
+        pipe.connect(a, b, sync=Latest())
+        pipe.connect(b, a, sync=back)
+        pipe.connect(c, a, map={"value": "extra"}, sync=Latest())
+        return pipe
+
+    with pytest.warns(UserWarning) as seen:
+        loop("warn", Latest()).validate()
+    assert "pipe.connect(b, a, sync=Prev())" in str(seen[0].message)
+    assert set(loop("warn", Prev()).step(now=1).executed) == {"A", "B", "C"}
+    # That edge is safe, so strict mode must not say otherwise when it rejects the loop.
+    for back in (Latest(), Prev()):
+        with pytest.raises(FlowError) as err:
+            loop("strict", back).validate()
+        assert "A, B needs a clock-driven node inside the loop" in str(err.value)
+        assert "even if an edge uses sync=Prev()" in str(err.value)
+        assert "safe" not in str(err.value)
 
 
 def test_cycle_hint_allows_for_a_trigger_input_fed_from_outside():

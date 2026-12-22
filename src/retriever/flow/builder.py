@@ -294,7 +294,7 @@ class PipelineBuilder:
         from keyword import iskeyword
         from retriever.flow.adapter import has_strict_prefix
 
-        # Check this first: in such a loop, no Prev() edge makes the graph valid.
+        # Check this first: strict mode rejects such a loop with or without a Prev() edge.
         if self._cycles == "strict" and triggers:
             trigger_graph = PipelineGraph()
             trigger_graph.nodes = {n: graph.nodes[n] for n in triggers}
@@ -302,9 +302,9 @@ class PipelineBuilder:
                                    if e.src_node in triggers and e.dst_node in triggers]
             for group in trigger_graph.get_cycles():
                 raise FlowError(ErrCode.FLOW_CONNECTION_INVALID,
-                                f"Feedback loop among {', '.join(sorted(group))} needs a clock-driven node; "
-                                "no single edge is safe to mark sync=Prev(), because "
-                                "Prev() is sampled but never triggers its consumer.")
+                                f"Feedback loop among {', '.join(sorted(group))} needs a clock-driven node "
+                                "inside the loop, for example one with Rate. Strict mode requires this even if "
+                                "an edge uses sync=Prev() or a clock-driven node outside feeds the loop.")
 
         def target(e):
             return e.dst_node, IR.get_logical_port(e.dst_port)
