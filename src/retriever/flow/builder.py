@@ -324,9 +324,15 @@ class PipelineBuilder:
             running = graph.nodes.keys() - triggers.keys()
             if external:
                 running |= {n for n, _ in unconnected}
-            rest = [e for e in wakes if e not in delayed]
-            while woken := {e.dst_node for e in rest if e.src_node in running} - running:
+            woken_by = {}
+            for e in wakes:
+                if e not in delayed:
+                    woken_by.setdefault(e.src_node, set()).add(e.dst_node)
+            new = list(running)
+            while new:
+                woken = woken_by.get(new.pop(), set()) - running
                 running |= woken
+                new += woken
             return all(e.dst_node in running for e in wakes if e in delayed)
 
         def handle_name(node):

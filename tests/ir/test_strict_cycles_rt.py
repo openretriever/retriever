@@ -5,6 +5,7 @@ import pytest
 
 from retriever.error import FlowError
 from retriever.flow import Flow, Latest, Pipeline, Prev, Rate, Trigger, io
+from retriever.flow.graph import PipelineEdge
 from retriever.ir.core import IR
 from retriever.registry.pipeline import build_pipeline_flow, register_pipeline
 
@@ -330,6 +331,28 @@ def test_dense_feedback_group_reports_one_witness(monkeypatch):
         warnings.simplefilter("error")
         with pytest.raises(FlowError, match=r"N00 -> N01 -> N00.*Prev\(\)"):
             strict.validate()
+
+
+def test_cycle_hint_work_on_a_long_trigger_ring_is_not_cubic(monkeypatch):
+    def edge_reads(n):
+        pipe = Pipeline()
+        nodes = [(Add() @ (Trigger("value") if i else Rate(10))).named(f"N{i:03}") for i in range(n)]
+        for src, dst in zip(nodes, nodes[1:] + nodes[:1]):
+            pipe.connect(src, dst, sync=Latest())
+        reads = 0
+
+        def read(edge, name):
+            nonlocal reads
+            reads += 1
+            return object.__getattribute__(edge, name)
+
+        with monkeypatch.context() as patch, pytest.warns(UserWarning, match=f"N{n - 1:03}.value -> N000.value: "):
+            patch.setattr(PipelineEdge, "__getattribute__", read)
+            pipe.validate()
+        return reads
+
+    # Twice the nodes: 4 times the reads for one linear pass per edge, 8 times for a cubic search.
+    assert edge_reads(160) < 5 * edge_reads(80)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
