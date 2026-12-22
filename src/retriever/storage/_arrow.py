@@ -68,12 +68,9 @@ def encode_shape(shape: Optional[Tuple[int, ...]]) -> str:
     return "null" if shape is None else json.dumps(list(shape))
 
 
-def decode_shape(text: Optional[str]) -> Any:
-    """``(shape, known)``: ``known`` is False when the metadata has no shape."""
-    if text is None:
-        return None, False
-    value = json.loads(text)
-    return (None if value is None else tuple(int(n) for n in value)), True
+def decode_shape(text: Optional[str]) -> Optional[Tuple[int, ...]]:
+    value = None if text is None else json.loads(text)
+    return None if value is None else tuple(int(n) for n in value)
 
 
 def make_metadata(dtype: Any, shape: Optional[Tuple[int, ...]], encoding: Optional[str] = None) -> Dict[str, str]:
@@ -88,13 +85,13 @@ def make_metadata(dtype: Any, shape: Optional[Tuple[int, ...]], encoding: Option
 def arrow_meta(field: Any) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[str]]:
     """``(dtype, shape, encoding)`` of one sample of an Arrow field.
 
-    Field metadata wins; otherwise they come from the Arrow type.
+    Field metadata wins; a part that it does not give comes from the Arrow type.
     """
     np = np_module()
     pa = arrow_module()
     meta = field_metadata(field)
     encoding = meta.get(META_ENCODING)
-    shape, shape_known = decode_shape(meta.get(META_SHAPE))
+    shape = decode_shape(meta.get(META_SHAPE))
     if encoding == ENCODING_STRING_TENSOR and shape is None:
         raise ValueError(f"column {field.name!r}: string_tensor requires a sample shape")
     dtype = np.dtype(meta[META_DTYPE]) if META_DTYPE in meta else None
@@ -104,13 +101,11 @@ def arrow_meta(field: Any) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[str
             encoding = ENCODING_STRING_LIST
     if dtype is None:
         dtype = _type_dtype(typ)
-    if not shape_known:
+    if shape is None:
         if isinstance(typ, pa.FixedShapeTensorType):
             shape = tuple(int(n) for n in typ.shape)
         elif _is_scalar_type(typ) and dtype is not None:
             shape = ()
-        else:
-            shape = None
     return dtype, shape, encoding
 
 
