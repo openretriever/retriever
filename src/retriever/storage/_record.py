@@ -15,7 +15,7 @@ from typing import Any, NamedTuple
 from retriever._internal.optional import arrow_module, np_module
 from retriever._internal.sample_values import CONVERT_ERRORS
 from retriever.config import _validate_recorded_run_target
-from retriever.storage._arrow import ENCODING_JSON, make_metadata
+from retriever.storage._arrow import ENCODING_JSON, make_metadata, write_table
 from retriever.storage._core import ROWS_FILE, Storage
 from retriever.storage._format import RECORDED_EVENTS_FORMAT, recorded_run_metadata
 
@@ -219,18 +219,17 @@ class RowRecorder:
                 arrow = table.to_arrow()
             except CONVERT_ERRORS:
                 arrow = _json_fallback(table, notes)
-            Storage.from_arrow(arrow, backend="arrow").save(staging / ROWS_FILE, compression=self._compression)
+            write_table(staging / ROWS_FILE, arrow, self._compression)
             if items:
                 metadata = recorded_run_metadata(time="time", fmt=RECORDED_EVENTS_FORMAT)
                 pa = arrow_module()
                 values, field_metadata, has_repr = _json_column(items)
                 if has_repr:
                     notes.append("some event payloads are stored with repr text")
-                schema = pa.schema([pa.field("row", pa.int64()), pa.field("time", pa.float64()),
-                                    pa.field("item", values.type, metadata=field_metadata)], metadata=metadata)
-                events = pa.Table.from_arrays([indices, times, values], schema=schema)
-                sidecar = Storage.from_arrow(events, backend="arrow")
-                sidecar.save(staging / "events.arrow", compression=self._compression)
+                schema = pa.schema([("row", pa.int64()), ("time", pa.float64())], metadata=metadata)
+                sidecar = Storage.from_arrow(pa.table([indices, times], schema=schema), backend="arrow").to_arrow()
+                sidecar = sidecar.append_column(pa.field("item", values.type, metadata=field_metadata), values)
+                write_table(staging / "events.arrow", sidecar, self._compression)
             _validate_recorded_run_target(self._path)
             try:
                 staging.rename(self._path)

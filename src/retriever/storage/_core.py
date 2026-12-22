@@ -1099,12 +1099,7 @@ class Storage:
         if p.suffix == ".npz":
             self._save_npz(p, compressed=compression is not None)
             return
-        pa = arrow_module()
-        table = self.to_arrow()
-        comp = None if compression in (None, "none", "uncompressed") else compression
-        opts = pa.ipc.IpcWriteOptions(compression=comp)
-        with pa.ipc.new_file(str(p), table.schema, options=opts) as writer:
-            writer.write_table(table, max_chunksize=max(1, table.num_rows))
+        _arrow.write_table(p, self.to_arrow(), compression)
 
     def _save_npz(self, path: Path, *, compressed: bool) -> None:
         np = np_module()

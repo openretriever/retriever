@@ -427,3 +427,31 @@ def test_row_recorder_rejects_a_row_that_is_not_a_mapping(tmp_path, row):
         with pytest.raises(ValueError, match="expected a mapping"):
             writer.append(row)
     assert writer.close().rows == 1
+
+
+def test_row_recorder_does_not_join_the_chunks_of_a_text_column(tmp_path, monkeypatch):
+    # Arrow splits text above 2 GB into chunks, and one string array cannot hold them all.
+    pa = pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    path, array = tmp_path / "run", pa.array
+
+    def chunked(values, type=None, **kwargs):
+        if type != pa.string():
+            return array(values, type=type, **kwargs)
+        return pa.chunked_array([array([value], type=type) for value in values])
+
+    writer = RowRecorder(path)
+    for t, mixed in enumerate([1, "a"]):
+        writer.append({"time_s": t, "text": f"row {t}", "mixed": mixed})
+        writer.event({"n": t})
+    monkeypatch.setattr(pa, "array", chunked)
+    with pytest.warns(RuntimeWarning, match="'mixed' is stored as JSON text"):
+        writer.close()
+    monkeypatch.undo()
+    for name in ("rows.arrow", "events.arrow"):
+        with pa.ipc.open_file(str(path / name)) as file:
+            assert file.num_record_batches == 2
+    trace = open_arrow_trace(path, mmap=False)
+    assert (trace.rows["text"].tolist(), trace.rows["mixed"].tolist()) == (["row 0", "row 1"], [1, "a"])
+    assert trace.events["item"].tolist() == [{"n": 0}, {"n": 1}]

@@ -73,6 +73,15 @@ def decode_shape(text: Optional[str]) -> Optional[Tuple[int, ...]]:
     return None if value is None else tuple(int(n) for n in value)
 
 
+def write_table(path: Any, table: Any, compression: Optional[str]) -> None:
+    """Write an Arrow IPC file with one record batch, or with several when a column has several chunks."""
+    pa = arrow_module()
+    comp = None if compression in (None, "none", "uncompressed") else compression
+    opts = pa.ipc.IpcWriteOptions(compression=comp)
+    with pa.ipc.new_file(str(path), table.schema, options=opts) as writer:
+        writer.write_table(table, max_chunksize=max(1, table.num_rows))
+
+
 def make_metadata(dtype: Any, shape: Optional[Tuple[int, ...]], encoding: Optional[str] = None) -> Dict[str, str]:
     meta = {META_SHAPE: encode_shape(shape)}
     if dtype is not None:
