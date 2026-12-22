@@ -26,6 +26,11 @@ under "Changed" or "Breaking changes".
   `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
   `DeprecationWarning` shims.
 
+### Fixed
+
+- The same-tick cycle message no longer suggests `Prev()` on the only live
+  trigger input of a node. It says so when no single edge is safe to mark.
+
 ## [0.2.0] — Unreleased
 
 ### Added

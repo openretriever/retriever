@@ -143,6 +143,87 @@ def test_warn_per_group_and_keep_legacy_order():
     assert "pipe.connect(b, a" not in message
 
 
+def loop_hint(clock_a, clock_b, *, mode="strict", back=Latest(), parallel=False, relay=False):
+    """Build A -> B -> A and return the pipeline with the cycle message, if any."""
+    pipe = Pipeline(cycles=mode)
+    a, b = (Add() @ clock_a).named("A"), (Add() @ clock_b).named("B")
+    pipe.connect(a, b, sync=Latest())
+    if parallel:
+        pipe.connect(a, b, map={"value": "extra"}, sync=Latest())
+    pipe.connect(b, a, sync=back)
+    if relay:
+        c = (Relay() @ Trigger("value")).named("C")
+        pipe.connect(b, c, sync=Latest())
+        pipe.connect(c, b, map={"value": "extra"}, sync=Latest())
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        try:
+            pipe.validate()
+        except FlowError as err:
+            return pipe, str(err)
+    return pipe, str(seen[0].message) if seen else None
+
+
+@pytest.mark.parametrize("mode", ["warn", "strict"])
+@pytest.mark.parametrize("trigger, parallel", [
+    (Trigger("value"), False),
+    # An unconnected trigger port may stay silent, so it does not make A -> B safe.
+    (Trigger("value", "extra"), False),
+    # Two edges into one Trigger node: each looks safe alone, but not together.
+    (Trigger("value", "extra"), True),
+])
+def test_cycle_hint_keeps_the_trigger_node_running(mode, trigger, parallel):
+    _, message = loop_hint(Rate(10), trigger, mode=mode, parallel=parallel)
+    assert "B.value -> A.value: pipe.connect(b, a, sync=Prev())" in message
+    assert "pipe.connect(a, b" not in message
+    fixed, message = loop_hint(Rate(10), trigger, mode=mode, back=Prev(), parallel=parallel)
+    assert message is None
+    assert [fixed.step(now=t).executed for t in (1, 2)] == [["A", "B"]] * 2
+
+
+def test_cycle_hint_ignores_a_trigger_input_that_depends_on_the_same_node():
+    # C runs only after B, so C cannot wake B once A -> B is delayed.
+    _, message = loop_hint(Rate(10), Trigger("value", "extra"), mode="warn", relay=True)
+    assert "pipe.connect(b, a, sync=Prev())" in message
+    assert "pipe.connect(a, b" not in message
+
+
+def test_cycle_hint_counts_two_sources_of_one_trigger_port_as_one_input():
+    def loop(back):
+        pipe = Pipeline(cycles="strict")
+        a, b = (Add() @ Rate(10)).named("A"), (Add() @ Trigger("value")).named("B")
+        c = (Source() @ Rate(10)).named("C")
+        pipe.connect(a, b, sync=Latest())
+        pipe.connect(c, b, sync=Latest())
+        pipe.connect(b, a, sync=back)
+        pipe.connect(c, a, sync=back)
+        return pipe
+
+    # Edges into one port share one sync policy, so C -> B cannot stay Latest() alone.
+    with pytest.raises(FlowError) as err:
+        loop(Latest()).validate()
+    assert "pipe.connect(a, b" not in str(err.value)
+    assert "pipe.connect(b, a, sync=Prev())" in str(err.value)
+    assert "pipe.connect(c, a, sync=Prev())" in str(err.value)
+    assert set(loop(Prev()).step(now=1).executed) == {"A", "B", "C"}
+
+
+def test_cycle_hint_says_when_no_single_edge_is_safe():
+    for mode in ("warn", "strict"):
+        _, message = loop_hint(Trigger("value"), Trigger("value"), mode=mode)
+        assert "no single edge is safe to mark sync=Prev()" in message
+        assert "clock-driven" in message
+        assert "pipe.connect(" not in message
+
+
+def test_cycle_hint_allows_for_a_trigger_input_fed_from_outside():
+    clocks = Trigger("value"), Trigger("value", "extra")
+    _, message = loop_hint(*clocks, mode="warn")
+    assert "if unconnected trigger inputs are fed from outside the pipeline" in message
+    assert "pipe.connect(a, b, sync=Prev())" in message
+    assert "pipe.connect(b, a" not in message
+
+
 def test_unmarked_cycle_still_builds_and_steps_as_before():
     class Counter(Flow[Value, Value]):
         def reset(self):

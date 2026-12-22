@@ -286,41 +286,90 @@ class PipelineBuilder:
         )
         return graph
 
-    def _check_cycles(self, graph: PipelineGraph, trigger_nodes: set) -> None:
+    def _check_cycles(self, graph: PipelineGraph, triggers: Dict[str, Set[str]]) -> None:
+        """Warn about or reject same-tick cycles.
+
+        ``triggers`` maps each node with no clock of its own to its trigger ports.
+        """
         from keyword import iskeyword
+        from retriever.flow.adapter import has_strict_prefix
 
-        for cycle, backward in graph.same_tick_cycle_hints():
-            def handle_name(node):
-                name = node.lower()
-                if name.isidentifier() and not iskeyword(name) and name != "pipe":
-                    return name
-                return f"pipe.get_handle_for_node({node!r})"
-
-            hints = []
-            for e in backward:
-                src, dst = e.src_node, e.dst_node
-                matching = graph.nodes[src].output_ports.keys() & graph.nodes[dst].input_ports.keys()
-                mapping = "" if e.src_port == e.dst_port and matching == {e.src_port} else (
-                    f"map={{{e.src_port!r}: {e.dst_port!r}}}, "
-                )
-                hints.append(f"{src}.{e.src_port} -> {dst}.{e.dst_port}: "
-                             f"pipe.connect({handle_name(src)}, {handle_name(dst)}, {mapping}sync=Prev())")
-            message = (f"Same-tick data cycle: {' -> '.join(cycle)}; "
-                       "backward edges in the legacy step order (candidates for sync=Prev()). "
-                       "Edit the existing connections (handles shown by node name): " + "; ".join(hints))
-            if self._cycles == "strict":
-                raise FlowError(ErrCode.FLOW_CONNECTION_INVALID, message)
-            warnings.warn(message, UserWarning, stacklevel=3)
-
-        if self._cycles == "strict" and trigger_nodes:
+        # Check this first: in such a loop, no Prev() edge makes the graph valid.
+        if self._cycles == "strict" and triggers:
             trigger_graph = PipelineGraph()
-            trigger_graph.nodes = {n: graph.nodes[n] for n in trigger_nodes}
+            trigger_graph.nodes = {n: graph.nodes[n] for n in triggers}
             trigger_graph.edges = [e for e in graph.edges
-                                   if e.src_node in trigger_nodes and e.dst_node in trigger_nodes]
+                                   if e.src_node in triggers and e.dst_node in triggers]
             for group in trigger_graph.get_cycles():
                 raise FlowError(ErrCode.FLOW_CONNECTION_INVALID,
                                 f"Feedback loop among {', '.join(sorted(group))} needs a clock-driven node; "
+                                "no single edge is safe to mark sync=Prev(), because "
                                 "Prev() is sampled but never triggers its consumer.")
+
+        def target(e):
+            return e.dst_node, IR.get_logical_port(e.dst_port)
+
+        same_tick = [e for e in graph.edges if not has_strict_prefix(e.metadata.get("adapter", {}))]
+        trigger_ports = {(n, port) for n, ports in triggers.items() for port in ports}
+        wakes = [e for e in same_tick if target(e) in trigger_ports]
+        unconnected = trigger_ports - set(map(target, graph.edges))
+
+        def with_shared_ports(edges):
+            """Add the other edges into the same ports, since one port has one sync policy."""
+            ports = set(map(target, edges))
+            return [e for e in same_tick if target(e) in ports]
+
+        def keeps_running(delayed, external=False):
+            """Whether every consumer still gets a live trigger once ``delayed`` edges use Prev()."""
+            running = graph.nodes.keys() - triggers.keys()
+            if external:
+                running |= {n for n, _ in unconnected}
+            rest = [e for e in wakes if e not in delayed]
+            while woken := {e.dst_node for e in rest if e.src_node in running} - running:
+                running |= woken
+            return all(e.dst_node in running for e in wakes if e in delayed)
+
+        def handle_name(node):
+            name = node.lower()
+            if name.isidentifier() and not iskeyword(name) and name != "pipe":
+                return name
+            return f"pipe.get_handle_for_node({node!r})"
+
+        def hint(e):
+            src, dst = e.src_node, e.dst_node
+            matching = graph.nodes[src].output_ports.keys() & graph.nodes[dst].input_ports.keys()
+            mapping = "" if e.src_port == e.dst_port and matching == {e.src_port} else (
+                f"map={{{e.src_port!r}: {e.dst_port!r}}}, "
+            )
+            return (f"{src}.{e.src_port} -> {dst}.{e.dst_port}: "
+                    f"pipe.connect({handle_name(src)}, {handle_name(dst)}, {mapping}sync=Prev())")
+
+        for cycle, backward in graph.same_tick_cycle_hints():
+            message = f"Same-tick data cycle: {' -> '.join(cycle)}; "
+            backward = with_shared_ports(backward)
+            edit = "Edit the existing connections (handles shown by node name): "
+            if keeps_running(backward):
+                message += ("backward edges in the legacy step order (candidates for sync=Prev()). "
+                            + edit + "; ".join(map(hint, backward)))
+            else:
+                # Delay one step of the cycle instead, with all of its parallel edges.
+                hops = [with_shared_ports(e for e in same_tick if (e.src_node, e.dst_node) == pair)
+                        for pair in zip(cycle, cycle[1:])]
+                condition = ""
+                options = [hop for hop in hops if keeps_running(hop)]
+                if not options:
+                    condition = " if unconnected trigger inputs are fed from outside the pipeline"
+                    options = [hop for hop in hops if keeps_running(hop, external=True)]
+                if options:
+                    message += (f"mark one of these sync=Prev(); each keeps its consumer running{condition}. "
+                                + edit + "; or ".join(" and ".join(map(hint, hop)) for hop in options))
+                else:
+                    message += ("no single edge is safe to mark sync=Prev(), because Prev() never triggers "
+                                "its consumer and each edge is a node's only live trigger input. "
+                                "Make one node in the cycle clock-driven, for example with Rate.")
+            if self._cycles == "strict":
+                raise FlowError(ErrCode.FLOW_CONNECTION_INVALID, message)
+            warnings.warn(message, UserWarning, stacklevel=3)
 
     def _extract_ports(
         self, io_types: Union[Type, Tuple[Type, ...]]
@@ -592,9 +641,10 @@ class PipelineBuilder:
         if ir.has_previous_edges():
             ir.version = "1.1.0"
         if self._cycles == "strict" or not _lowering_child.get():
+            clocks = {n.id: n.config.get("clock") or {} for n in ir.nodes}
             self._check_cycles(check_graph, {
-                n.id for n in ir.nodes
-                if {"Trigger", "Synchronized"}.intersection(n.config.get("clock") or {})
+                node: set(clock[kind]["fields"]) for node, clock in clocks.items()
+                for kind in ("Trigger", "Synchronized") if kind in clock
             })
 
         logger.info(
