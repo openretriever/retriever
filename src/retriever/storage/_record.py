@@ -80,20 +80,46 @@ def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
     """One JSON text per value, its field metadata, and whether any part became ``repr`` text."""
     has_repr = False
 
-    def default(item: Any) -> Any:
+    def text_of(item: Any) -> str:
         nonlocal has_repr
-        if hasattr(item, "tolist"):
-            return item.tolist()
         has_repr = True
         return _repr(item)
+
+    def default(item: Any) -> Any:
+        try:
+            plain = item.tolist()
+            if type(plain) is not type(item):  # a np.longdouble gives itself
+                return plain
+        except CONVERT_ERRORS:
+            pass
+        return text_of(item)
+
+    def key_text(key: Any) -> str:
+        try:
+            return json.dumps({key: 0})[1:-4]
+        except CONVERT_ERRORS:  # for example a tuple
+            return json.dumps(text_of(key))
+
+    def dump(value: Any) -> str:
+        """JSON text of ``value``, split into its parts only where JSON refuses the whole."""
+        try:
+            return json.dumps(value, default=default)
+        except RecursionError:
+            raise
+        except CONVERT_ERRORS:  # a dict key, or an int above the digit limit
+            pass
+        if isinstance(value, dict):
+            return "{" + ", ".join([f"{key_text(key)}: {dump(item)}" for key, item in value.items()]) + "}"
+        if isinstance(value, (list, tuple)):
+            return "[" + ", ".join([dump(item) for item in value]) + "]"
+        return dump(default(value))
 
     texts = []
     for value in values:
         try:
-            text = json.dumps(value, default=default)
-        except CONVERT_ERRORS:  # for example a tuple as a dict key
-            has_repr = True
-            text = json.dumps(_repr(value))
+            text = dump(value)
+        except CONVERT_ERRORS:  # nested too deep
+            text = json.dumps(text_of(value))
         texts.append(None if value is None else text)
     pa = arrow_module()
     return pa.array(texts, type=pa.string()), make_metadata(None, None, ENCODING_JSON), has_repr
@@ -121,9 +147,10 @@ class RowRecorder:
     ``close()`` joins nested keys with ``.`` to name the columns. A key that is
     not a string is stored as its ``repr`` text, and a name that another path
     already has gets a trailing ``_``. A column with no common Arrow type is
-    stored as JSON text. There a value that JSON cannot hold, such as ``bytes``,
-    becomes its ``repr`` text, or its type name when ``repr`` fails. A dict key
-    becomes text, so the keys ``1`` and ``"1"`` of one dict read back as one key.
+    stored as JSON text. There each part that JSON cannot hold, such as ``bytes``
+    or a tuple as a dict key, becomes its ``repr`` text, or its type name when
+    ``repr`` fails. The other parts keep their data. A dict key becomes text,
+    so the keys ``1`` and ``"1"`` of one dict read back as one key.
     ``close()`` names these columns in a warning after it saves the recording.
 
     Buffered rows and events are lost if the process crashes before ``close()``.

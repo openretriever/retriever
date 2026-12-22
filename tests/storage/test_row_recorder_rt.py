@@ -262,7 +262,7 @@ class _NoNumpy:
     ([[_NoNumpy(1.)], [_NoNumpy(2.), 3.]], [[1.], [2., 3.]], "JSON text"),
     ([b"\x00", 1], [repr(b"\x00"), 1], "JSON text with repr text"),
     ([1 + 2j, 3.], ["(1+2j)", 3.], "JSON text with repr text"),
-    ([[{(1, 2): 3}], 4], ["[{(1, 2): 3}]", 4], "JSON text with repr text"),
+    ([[{(1, 2): 3}], 4], [[{"(1, 2)": 3}], 4], "JSON text with repr text"),
 ])
 def test_row_recorder_saves_a_column_without_a_common_type_as_json(tmp_path, values, saved, note):
     pytest.importorskip("pyarrow")
@@ -295,7 +295,7 @@ def test_row_recorder_saves_events_that_json_cannot_hold(tmp_path):
         assert writer.close() == RecordReceipt(path, 1, 4)
     trace = open_arrow_trace(path)
     assert trace.rows["u"].tolist() == [1]
-    assert trace.events["item"].tolist() == [{"kind": "ok"}, None, {"raw": repr(b"x"), "n": 2}, "{(1, 2): 3}"]
+    assert trace.events["item"].tolist() == [{"kind": "ok"}, None, {"raw": repr(b"x"), "n": 2}, {"(1, 2)": 3}]
 
 
 def test_row_recorder_saves_before_it_warns(tmp_path):
@@ -455,3 +455,28 @@ def test_row_recorder_does_not_join_the_chunks_of_a_text_column(tmp_path, monkey
     trace = open_arrow_trace(path, mmap=False)
     assert (trace.rows["text"].tolist(), trace.rows["mixed"].tolist()) == (["row 0", "row 1"], [1, "a"])
     assert trace.events["item"].tolist() == [{"n": 0}, {"n": 1}]
+
+
+@pytest.mark.parametrize(("part", "saved"), [
+    ({(0, 1): 2, 3: 4}, {"(0, 1)": 2, "3": 4}),
+    ({(0, 1): np.arange(2000)}, {"(0, 1)": list(range(2000))}),
+    ({10**5000: 1}, {"<int>": 1}),
+    ((5, 10**5000), [5, "<int>"]),
+    (np.longdouble(1), repr(np.longdouble(1))),
+    (np.array([{(0, 1): 2}, 3], dtype=object), [{"(0, 1)": 2}, 3]),
+    (_Raises(ValueError), "<_Raises>"),
+], ids=["tuple-key", "array-under-tuple-key", "int-key", "int", "longdouble", "object-array", "no-text"])
+def test_row_recorder_changes_only_the_parts_that_json_refuses(tmp_path, part, saved):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    path, image = tmp_path / "run", np.arange(48 * 64).reshape(48, 64)
+    writer = RowRecorder(path)
+    writer.append({"time_s": 0., "x": [{"image": image, "note": "grasp", "part": part}]})
+    writer.event({"image": image, "note": "grasp", "part": part})
+    with pytest.warns(RuntimeWarning, match="'x' is stored as JSON text with repr text; some event payloads"):
+        writer.close()
+    trace = open_arrow_trace(path)
+    expected = {"image": image.tolist(), "note": "grasp", "part": saved}
+    assert trace.events["item"].tolist() == [expected]
+    assert trace.rows["x"].tolist() == [[expected]]
