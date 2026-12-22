@@ -187,3 +187,51 @@ def test_row_recorder_event_snapshots_mutable_elements_in_masked_object_array(tm
 
     trace = open_arrow_trace(path)
     assert trace.events["item"].tolist() == [[{"v": [1]}, None]]
+
+
+@pytest.mark.parametrize(("values", "dtype"), [
+    ([0, .5], "float64"),
+    ([1, None, 2.5], "float64"),
+    ([1., np.float64(2.)], "float64"),
+    ([np.float32(.1), .25], "float64"),
+    ([1, np.int64(2)], "int64"),
+    ([True, np.bool_(False)], "bool"),
+    ([True, 2], "int64"),  # a flag that turns into a number is stored as a number
+])
+def test_row_recorder_keeps_a_scalar_column_that_changes_numeric_type(tmp_path, values, dtype):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RecordReceipt, RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    with RowRecorder(path) as writer:
+        for t, value in enumerate(values):
+            writer.append({"time_s": t, "u": value, "other": t})
+    assert writer.close() == RecordReceipt(path, len(values), 0)
+    rows = open_arrow_trace(path).rows
+    assert rows["u"].dtype == np.dtype(dtype)
+    assert rows["u"].tolist() == values
+    assert rows["other"].tolist() == list(range(len(values)))
+
+
+def test_row_recorder_keeps_nan_in_a_column_that_changes_numeric_type(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    path = tmp_path / "run"
+    with RowRecorder(path) as writer:
+        for t, value in enumerate([math.nan, 3]):
+            writer.append({"time_s": t, "u": value})
+    first, second = open_arrow_trace(path).rows["u"].tolist()
+    assert math.isnan(first) and second == 3.
+
+
+@pytest.mark.parametrize("values", [
+    [2**53 + 1, .5], [np.int64(2**53 + 1), .5], [np.uint64(2**64 - 1), np.int64(-1)], [1, 2**64 - 1], [2**64, 1],
+])
+def test_storage_save_does_not_round_mixed_numbers(tmp_path, values):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import Storage
+
+    table = Storage.from_pylists([0., 1.], {"u": values})
+    with pytest.raises(TypeError, match="encoding='json'"):
+        table.save(tmp_path / "rows.arrow")

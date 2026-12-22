@@ -26,6 +26,12 @@ under "Changed" or "Breaking changes".
   `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
   `DeprecationWarning` shims.
 
+### Fixed
+
+- `RowRecorder.close()` and `Storage.save()` store a scalar column whose numeric
+  type changes between rows (`0`, then `0.5`) with one exact common dtype. A
+  `bool` mixed with numbers is stored as a number.
+
 ## [0.2.0] — Unreleased
 
 ### Added

@@ -372,6 +372,7 @@ def numpy_to_column(
 
     Multidimensional object-string arrays keep their sample shape in field metadata.
     For one-dimensional object arrays, all ``str`` (or ``None``) gives a string column.
+    Numbers of different types give a primitive column of their common dtype when it holds every value exactly.
     Numeric sequences and lists of strings give variable-length ``list<T>`` columns.
     The ``"string_list"`` encoding preserves the list type when no string items are present.
     ``encoding="json"`` stores one JSON text per row for any other values.
@@ -503,8 +504,18 @@ def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[s
         if kinds and kinds <= set("biuf") and all(r.ndim == 1 for r in rows if r is not None):
             item_dtype = np.result_type(*[r.dtype for r in rows if r is not None])
             return _list_column(rows, item_dtype), make_metadata(item_dtype, None)
+    if present and all(isinstance(v, (int, float, np.number, np.bool_)) for v in present):
+        # Numbers whose type changed between rows: use the common dtype if it holds every value exactly.
+        common = np.asarray(present)
+        exact = [v.item() if isinstance(v, np.generic) else v for v in present]
+        if common.dtype.kind in "biuf" and all(a == b or b != b for a, b in zip(common.tolist(), exact)):
+            missing = np.array([v is None for v in items])
+            column = np.zeros(len(items), dtype=common.dtype)
+            column[~missing] = common
+            return numpy_to_column(np.ma.array(column, mask=missing))
     raise TypeError(
-        "object column values must all be strings, 1-D numeric sequences, or lists of strings; "
+        "object column values must all be strings, numbers with an exact common dtype, "
+        "1-D numeric sequences, or lists of strings; "
         "pass encoding='json' to store other Python values as JSON text"
     )
 
