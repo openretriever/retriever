@@ -368,6 +368,11 @@ class PipelineStepper:
 
         self._initialized = False
         self._now: Optional[float] = None
+        # step(dt=...) counts from an anchor. Adding dt to a Unix time again and
+        # again loses up to 1.2e-7 s at each step.
+        self._anchor = 0.0
+        self._elapsed = 0.0
+        self._elapsed_error = 0.0
         self._logical_start_time: Optional[float] = None
         self._prev_rate_now: float | None = None
 
@@ -514,20 +519,28 @@ class PipelineStepper:
 
     def _compute_now(self, *, now: Optional[float], dt: Optional[float]) -> float:
         if now is not None:
-            self._now = float(now)
-            return self._now
+            return self._set_anchor(float(now))
 
         if dt is not None:
             if self._logical_start_time is None:
                 self._logical_start_time = time.time()
             if self._now is None:
-                self._now = self._logical_start_time
-            self._now = self._now + float(dt)
+                self._set_anchor(self._logical_start_time)
+            # Kahan summation: the error does not grow with the number of steps.
+            step = float(dt) - self._elapsed_error
+            elapsed = self._elapsed + step
+            self._elapsed_error = (elapsed - self._elapsed) - step
+            self._elapsed = elapsed
+            self._now = self._anchor + elapsed
             return self._now
 
-        self._now = time.time()
-        self._logical_start_time = self._now
-        return self._now
+        self._logical_start_time = time.time()
+        return self._set_anchor(self._logical_start_time)
+
+    def _set_anchor(self, now: float) -> float:
+        self._now = self._anchor = now
+        self._elapsed = self._elapsed_error = 0.0
+        return now
 
     def inject_input(
         self,
