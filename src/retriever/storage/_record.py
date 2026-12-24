@@ -51,15 +51,23 @@ def _repr(value: Any) -> str:
 
 
 def _flat_rows(rows: list[dict], time: str, notes: list[str]) -> Iterator[dict[str, Any]]:
-    """Yield each row with one column name per key path, and note each path whose name is not its keys joined."""
-    names, used = {(time,): time}, {time}
+    """Yield each row with one column name per key path.
+
+    Note each path whose name is not its keys joined, and each empty mapping, which adds no column.
+    """
+    names, used, empty = {(time,): time}, {time}, set()
 
     def leaves(row: dict, prefix: tuple = ()) -> Iterator[tuple[tuple, Any]]:
         for key, value in row.items():
-            if isinstance(value, dict):
-                yield from leaves(value, (*prefix, key))
-            else:
-                yield (*prefix, key), value
+            path = (*prefix, key)
+            if not isinstance(value, dict):
+                yield path, value
+            elif value:
+                yield from leaves(value, path)
+            elif path not in empty:
+                empty.add(path)
+                name = ".".join(key if isinstance(key, str) else _repr(key) for key in path)
+                notes.append(f"the empty mapping {name!r} is not stored and reads back as missing")
 
     for row in rows:
         flat = {}
@@ -128,6 +136,38 @@ def _json_column(values: list) -> tuple[Any, dict[str, str], bool]:
     return pa.array(texts, type=pa.string()), make_metadata(None, None, ENCODING_JSON), has_repr
 
 
+def _is_rounded(value: Any, dtype: Any) -> bool:
+    """Whether an int in ``value`` changes when it is stored as the float ``dtype``."""
+    np = np_module()
+    if isinstance(value, (list, tuple)):
+        return any(type(item) is not float and _is_rounded(item, dtype) for item in value)
+    if hasattr(value, "__array__") and not isinstance(value, np.generic):
+        value = np.asarray(value)
+        if value.dtype.kind == "O":
+            return _is_rounded(value.tolist(), dtype)
+        if value.dtype.kind not in "iu":
+            return False
+        exact = 2 ** (np.finfo(dtype).nmant + 1)  # every int up to here is exact
+        return any(_is_rounded(item, dtype) for item in value[(value > exact) | (value < -exact)].tolist())
+    if isinstance(value, (int, np.integer)):
+        return int(dtype.type(value)) != int(value)
+    return False
+
+
+def _rounded_columns(table: Storage, schema: Any) -> Iterator[tuple[str, Any]]:
+    """Each column of ``table`` with an int that ``schema`` rounds, and the float dtype there."""
+    pa = arrow_module()
+    for name in table.names[1:]:
+        kind = schema.field(name).type
+        kind = getattr(kind, "storage_type", kind)
+        while hasattr(kind, "value_type"):
+            kind = kind.value_type
+        if pa.types.is_floating(kind):
+            dtype = np_module().dtype(kind.to_pandas_dtype())
+            if any(_is_rounded(value, dtype) for value in table[name].tolist()):
+                yield name, dtype
+
+
 def _json_fallback(table: Storage, notes: list[str]) -> Any:
     """The Arrow table, with JSON text for each column that Arrow refuses and a note for each such column."""
     pa = arrow_module()
@@ -154,11 +194,10 @@ class RowRecorder:
     already has gets a trailing ``_``. A column with no common Arrow type is
     stored as JSON text. There each part that JSON cannot hold, such as ``bytes``
     or a tuple as a dict key, becomes its ``repr`` text, or its type name when
-    ``repr`` fails. The other parts keep their data. A dict key becomes text,
-    so the keys ``1`` and ``"1"`` of one dict read back as one key.
-    ``close()`` names these columns in a warning after it saves the recording.
-    Some losses give no warning. For example, an empty mapping adds no column,
-    and an int beyond 2**53 in a column of number lists can be rounded.
+    ``repr`` fails. A dict key becomes text, so the keys ``1`` and ``"1"`` of one
+    dict read back as one key. ``close()`` names these columns in a warning after
+    it saves the recording. It also names each column that rounds an int because
+    it holds floats too, and each empty mapping, which adds no column.
 
     Buffered rows and events are lost if the process crashes before ``close()``.
     Use ``keep_last_s`` to bound the time window retained in memory for long runs.
@@ -255,6 +294,8 @@ class RowRecorder:
                 raise
             except Exception:
                 arrow = _json_fallback(table, notes)
+            notes += [f"column {name!r} rounds an int, because it is stored as {dtype}"
+                      for name, dtype in _rounded_columns(table, arrow.schema)]
             write_table(staging / ROWS_FILE, arrow, self._compression)
             if items:
                 metadata = recorded_run_metadata(time="time", fmt=RECORDED_EVENTS_FORMAT)

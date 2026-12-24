@@ -567,3 +567,85 @@ def test_row_recorder_changes_only_the_parts_that_json_refuses(tmp_path, part, s
     expected = {"image": image.tolist(), "note": "grasp", "part": saved}
     assert trace.events["item"].tolist() == [expected]
     assert trace.rows["x"].tolist() == [[expected]]
+
+
+BIG = 2**53 + 1
+STAMP = 1_797_000_000_123_456_789
+
+
+def _saved(path, values):
+    """Record one value of ``q`` per row; return the reopened rows and the warning texts."""
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with RowRecorder(path) as writer:
+            for i, value in enumerate(values):
+                writer.append({"time_s": float(i), **value})
+    assert all(w.category is RuntimeWarning for w in caught)
+    return open_arrow_trace(path).rows, [str(w.message) for w in caught]
+
+
+@pytest.mark.parametrize("values", [
+    [[STAMP, 0.5]],
+    [[BIG], [0.5, 0.75]],
+    [[0.5, 0.75], [1], [BIG], [BIG + 2]],
+    [[None, BIG], [0.5]],
+    [np.array([BIG]), np.array([0.5])],
+    [np.array([2**63 + 1], dtype=np.uint64), np.array([-1])],
+], ids=["one list", "two rows", "later row", "masked item", "arrays", "uint64 beside int64"])
+def test_close_warns_once_when_a_column_rounds_an_int(tmp_path, values):
+    pytest.importorskip("pyarrow")
+    _, texts = _saved(tmp_path / "run", [{"body": {"q": value}, "ok": 1} for value in values])
+    assert texts == ["RowRecorder: column 'body.q' rounds an int, because it is stored as float64"]
+
+
+@pytest.mark.parametrize("values", [
+    [[STAMP], [STAMP + 1]],
+    [[0.5], [1e300]],
+    [[1, 0.5], [2**53, -(2**53)]],
+    [[2**60, 0.5]],
+    [np.array([STAMP]), np.array([BIG])],
+    [np.array([3], dtype=np.int8), np.array([0.5], dtype=np.float16)],
+    [STAMP, None, BIG],
+    [["a"], ["b", "c"]],
+    [[], [0.5]],
+    [[True, False], [True]],
+], ids=["ints", "floats", "small ints", "exact power", "int arrays", "float16", "scalars", "text", "empty list", "bools"])
+def test_close_does_not_warn_when_every_value_is_kept(tmp_path, values):
+    pytest.importorskip("pyarrow")
+    rows, texts = _saved(tmp_path / "run", [{"q": value} for value in values])
+    assert texts == []
+    plain = [v.tolist() if isinstance(v, np.ndarray) else v for v in values]
+    assert [v.tolist() if isinstance(v, np.ndarray) else v for v in rows["q"].tolist()] == plain
+
+
+def test_close_names_each_empty_mapping_once(tmp_path):
+    pytest.importorskip("pyarrow")
+    rows, texts = _saved(tmp_path / "run", [
+        {"contacts": {}, "arm": {"grip": {}}}, {"contacts": {"left": 5}}, {"contacts": {}}, {},
+    ])
+    lost = "is not stored and reads back as missing"
+    assert texts == [f"RowRecorder: the empty mapping 'contacts' {lost}; the empty mapping 'arm.grip' {lost}"]
+    assert rows["contacts.left"].tolist() == [None, 5, None, None]
+    assert _saved(tmp_path / "absent", [{}, {"contacts": {"left": 5}}])[1] == []
+
+
+def test_close_warns_only_about_retained_rows_and_after_saving(tmp_path):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import RowRecorder, open_arrow_trace
+
+    writer = RowRecorder(tmp_path / "window", keep_last_s=0.)
+    writer.append({"time_s": 0., "q": [STAMP, 0.5], "contacts": {}})
+    writer.append({"time_s": 1., "q": [1, 0.5]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        writer.close()
+    writer = RowRecorder(tmp_path / "strict")
+    writer.append({"time_s": 0., "q": [STAMP, 0.5]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(RuntimeWarning, match="'q'"):
+            writer.close()
+    assert writer.close().rows == 1
+    assert open_arrow_trace(tmp_path / "strict").rows.num_rows == 1

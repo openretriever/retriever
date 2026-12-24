@@ -36,6 +36,8 @@ under "Changed" or "Breaking changes".
   has no form, and warns. It also keeps a row with a key that is not a string,
   or with a column name that another key path already has, under a changed name.
   `append()` rejects a row that is not a `Mapping`.
+- `RowRecorder.close()` also warns when a column rounds an int because it holds
+  floats too, and when an empty mapping is not stored.
 
 ## [0.2.0] — Unreleased
 
