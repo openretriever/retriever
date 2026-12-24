@@ -179,8 +179,9 @@ class MPEngine(ExecutionEngine):
         except BaseException:
             # The caller gets no engine back, so nobody else can stop the workers.
             logger.error("Start failed, stopping what already runs")
+            self._running = True  # The caller can stop() again if this cleanup is interrupted.
             try:
-                stop_executors(self.executors)
+                self.stop()
             except Exception:
                 logger.exception("Cleanup after the failed start failed too")
             raise

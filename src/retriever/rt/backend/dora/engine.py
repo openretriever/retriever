@@ -256,7 +256,7 @@ class DoraEngine(ExecutionEngine):
             # The caller gets no engine back, so nobody else can stop the workers. The
             # YAML stays: the user may need to read it, and start() can be tried again.
             logger.error("Start failed, stopping what already runs")
-            self._running = False
+            self._running = True  # The caller can stop() again if this cleanup is interrupted.
             try:
                 self._stop_what_runs(destroy=self.config.get("dora_fresh", False))
             except Exception:
@@ -424,7 +424,6 @@ class DoraEngine(ExecutionEngine):
             return
 
         logger.info("Stopping all executors")
-        self._running = False
         # Destroy dora runtime (optional, disabled by default)
         self._stop_what_runs(
             destroy=self.config.get("dora_destroy", False) or self.config.get("dora_fresh", False)
@@ -437,6 +436,7 @@ class DoraEngine(ExecutionEngine):
     def _stop_what_runs(self, destroy: bool) -> None:
         """Stop the workers and the dataflow, and the dora runtime if `destroy`."""
         stop_executors(self.executors)
+        self._running = False
         logger.info("All executors stopped")
         if self._dora_started:
             self._stop_dataflow()

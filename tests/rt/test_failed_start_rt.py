@@ -2,6 +2,7 @@
 """A backend that cannot start leaves nothing running."""
 
 import subprocess
+import sys
 import time
 
 import pytest
@@ -166,3 +167,29 @@ def test_a_stop_during_the_start_can_be_repeated():
         for executor in engine.executors:
             if executor.is_alive():
                 executor.terminate()
+
+
+@pytest.mark.parametrize("backend", ["multiprocessing", "dora"])
+def test_an_interrupted_cleanup_can_be_finished(backend, dora, monkeypatch):
+    if backend == "dora":
+        engine, commands = dora()
+    else:
+        engine, commands = MPEngine(graph(), {}), []
+        engine.build()
+    module = sys.modules[type(engine).__module__]
+    engine.executors[0].start = lambda: None
+    engine.executors[1].start = refuse(BlockingIOError("limit"))
+    calls = []
+
+    def interrupted_once(executors, **_):
+        calls.append(len(executors))
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(module, "stop_executors", interrupted_once)
+    with pytest.raises(KeyboardInterrupt):
+        engine.start()
+    engine.stop()
+    engine.stop()
+    assert calls == [2, 2]
+    assert backend != "dora" or commands[-1] == "stop"
