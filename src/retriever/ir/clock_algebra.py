@@ -59,10 +59,10 @@ def _rate_hz(ctype: Optional[str], params: Mapping) -> Optional[float]:
 def _tick_allowance(period: float, t: float) -> float:
     """Seconds around ``t`` that count as the same instant.
 
-    1e-9 s, or four float spacings where these are larger: two floats near a Unix time
+    1e-9 s, or eight float spacings where these are larger: two floats near a Unix time
     are at least 2.4e-7 s apart. Half a period is the limit, so ticks stay apart.
     """
-    return max(1e-9, min(4.0 * math.ulp(t), 0.5 * period))
+    return max(1e-9, min(8.0 * math.ulp(t), 0.5 * period))
 
 
 def _last_tick(hz: float, t: float) -> int:
@@ -107,7 +107,7 @@ class CoveringClock:
         """Rate ticks of the covering clock in [start, stop), phase 0, sorted, merged.
 
         Boundary events are data-dependent and are not listed. Two Rate ticks closer
-        than 1e-9 s, or than four float spacings at large times, count as one tick.
+        than 1e-9 s, or than eight float spacings at large times, count as one tick.
         """
         if stop <= start:
             return []
@@ -117,9 +117,9 @@ class CoveringClock:
                 continue
             period = 1.0 / hz
             # Same rounding on both ends, so adjacent windows never share a tick. The
-            # allowance is in ticks here: 1e-9, or four float spacings of the time.
+            # allowance is in ticks here: 1e-9, or eight float spacings of the time.
             k_first, k_stop = (
-                math.ceil(t / period - max(1e-9, min(4.0 * math.ulp(t) / period, 0.5)))
+                math.ceil(t / period - max(1e-9, min(8.0 * math.ulp(t) / period, 0.5)))
                 for t in (start, stop)
             )
             out.extend((k * period, hz, k) for k in range(k_first, k_stop))

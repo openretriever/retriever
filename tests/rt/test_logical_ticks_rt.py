@@ -59,7 +59,7 @@ def instants(rates, start, stop):
 
 def check(results, expected):
     assert [set(r.executed) for r in results] == [ran for _, ran in expected]
-    for result, (t, _) in zip(results, expected):
+    for result, (t, _) in zip(results, expected, strict=True):
         assert abs(result.now - float(t)) <= 2 * math.ulp(float(t))
 
 
@@ -168,7 +168,7 @@ def test_ticks_near_the_float_spacing_are_not_lost(start, rates):
     stop = start + min(2, 5000 / max(map(Fraction, rates)))
     results = sources(rates).run_logical(float(stop), start=float(start))
     assert all(r.executed for r in results)
-    assert all(a.now < b.now for a, b in zip(results, results[1:]))
+    assert all(a.now < b.now for a, b in zip(results, results[1:], strict=False))
     for hz in rates:
         assert sum(name(hz) in r.executed for r in results) == len(instants([hz], start, stop))
 
@@ -185,7 +185,7 @@ def test_twenty_minutes_of_windows_have_each_tick_once(start):
     start = Fraction(start)
     cover = CoveringClock(rates_hz=(30.0, 1000.0))
     edges = [float(start + Fraction(k, 10)) for k in range(12_001)]
-    count = sum(len(cover.ticks(a, b)) for a, b in zip(edges, edges[1:]))
+    count = sum(len(cover.ticks(a, b)) for a, b in zip(edges, edges[1:], strict=False))
     assert count == len(cover.ticks(edges[0], edges[-1])) == 1200 * (1000 + 30 - 10)
 
 
