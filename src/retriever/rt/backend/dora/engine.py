@@ -250,7 +250,20 @@ class DoraEngine(ExecutionEngine):
             return
 
         logger.info("Starting dora runtime")
+        try:
+            self._start_all()
+        except BaseException:
+            # The caller gets no engine back, so nobody else can stop the workers. The
+            # YAML stays: the user may need to read it, and start() can be tried again.
+            logger.error("Start failed, stopping what already runs")
+            self._running = False
+            try:
+                self._stop_what_runs(destroy=self.config.get("dora_fresh", False))
+            except Exception:
+                logger.exception("Cleanup after the failed start failed too")
+            raise
 
+    def _start_all(self) -> None:
         timeout = self.config.get("dora_timeout", 10)
 
         # Start dora runtime
@@ -411,21 +424,24 @@ class DoraEngine(ExecutionEngine):
             return
 
         logger.info("Stopping all executors")
-        stop_executors(self.executors)
         self._running = False
-        logger.info("All executors stopped")
-
-        # Stop dataflow
-        if self._dora_started:
-            self._stop_dataflow()
-
         # Destroy dora runtime (optional, disabled by default)
-        if self.config.get("dora_destroy", False) or self.config.get("dora_fresh", False):
-            self._destroy_dora_runtime()
+        self._stop_what_runs(
+            destroy=self.config.get("dora_destroy", False) or self.config.get("dora_fresh", False)
+        )
 
         # Cleanup temp files
         if not self.config.get("keep_yaml", False):
             self._cleanup_temp_files()
+
+    def _stop_what_runs(self, destroy: bool) -> None:
+        """Stop the workers and the dataflow, and the dora runtime if `destroy`."""
+        stop_executors(self.executors)
+        logger.info("All executors stopped")
+        if self._dora_started:
+            self._stop_dataflow()
+        if destroy:
+            self._destroy_dora_runtime()
 
     def _stop_dataflow(self) -> None:
         """Stop dora dataflow with 'dora stop --name <dataflow>'."""

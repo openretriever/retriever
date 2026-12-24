@@ -172,10 +172,18 @@ class MPEngine(ExecutionEngine):
             return
 
         logger.info("Starting all executors")
-
-        for executor in self.executors:
-            executor.start()
-            logger.info(f"Started executor: {executor.name} (PID: {executor.pid})")
+        try:
+            for executor in self.executors:
+                executor.start()
+                logger.info(f"Started executor: {executor.name} (PID: {executor.pid})")
+        except BaseException:
+            # The caller gets no engine back, so nobody else can stop the workers.
+            logger.error("Start failed, stopping what already runs")
+            try:
+                stop_executors(self.executors)
+            except Exception:
+                logger.exception("Cleanup after the failed start failed too")
+            raise
 
         self._running = True
 

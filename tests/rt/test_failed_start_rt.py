@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+"""A backend that cannot start leaves nothing running."""
+
+import subprocess
+import time
+
+import pytest
+
+from retriever.flow import Flow, Latest, Pipeline, Rate, io
+from retriever.rt.backend.multiprocessing import engine as mp_engine
+from retriever.rt.backend.multiprocessing.engine import MPEngine
+
+
+@io
+class Value:
+    value: int = 0
+
+
+class Source(Flow[None, Value]):
+    def step(self, _):
+        return Value(value=1)
+
+
+class Sink(Flow[Value, None]):
+    def step(self, inputs):
+        return None
+
+
+def graph():
+    with Pipeline("failed_start") as pipe:
+        pipe.connect((Source() @ Rate(20)).named("a"), (Sink() @ Rate(20)).named("b"), sync=Latest())
+        return pipe.validate()
+
+
+def refuse(error):
+    def start():
+        raise error
+
+    return start
+
+
+@pytest.mark.parametrize("error", [BlockingIOError("process limit"), KeyboardInterrupt()], ids=["limit", "interrupt"])
+@pytest.mark.parametrize("failing", [0, 1])
+def test_multiprocessing_stops_the_workers_that_already_run(failing, error, monkeypatch):
+    engine = MPEngine(graph(), {})
+    engine.build()
+    monkeypatch.setattr(engine.executors[failing], "start", refuse(error))
+    try:
+        with pytest.raises(type(error)):
+            engine.start()
+        assert not engine.is_alive()
+        began = time.monotonic()
+        engine.stop()
+        assert time.monotonic() - began < 1.0
+    finally:
+        for executor in engine.executors:
+            if executor.pid is not None and executor.is_alive():
+                executor.terminate()
+                executor.join()
+
+
+def test_a_good_start_still_runs_and_stops():
+    engine = MPEngine(graph(), {})
+    engine.build()
+    engine.start()
+    assert engine.is_alive()
+    engine.stop()
+    assert not engine.is_alive()
+
+
+@pytest.fixture
+def dora(monkeypatch):
+    pytest.importorskip("dora")
+    pytest.importorskip("pyarrow")
+    from retriever.rt.backend.dora.engine import DoraEngine
+
+    commands = []
+
+    def built(fail=None, **config):
+        def run(command, **_):
+            commands.append(" ".join(command[1:2]))
+            code = int(command[1] == fail)
+            return subprocess.CompletedProcess(command, code, "", "refused" if code else "")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        engine = DoraEngine(graph(), {"init_delay": 0, **config})
+        engine.build()
+        return engine, commands
+
+    return built
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_dora_stops_only_the_runtime_that_it_started(dora, fresh):
+    engine, commands = dora(fail="start", dora_fresh=fresh)
+    with pytest.raises(RuntimeError, match="dora start failed"):
+        engine.start()
+    after = commands[commands.index("start") + 1 :]
+    assert after == (["destroy"] if fresh else [])
+    assert engine.get_yaml_path().exists() and not engine._running
+
+
+def test_dora_stops_the_dataflow_and_the_workers_if_a_worker_cannot_start(dora):
+    engine, commands = dora()
+    events = []
+    first, second = engine.executors
+    for executor, action in ((first, lambda: events.append("start")), (second, refuse(BlockingIOError("limit")))):
+        executor.start = action
+    with pytest.raises(BlockingIOError):
+        engine.start()
+    assert events == ["start"]
+    assert commands[-1] == "stop"
+
+
+def test_a_failed_cleanup_does_not_hide_the_first_error(monkeypatch):
+    engine = MPEngine(graph(), {})
+    engine.build()
+    monkeypatch.setattr(engine.executors[0], "start", refuse(BlockingIOError("limit")))
+    monkeypatch.setattr(mp_engine, "stop_executors", lambda *_: refuse(OSError("cleanup"))())
+    with pytest.raises(BlockingIOError, match="limit"):
+        engine.start()
+
+
+def test_a_failed_dora_start_keeps_the_folder_of_the_user(dora, tmp_path):
+    (tmp_path / "results.csv").write_text("keep")
+    engine, _ = dora(fail="start", yaml_dir=str(tmp_path))
+    with pytest.raises(RuntimeError, match="dora start failed"):
+        engine.start()
+    assert (tmp_path / "results.csv").read_text() == "keep"
+
+
+def test_dora_can_start_after_a_failed_start(dora, monkeypatch):
+    engine, commands = dora(fail="start")
+    with pytest.raises(RuntimeError, match="dora start failed"):
+        engine.start()
+
+    def works(command, **options):
+        if command[1] == "start":
+            assert engine.get_yaml_path().exists()
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", works)
+    started = []
+    for executor in engine.executors:
+        executor.start = lambda: started.append("start")
+    engine.start()
+    assert started == ["start", "start"] and engine._running
+
+
+def test_a_stop_during_the_start_can_be_repeated():
+    engine = MPEngine(graph(), {})
+    engine.build()
+    second = engine.executors[1]
+    start = second.start
+
+    def stopped_meanwhile():
+        engine.stop()
+        start()
+
+    second.start = stopped_meanwhile
+    try:
+        engine.start()
+        engine.stop()
+        assert not engine.is_alive()
+    finally:
+        for executor in engine.executors:
+            if executor.is_alive():
+                executor.terminate()

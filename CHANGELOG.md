@@ -16,6 +16,12 @@ under "Changed" or "Breaking changes".
   `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
   `__dir__`.
 
+### Fixed
+
+- If the multiprocessing or Dora backend cannot start, it now stops the workers that
+  already run. With `dora_fresh=True` it also stops the Dora runtime. The workers kept
+  running before, and `stop()` did nothing.
+
 ### Deprecated
 
 - Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
