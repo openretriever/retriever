@@ -56,6 +56,32 @@ def _rate_hz(ctype: Optional[str], params: Mapping) -> Optional[float]:
     return None
 
 
+def _tick_allowance(period: float, t: float) -> float:
+    """Seconds around ``t`` that count as the same instant.
+
+    1e-9 s, or four float spacings where these are larger: two floats near a Unix time
+    are at least 2.4e-7 s apart. Half a period is the limit, so ticks stay apart.
+    """
+    return max(1e-9, min(4.0 * math.ulp(t), 0.5 * period))
+
+
+def _last_tick(hz: float, t: float) -> int:
+    """Number ``k`` of the last tick ``k / hz`` at or before ``t``, with the allowance."""
+    period = 1.0 / hz
+    limit = t + _tick_allowance(period, t)
+    k = math.floor(limit / period)
+    # The division can round to the next whole number. Compare the tick times.
+    if k * period > limit:
+        return k - 1
+    return k + 1 if (k + 1) * period <= limit else k
+
+
+def _is_tick(hz: float, t: float) -> bool:
+    """True when ``t`` is on a tick, within the allowance."""
+    period = 1.0 / hz
+    return t - _last_tick(hz, t) * period <= _tick_allowance(period, t)
+
+
 @dataclass(frozen=True)
 class CoveringClock:
     """The covering clock of a group of Flows.
@@ -81,23 +107,28 @@ class CoveringClock:
         """Rate ticks of the covering clock in [start, stop), phase 0, sorted, merged.
 
         Boundary events are data-dependent and are not listed. Two Rate ticks closer
-        than 1e-9 s count as one tick.
+        than 1e-9 s, or than four float spacings at large times, count as one tick.
         """
         if stop <= start:
             return []
-        out: List[float] = []
+        out: List[Tuple[float, float, int]] = []
         for hz in self.rates_hz:
             if hz <= 0:
                 continue
             period = 1.0 / hz
-            # Same relative tolerance on both ends, so adjacent windows never share a tick.
-            k_first = math.ceil(start / period - 1e-9)
-            k_stop = math.ceil(stop / period - 1e-9)
-            out.extend(k * period for k in range(k_first, k_stop))
+            # Same rounding on both ends, so adjacent windows never share a tick. The
+            # allowance is in ticks here: 1e-9, or four float spacings of the time.
+            k_first, k_stop = (
+                math.ceil(t / period - max(1e-9, min(4.0 * math.ulp(t) / period, 0.5)))
+                for t in (start, stop)
+            )
+            out.extend((k * period, hz, k) for k in range(k_first, k_stop))
         out.sort()
         merged: List[float] = []
-        for t in out:
-            if not merged or t - merged[-1] > 1e-9:
+        for t, hz, k in out:
+            # The stepper counts ticks with _last_tick too. So each time kept here runs a
+            # Flow, and each tick left out runs at the time before it.
+            if not merged or _last_tick(hz, merged[-1]) < k:
                 merged.append(t)
         return merged
 

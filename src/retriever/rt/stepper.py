@@ -30,6 +30,7 @@ from retriever.flow.base import Flow
 from retriever.flow.clock import Clock, Hybrid, Rate, Trigger
 from retriever.flow.builder import PipelineBuilder
 from retriever.flow.temporal import TemporalFlow
+from retriever.ir.clock_algebra import _is_tick, _last_tick
 from retriever.ir.core import IR, IREdge
 from retriever.rt.buffer_engine import PythonBufferEngine, visible_for
 from retriever.rt.step import IOStep, IOView
@@ -72,10 +73,10 @@ def _leaf_clocks(ctx: PipelineBuilder) -> Iterator[Clock]:
 
 
 def _periodic_tick_due(hz: float, previous: float | None, now: float) -> bool:
-    """Check the phase-zero grid using the tolerance for merged covering ticks."""
+    """Compare whole tick numbers of the phase-zero grid, as the covering clock does."""
     if previous is None:
-        return abs(round(now * hz) / hz - now) <= 1e-9
-    return math.floor((now + 1e-9) * hz) > math.floor((previous + 1e-9) * hz)
+        return _is_tick(hz, now)
+    return _last_tick(hz, now) > _last_tick(hz, previous)
 
 
 def current_step_time() -> Optional[float]:
