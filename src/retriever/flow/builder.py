@@ -331,8 +331,11 @@ class PipelineBuilder:
         def hint(e: Any) -> str:
             src, (dst, dst_port) = e.src_node, target(e)
             edge = f"{src}.{e.src_port} -> {dst}.{dst_port}: "
-            if src not in own or dst not in own:
-                return edge + "set Prev() for this port in the connect() call that makes this edge of a composite flow"
+            if dst not in own:  # a composite flow can give this port another name outside
+                return edge + ("this input is inside a composite flow; find the port of the composite flow that feeds it, "
+                               "and use Prev() there only if that port feeds no other node")
+            if src not in own:
+                return edge + f"set Prev() for port {dst_port!r} in the connect() call into {dst}"
             matching = own[src].output_ports.keys() & own[dst].input_ports.keys()
             mapping = "" if e.src_port == dst_port and matching == {e.src_port} else (
                 f"map={{{e.src_port!r}: {dst_port!r}}}, "

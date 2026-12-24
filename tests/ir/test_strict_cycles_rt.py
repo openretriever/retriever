@@ -330,7 +330,9 @@ def test_cycle_hint_counts_every_input_of_a_nested_composite():
     assert "pipe.connect(n, v" not in str(err.value)
 
 
-def test_cycle_hint_delays_one_port_of_a_connection_to_a_composite():
+@pytest.mark.parametrize("loop_port, side_port", [("value", "extra"), ("extra", "value")])
+def test_cycle_hint_guesses_no_port_of_a_composite(loop_port, side_port):
+    """The port of the composite and the port of the node inside it can have different names."""
     ran = []
 
     class Side(Flow[Value, Value]):
@@ -343,7 +345,7 @@ def test_cycle_hint_delays_one_port_of_a_connection_to_a_composite():
             return Inputs(value=1, extra=1)
 
     @register_pipeline("cycle_hint_ports", overwrite=True, surface_policy="explicit",
-                       input_ports={"value": "loop.value", "extra": "side.value"},
+                       input_ports={loop_port: "loop.value", side_port: "side.value"},
                        output_ports={"value": "loop.value"})
     def inner_pipe():
         with Pipeline("group") as inner:
@@ -361,8 +363,10 @@ def test_cycle_hint_delays_one_port_of_a_connection_to_a_composite():
 
     with pytest.raises(FlowError) as err:
         loop(Latest()).validate()
-    assert "A.value -> G__loop.value: set Prev() for this port" in str(err.value)
-    assert "sync={port: Prev(), '*': old_policy}" in str(err.value)
+    message = str(err.value)
+    assert f"A.{loop_port} -> G__loop.value: this input is inside a composite flow" in message
+    assert "find the port of the composite flow that feeds it" in message
+    assert "set Prev() for" not in message and "pipe.connect(" not in message
 
     def side_runs(sync):
         ran.clear()
@@ -371,11 +375,13 @@ def test_cycle_hint_delays_one_port_of_a_connection_to_a_composite():
             loop(sync, "warn").run_logical(1.0)
         return len(ran)
 
-    assert side_runs({"value": Prev(), "*": Latest()}) >= 8
-    ran.clear()
-    loop(Prev(), "warn").run_logical(1.0)
-    assert not ran  # Prev() on the whole connection stops Side
-
+    assert side_runs({loop_port: Prev(), "*": Latest()}) >= 8
+    for wrong in ({side_port: Prev(), "*": Latest()}, Prev()):  # both stop Side
+        ran.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            loop(wrong, "warn").run_logical(1.0)
+        assert not ran
 
 
 def test_cycle_hint_keeps_node_names_that_differ_only_in_case_apart():
@@ -404,7 +410,7 @@ def test_cycle_hint_names_no_handle_for_a_node_inside_a_composite():
     with pytest.raises(FlowError) as err:
         pipe.validate()
     message = str(err.value)
-    assert "group_one__relay.value -> A.value: set Prev() for this port in the connect() call that makes this edge" in message
+    assert "group_one__relay.value -> A.value: set Prev() for port 'value' in the connect() call into A" in message
     assert "pipe.connect(" not in message and "get_handle_for_node" not in message
 
 
