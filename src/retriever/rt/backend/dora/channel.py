@@ -30,8 +30,17 @@ class DoraSubscriber:
     Implements Subscriber protocol.
     """
 
-    def __init__(self, buffer_size: int, *, buffer_engine: BufferEngineKind = "python"):
-        self._engine = create_buffer_engine(buffer_engine, buffer_size=buffer_size)
+    def __init__(
+        self,
+        buffer_size: int,
+        *,
+        buffer_engine: BufferEngineKind = "python",
+        synchronized: bool = False,
+    ):
+        self.buffer_size = buffer_size
+        self._engine = create_buffer_engine(
+            buffer_engine, buffer_size=buffer_size, synchronized=synchronized
+        )
         self._arrival_flag = False
 
     def add_event(self, event: Dict[str, Any]) -> None:
