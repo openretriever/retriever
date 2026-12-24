@@ -26,6 +26,12 @@ under "Changed" or "Breaking changes".
   `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
   `DeprecationWarning` shims.
 
+### Fixed
+
+- `Pipeline.step`, `Pipeline.run_logical` and `Pipeline.run(backend="in-process")`
+  work again on a plain install without NumPy. `retriever.recording` now imports
+  NumPy only when a recording needs it.
+
 ## [0.2.0] — Unreleased
 
 ### Added
