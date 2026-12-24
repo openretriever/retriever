@@ -124,6 +124,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
         self._gen: Optional[Generator] = None
         self._srv_uuid: Optional[str] = None
         self._catch_up = False
+        self._held_by_pause = False
         self._srv_deadline: float = 0
 
     @property
@@ -355,13 +356,12 @@ class DoraExecutor(multiprocessing.Process, Executor):
 
             while not self._stop_flag.is_set():
                 # Check for control messages (non-blocking)
-                was_paused = self._is_paused()
                 if not self._handle_control_messages():
                     logger.info(f"[{self.node_id}] Stopping due to control command")
                     break
-                if was_paused and not self._is_paused():
+                if self._held_by_pause and not self._is_paused():
                     # Inputs that arrived during the pause can start steps now.
-                    self._catch_up = True
+                    self._held_by_pause, self._catch_up = False, True
                 if self._catch_up:
                     # One step for each pass, so that a stop or a pause is seen in time.
                     self._catch_up = self._start_if_due()
@@ -507,7 +507,10 @@ class DoraExecutor(multiprocessing.Process, Executor):
 
     def _start_if_due(self) -> bool:
         """Run the flow if its clock asks for it and it is not paused. Tell if it ran."""
-        if self._gen is not None or self._is_paused():  # Skip when waiting for service response
+        if self._gen is not None:  # Skip when waiting for service response
+            return False
+        if self._is_paused():
+            self._held_by_pause = True
             return False
         result = self.scheduler.next(self.inputs)
         if result.should_execute:

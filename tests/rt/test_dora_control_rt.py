@@ -243,3 +243,10 @@ def test_a_flow_that_pauses_itself_in_reset_waits_for_the_resume(play):
 
     flow, _ = play([value(1), value(2), RESUME, value(3), STATE], Trigger("value"), Waits())
     assert flow.seen == [2, 3]
+
+
+def test_inputs_of_a_pause_start_a_step_if_the_flow_resumes_itself(play):
+    flow = Controlled()
+    script = [PAUSE, value(1), lambda _: flow.resume(), lambda _: None, lambda _: flow.seen.append("later")]
+    play(script, Trigger("value"), flow)
+    assert flow.seen == [1, "later"]
