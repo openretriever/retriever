@@ -5,7 +5,7 @@ Sleep-based timing for Rate, connection.wait() for Trigger/Hybrid.
 """
 
 import time
-from typing import Dict
+from typing import Callable, Dict
 from multiprocessing.connection import wait as connection_wait
 from retriever.flow.clock import Clock, Rate, Trigger, Hybrid, Synchronized
 from retriever.rt.backend._shared import check_arrival, check_synchronized
@@ -32,11 +32,23 @@ class MPScheduler(Scheduler):
         self.clock = clock
         self.next_tick = None
         self._last_lag_log: float = 0.0
+        # The executor replaces this with its stop flag.
+        self.should_stop: Callable[[], bool] = lambda: False
 
     def reset(self) -> None:
         """Reset scheduler timing state."""
         if isinstance(self.clock, (Rate, Hybrid)):
             self.next_tick = time.time()
+
+    def _sleep(self, seconds: float) -> bool:
+        """Sleep in short parts. Return False at once when the worker must stop."""
+        end = time.monotonic() + seconds
+        while not self.should_stop():
+            left = end - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(left, DEFAULT_INPUT_WAIT_TIMEOUT_S))
+        return False
 
     def _drain_all(self, inputs: Dict[str, Subscriber]) -> None:
         """Drain all input channels."""
@@ -83,7 +95,8 @@ class MPScheduler(Scheduler):
         sleep_time = self.next_tick - now
 
         if sleep_time > 0:
-            time.sleep(sleep_time)
+            if not self._sleep(sleep_time):
+                return ScheduleResult(should_execute=False)
         else:
             lag_s = -sleep_time
             if lag_s >= self.clock.interval:
@@ -234,13 +247,17 @@ class MPScheduler(Scheduler):
             if field in inputs:
                 readers.extend(inputs[field].readers)
         time_until_tick = self.next_tick - time.time()
-        connection_wait(readers, timeout=max(0, time_until_tick))
+        connection_wait(readers, timeout=min(max(0, time_until_tick), DEFAULT_INPUT_WAIT_TIMEOUT_S))
 
         # Drain all inputs and check for trigger arrivals
         self._drain_all(inputs)
         result = check_arrival(inputs, trigger_fields)
         if result.should_execute:
             return result
+
+        # A long wait returns in short parts, so that the worker can see a stop signal.
+        if self.next_tick > time.time():
+            return ScheduleResult(should_execute=False)
 
         # Timeout = rate tick fires
         self.next_tick += self.clock.interval

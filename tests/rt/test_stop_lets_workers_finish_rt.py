@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: Apache-2.0
+"""stop() on the multiprocessing backend lets each worker finish and is quick."""
+
+import os
+import signal
+import time
+from pathlib import Path
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+from retriever.flow import Flow, Hybrid, Latest, Pipeline, Rate, Trigger, io  # noqa: E402
+from retriever.rt.backend._shared import stop_executors  # noqa: E402
+from retriever.rt.backend.multiprocessing import scheduler as mp_scheduler  # noqa: E402
+from retriever.rt.backend.multiprocessing.engine import MPEngine  # noqa: E402
+
+
+@io
+class Frame:
+    image: np.ndarray
+
+
+@io
+class Frames:
+    a: np.ndarray
+    b: np.ndarray
+    c: np.ndarray
+
+
+def mark(folder, name, what):
+    (Path(folder) / f"{name}.{what}").touch()
+
+
+class Camera(Flow[None, Frame]):
+    def __init__(self, folder, name):
+        super().__init__()
+        self.where = folder, name
+
+    def init_config(self):
+        return {"folder": self.where[0], "name": self.where[1]}
+
+    def step(self, _):
+        mark(*self.where, "ran")
+        return Frame(image=np.zeros((480, 640, 3), np.uint8))
+
+    def finalize(self):
+        mark(*self.where, "finalized")
+
+
+class Look(Flow[Frames, None]):
+    def __init__(self, folder, name, seconds=0.0):
+        super().__init__()
+        self.where, self.seconds = (folder, name), seconds
+
+    def init_config(self):
+        return {"folder": self.where[0], "name": self.where[1], "seconds": self.seconds}
+
+    def step(self, _):
+        mark(*self.where, "ran")
+        time.sleep(self.seconds)
+
+    def finalize(self):
+        mark(*self.where, "finalized")
+
+
+def started(pipe, folder, names):
+    """Start the engine and wait until each named flow has run once."""
+    engine = MPEngine(pipe.validate(), {})
+    engine.build()
+    engine.start()
+    end = time.monotonic() + 20
+    while not all((folder / f"{n}.ran").exists() for n in names):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    return engine
+
+
+def stop(engine):
+    began = time.monotonic()
+    engine.stop()
+    assert not engine.is_alive()
+    return time.monotonic() - began, {e.name: e.exitcode for e in engine.executors}
+
+
+def finalized(folder):
+    return sorted(p.stem for p in folder.glob("*.finalized"))
+
+
+@pytest.mark.parametrize("clock", [Rate(0.05), Hybrid(hz=0.05, trigger=["a"])], ids=["rate", "hybrid"])
+def test_a_worker_that_waits_for_its_next_tick_finishes(tmp_path, clock):
+    with Pipeline("slow_tick") as pipe:
+        camera = (Camera(str(tmp_path), "camera") @ Rate(0.05)).named("camera")
+        pipe.connect(camera, (Look(str(tmp_path), "look") @ clock).named("look"), map={"image": "a"}, sync=Latest())
+    engine = MPEngine(pipe.validate(), {})
+    engine.build()
+    engine.start()
+    time.sleep(1.5)
+    seconds, codes = stop(engine)
+    assert set(codes.values()) == {0} and seconds < 2.5
+    assert finalized(tmp_path) == ["camera", "look"]
+
+
+@pytest.mark.parametrize("cameras, pause", [(1, 0.0), (1, 0.3), (3, 0.3)])
+def test_a_camera_with_unread_frames_finishes(tmp_path, cameras, pause):
+    names = [f"camera{i}" for i in range(cameras)]
+    with Pipeline("cameras") as pipe:
+        look = (Look(str(tmp_path), "look", pause) @ Rate(3 if pause else 60)).named("look")
+        for name, field in zip(names, "abc"):
+            pipe.connect((Camera(str(tmp_path), name) @ Rate(30)).named(name), look, map={"image": field}, sync=Latest())
+    engine = started(pipe, tmp_path, [*names, "look"])
+    time.sleep(1.0)
+    seconds, codes = stop(engine)
+    assert set(codes.values()) == {0} and seconds < 2.5
+    assert finalized(tmp_path) == sorted([*names, "look"])
+
+
+def test_the_time_limit_is_for_all_workers_together(tmp_path):
+    with Pipeline("long_steps") as pipe:
+        camera = (Camera(str(tmp_path), "camera") @ Rate(30)).named("camera")
+        for i in range(3):
+            look = (Look(str(tmp_path), f"look{i}", 30.0) @ Trigger("a")).named(f"look{i}")
+            pipe.connect(camera, look, map={"image": "a"}, sync=Latest())
+    engine = started(pipe, tmp_path, ["look0", "look1", "look2"])
+    began = time.monotonic()
+    stop_executors(engine.executors, timeout=1.0)
+    assert time.monotonic() - began < 2.5
+    assert not engine.is_alive()
+
+
+def test_a_message_cut_off_by_a_crash_does_not_block_stop(tmp_path):
+    with Pipeline("crash") as pipe:
+        camera = (Camera(str(tmp_path), "camera") @ Rate(20)).named("camera")
+        pipe.connect(camera, (Look(str(tmp_path), "look") @ Rate(20)).named("look"), map={"image": "a"}, sync=Latest())
+    engine = started(pipe, tmp_path, ["camera", "look"])
+    workers = {e.name: e for e in engine.executors}
+    for name in ("look", "camera"):
+        # Without its reader, the camera stays in the middle of a frame.
+        os.kill(workers[name].pid, signal.SIGKILL)
+        workers[name].join()
+        time.sleep(1.0)
+    assert any(channel.reader.poll() for channel in engine.channels.values())
+    seconds, _ = stop(engine)
+    assert seconds < 2.5
+
+
+def test_the_rate_keeps_its_times():
+    scheduler = mp_scheduler.MPScheduler(Rate(20))
+    began = time.time()
+    scheduler.reset()
+    times = [scheduler.next({}).now for _ in range(20)]
+    for k, now in enumerate(times, start=1):
+        assert -0.001 < now - (scheduler.next_tick - (20 - k) * 0.05) < 0.04
+    assert times[-1] - began > 0.99
+
+
+@pytest.mark.parametrize("clock", [Rate(0.2), Hybrid(hz=0.2, trigger=["a"])], ids=["rate", "hybrid"])
+def test_a_stop_during_the_wait_starts_no_step(clock):
+    scheduler = mp_scheduler.MPScheduler(clock)
+    scheduler.reset()
+    if isinstance(clock, Hybrid):
+        assert scheduler.next({}).should_execute  # Hybrid runs its first tick at once.
+    began = time.monotonic()
+    scheduler.should_stop = lambda: time.monotonic() - began > 0.25
+    while not scheduler.should_stop():
+        assert not scheduler.next({}).should_execute
+    assert time.monotonic() - began < 1.0

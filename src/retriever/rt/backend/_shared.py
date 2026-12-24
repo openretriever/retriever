@@ -258,19 +258,27 @@ def extract_control_queues(
     return None, None, None
 
 
-def stop_executors(executors: Iterable[Any], timeout: float = 5.0) -> None:
-    """Signal, join, and force-terminate any surviving worker executors."""
+def stop_executors(
+    executors: Iterable[Any],
+    timeout: float = 5.0,
+    after_signal: Callable[[], None] = lambda: None,
+) -> None:
+    """Signal all workers, wait `timeout` seconds for all together, terminate the rest."""
     # A process that never started has no pid, and join() refuses it.
     exec_list = [e for e in executors if getattr(e, "pid", 0) is not None]
     for executor in exec_list:
         if executor.is_alive():
             executor.stop()
+    after_signal()
+    deadline = time.monotonic() + timeout
     for executor in exec_list:
-        executor.join(timeout=timeout)
-        if executor.is_alive():
-            logger.warning(f"Force terminating executor: {executor.name}")
-            executor.terminate()
-            executor.join()
+        executor.join(timeout=max(0.0, deadline - time.monotonic()))
+    survivors = [e for e in exec_list if e.is_alive()]
+    for executor in survivors:
+        logger.warning(f"Force terminating executor: {executor.name}")
+        executor.terminate()
+    for executor in survivors:
+        executor.join()
 
 
 def wait_for_executors(

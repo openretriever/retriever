@@ -4,7 +4,9 @@ MPEngine - Multiprocessing-based execution engine.
 Orchestrates pipeline execution using Python's multiprocessing module.
 """
 
+import threading
 import time
+from queue import Empty
 from typing import Dict, List, Any, Optional
 
 from retriever.ir.core import IR, IRNode, IRVizPolicy
@@ -194,9 +196,27 @@ class MPEngine(ExecutionEngine):
             return
 
         logger.info("Stopping all executors")
-        stop_executors(self.executors)
+        done = threading.Event()
+        # A daemon, because a read never ends if a worker died in the middle of a write.
+        reader = threading.Thread(target=self._discard_unread, args=(done,), daemon=True)
+        try:
+            stop_executors(self.executors, after_signal=reader.start)
+        finally:
+            done.set()
         self._running = False
         logger.info("All executors stopped")
+
+    def _discard_unread(self, done: threading.Event) -> None:
+        """Read what the stopped consumers left: a worker cannot exit with a full pipe."""
+        while not done.wait(0.01):
+            for channel in list(self.channels.values()):
+                try:
+                    while not done.is_set():
+                        channel.queue.get_nowait()
+                except Empty:
+                    continue
+                except Exception:
+                    logger.debug("Skipped an unread message", exc_info=True)
 
     def wait(self, timeout: Optional[float] = None) -> None:
         """
