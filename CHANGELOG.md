@@ -19,7 +19,8 @@ under "Changed" or "Breaking changes".
 ### Fixed
 
 - `Behavior.select` with an array control gives a missing value when both branches are
-  missing. A calculation or comparison on it raised `TypeError`.
+  missing. A calculation or comparison on it raised `TypeError`. This value has no shape,
+  so `is_missing()` of it is one flag, not one for each part.
 
 ### Deprecated
 
