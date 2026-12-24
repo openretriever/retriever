@@ -8,7 +8,6 @@ import json
 import pickle
 import dataclasses
 import importlib
-import warnings
 from typing import Any, Dict, Tuple
 
 import pyarrow as pa
@@ -200,6 +199,11 @@ def serialize_arrow(value: Any) -> Tuple[pa.Array, Dict[str, Any]]:
 # Deserialization
 # ============================================================================
 
+def _to_numpy(arrow_array: pa.Array) -> np.ndarray:
+    """Return a view of the values. Arrow packs booleans into bits, so they need a copy."""
+    return arrow_array.to_numpy(zero_copy_only=not pa.types.is_boolean(arrow_array.type))
+
+
 def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
     """
     Deserialize Arrow array to Python value using metadata.
@@ -251,7 +255,7 @@ def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
                 return arr.reshape(shape)
         
         # Arrow numeric array (Zero-Copy capable path)
-        flat = arrow_array.to_numpy()
+        flat = _to_numpy(arrow_array)
         return flat.reshape(shape)
 
     # Handle dataclasses encoded as json
@@ -303,32 +307,13 @@ def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
             
         else:
             # CPU Reconstruct (or CUDA fallback to CPU if local has no GPU)
-            # Arrow -> Numpy -> Torch
-            # .to_numpy() on Arrow array is zero-copy in many cases
-            np_arr = arrow_array.to_numpy()
-            
-            # Reshape
-            shape_list = metadata.get("_shape", [])
-            if shape_list:
-                np_arr = np_arr.reshape(shape_list)
-                
-            # Convert to Torch (Share memory)
-            # Note: Arrow arrays are read-only. Torch might complain if we try to mutate.
-            # We copy if we need to ensure writeability, but for input execution it's usually fine.
-            # safe path:
-                # Create a tensor from numpy.
-                # Suppress warning about non-writable tensors (we want zero-copy read-only).
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", category=UserWarning, message="The given NumPy array is not writable")
-                    try:
-                        tensor = torch.from_numpy(np_arr)
-                    except ValueError:
-                        # Fallback for very strict numpy versions
-                         tensor = torch.from_numpy(np_arr.copy())
+            np_arr = _to_numpy(arrow_array)
+            shape = metadata.get("_shape")
+            if shape is not None:  # An empty shape is a tensor without an axis.
+                np_arr = np_arr.reshape(shape)
+            # Arrow memory is read-only, so the tensor needs its own copy.
+            tensor = torch.from_numpy(np_arr.copy())
 
-                # If buffer is not writable, we must copy
-                tensor = torch.from_numpy(np_arr.copy())
-                
             # If original was CUDA but we are on CPU/No-Dora-Cuda, we just keep it on CPU.
             return tensor
 

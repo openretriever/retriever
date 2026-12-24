@@ -26,6 +26,12 @@ under "Changed" or "Breaking changes".
   `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
   `DeprecationWarning` shims.
 
+### Fixed
+
+- On the Dora backend, boolean NumPy arrays and tensors reach their consumer, and so
+  do tensors without an axis, such as `torch.tensor(2.5)`. They raised an error on
+  receipt, and the input stayed empty.
+
 ## [0.2.0] — Unreleased
 
 ### Added
