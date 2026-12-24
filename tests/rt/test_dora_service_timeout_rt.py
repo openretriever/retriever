@@ -72,6 +72,7 @@ class Node:
         serialize_arrow(None)  # The first call is slow, so make it before the run starts.
         self.idle, self.answers, self.end = idle, answers, time.time() + seconds
         self.sent, self.requests, self.replies = [], [], []
+        self.tick = 0.0
 
     def event(self, name, value, **metadata):
         arrow, extra = serialize_arrow(value)
@@ -89,7 +90,11 @@ class Node:
         if self.idle == "error":
             time.sleep(timeout)
             return {"type": "ERROR", "error": "Receiver timed out"}
-        time.sleep(0.005)
+        # A tick comes each 5 ms. A shorter wait ends without an event.
+        time.sleep(max(0.0, min(timeout, self.tick - time.time())))
+        if time.time() < self.tick:
+            return None
+        self.tick = time.time() + 0.005
         return self.event("tick", None)
 
     def send_output(self, port, value, metadata=None):
@@ -185,3 +190,14 @@ def test_an_input_that_came_during_the_call_starts_a_step(monkeypatch):
 
     run(monkeypatch, client, "none", {"ask": Value(value=9)}, node=Two, clock=Trigger("value"), first=("value", 1))
     assert client.seen == [(1, 9), (2, 9)]
+
+
+def test_a_call_times_out_also_if_the_node_never_waits(monkeypatch):
+    class Busy(Node):
+        def next(self, timeout=None):
+            self.tick = 0.0  # The next event is always there.
+            return super().next(timeout)
+
+    client = Client()
+    run(monkeypatch, client, "ticks", {}, seconds=3.0, node=Busy)
+    assert client.seen and set(client.seen) == {"FlowError"}
