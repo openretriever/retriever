@@ -199,9 +199,16 @@ def serialize_arrow(value: Any) -> Tuple[pa.Array, Dict[str, Any]]:
 # Deserialization
 # ============================================================================
 
+def _sent_shape(metadata: Dict[str, Any], default: Tuple[int, ...]) -> Tuple[int, ...]:
+    """Return the shape of the sent array. Dora sends an empty list as the text "[]"."""
+    shape = metadata.get("_shape", default)
+    return () if shape == "[]" else tuple(shape)
+
+
 def _to_numpy(arrow_array: pa.Array) -> np.ndarray:
     """Return a view of the values. Arrow packs booleans into bits, so they need a copy."""
-    return arrow_array.to_numpy(zero_copy_only=not pa.types.is_boolean(arrow_array.type))
+    packed = pa.types.is_boolean(arrow_array.type) and not arrow_array.null_count
+    return arrow_array.to_numpy(zero_copy_only=not packed)
 
 
 def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
@@ -241,7 +248,7 @@ def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
     
     # Handle numpy arrays
     elif type_info == "ndarray":
-        shape = tuple(metadata.get("_shape", ()))
+        shape = _sent_shape(metadata, ())
         dtype = metadata.get("_dtype")
 
         # Check if we have the binary blob format (legacy/specific dtypes)
@@ -255,8 +262,7 @@ def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
                 return arr.reshape(shape)
         
         # Arrow numeric array (Zero-Copy capable path)
-        flat = _to_numpy(arrow_array)
-        return flat.reshape(shape)
+        return _to_numpy(arrow_array).reshape(shape)
 
     # Handle dataclasses encoded as json
     elif type_info == "dataclass":
@@ -307,10 +313,7 @@ def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
             
         else:
             # CPU Reconstruct (or CUDA fallback to CPU if local has no GPU)
-            np_arr = _to_numpy(arrow_array)
-            shape = metadata.get("_shape")
-            if shape is not None:  # An empty shape is a tensor without an axis.
-                np_arr = np_arr.reshape(shape)
+            np_arr = _to_numpy(arrow_array).reshape(_sent_shape(metadata, (-1,)))
             # Arrow memory is read-only, so the tensor needs its own copy.
             tensor = torch.from_numpy(np_arr.copy())
 

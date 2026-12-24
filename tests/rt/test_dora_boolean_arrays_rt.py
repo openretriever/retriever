@@ -19,9 +19,14 @@ MASKS = {
 }
 
 
+def received(arrow, metadata):
+    """Read a message after Dora has changed an empty list in the metadata into text."""
+    return deserialize_arrow(arrow, {k: "[]" if v == [] else v for k, v in metadata.items()})
+
+
 @pytest.mark.parametrize("mask", MASKS.values(), ids=MASKS)
 def test_a_boolean_array_arrives_unchanged(mask):
-    result = deserialize_arrow(*serialize_arrow(mask))
+    result = received(*serialize_arrow(mask))
     assert result.dtype == bool and result.shape == mask.shape
     np.testing.assert_array_equal(result, mask)
 
@@ -30,7 +35,7 @@ def test_a_boolean_array_arrives_unchanged(mask):
 def test_a_boolean_tensor_arrives_unchanged(mask):
     torch = pytest.importorskip("torch")
     tensor = torch.from_numpy(mask.copy())
-    result = deserialize_arrow(*serialize_arrow(tensor))
+    result = received(*serialize_arrow(tensor))
     assert result.dtype == torch.bool and result.shape == tensor.shape
     assert torch.equal(result, tensor)
 
@@ -52,7 +57,19 @@ def test_a_number_array_is_still_read_without_a_copy():
 def test_a_number_tensor_keeps_its_shape(value):
     torch = pytest.importorskip("torch")
     tensor = torch.tensor(value)
-    result = deserialize_arrow(*serialize_arrow(tensor))
+    result = received(*serialize_arrow(tensor))
     assert result.dtype == tensor.dtype and result.shape == tensor.shape
     assert torch.equal(result, tensor)
     result += 1  # The consumer owns the tensor.
+
+
+@pytest.mark.parametrize("dtype", [bool, float])
+def test_a_masked_array_is_still_refused(dtype):
+    values = np.ma.array(np.ones(3, dtype), mask=[False, True, False])
+    with pytest.raises(pa.ArrowInvalid):
+        received(*serialize_arrow(values))
+
+
+def test_a_number_without_an_axis_arrives_as_an_array():
+    result = received(*serialize_arrow(np.array(2.5)))
+    assert result.shape == () and result == 2.5
