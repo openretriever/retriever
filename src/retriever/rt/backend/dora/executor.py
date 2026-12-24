@@ -126,7 +126,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
         self._catch_up = False
         self._held_by_pause = False
         self._srv_deadline: float = 0
-        self._srv_expired: Optional[float] = None
+        self._srv_late_events = 0
 
     @property
     def name(self) -> str:
@@ -591,7 +591,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
         self.node.send_output("_request_out", arrow, metadata=meta)
         # A large request takes long to send. That time is not part of the wait.
         self._srv_deadline = time.time() + call.timeout
-        self._srv_expired = None
+        self._srv_late_events = 0
         logger.debug(f"[{self.node_id}] Sent service request: {meta['_srv_id']}")
 
     def _handle_service_response(self, event: Dict[str, Any]) -> None:
@@ -641,14 +641,13 @@ class DoraExecutor(multiprocessing.Process, Executor):
         """Raise the timeout of a pending call in the flow.
 
         The answer can already wait behind other events, for example after a long service
-        handler. So a busy node reads on for a short time before it gives up.
+        handler. So the node first reads what waits. The count is a limit for a node that
+        gets events faster than it can read them.
         """
-        now = time.time()
-        if not self._srv_uuid or now <= self._srv_deadline:
+        if not self._srv_uuid or time.time() <= self._srv_deadline:
             return
-        if self._srv_expired is None:
-            self._srv_expired = now
-        if idle or now > self._srv_expired + 0.1:
+        self._srv_late_events += 1
+        if idle or self._srv_late_events > 1000:
             self._throw_to_generator(FlowError(ErrCode.FLOW_SERVICE_TIMEOUT, "Service timeout"))
             self._finish_step()
 

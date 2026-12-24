@@ -148,8 +148,8 @@ def test_an_answer_in_time_is_used(monkeypatch):
     assert set(client.seen) == {5} and set(node.sent) == {5}
 
 
-@pytest.mark.parametrize("queued", [0, 50])
-def test_an_answer_that_already_waits_is_not_a_timeout(monkeypatch, queued):
+@pytest.mark.parametrize("queued, work", [(0, 0), (50, 0), (12, 0.05)])
+def test_an_answer_that_already_waits_is_not_a_timeout(monkeypatch, queued, work):
     """The request is slow to send, and other events wait in front of its answer."""
     client = Client()
 
@@ -164,11 +164,13 @@ def test_an_answer_that_already_waits_is_not_a_timeout(monkeypatch, queued):
             if self.requests and self.replies and not self.waited:
                 self.waited = True
                 time.sleep(1.5 * LIMIT)  # A service handler of this node is busy.
+            if self.requests and self.replies:
+                time.sleep(work)  # Each event takes time to decode or to handle.
             return super().next(timeout)
 
         waited = False
 
-    run(monkeypatch, client, "none", {"ask": Value(value=5)}, seconds=1.2, node=Slow)
+    run(monkeypatch, client, "none", {"ask": Value(value=5)}, seconds=2.0, node=Slow)
     assert client.seen[0] == 5
 
 
