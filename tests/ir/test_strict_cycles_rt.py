@@ -4,7 +4,7 @@ from time import perf_counter
 import pytest
 
 from retriever.error import FlowError
-from retriever.flow import Flow, Latest, Pipeline, Prev, Rate, Trigger, io
+from retriever.flow import Flow, Hybrid, Latest, Pipeline, Prev, Rate, Trigger, io
 from retriever.flow.graph import PipelineEdge
 from retriever.ir.core import IR
 from retriever.registry.pipeline import build_pipeline_flow, register_pipeline
@@ -150,14 +150,14 @@ def test_warn_per_group_and_keep_legacy_order():
     assert "pipe.connect(b, a" not in message
 
 
-def loop_hint(clock_a, clock_b, *, mode="strict", back=Latest(), parallel=False, relay=False):
+def loop_hint(clock_a, clock_b, *, mode="strict", back=None, parallel=False, relay=False):
     """Build A -> B -> A and return the pipeline with the cycle message, if any."""
     pipe = Pipeline(cycles=mode)
     a, b = (Add() @ clock_a).named("A"), (Add() @ clock_b).named("B")
     pipe.connect(a, b, sync=Latest())
     if parallel:
         pipe.connect(a, b, map={"value": "extra"}, sync=Latest())
-    pipe.connect(b, a, sync=back)
+    pipe.connect(b, a, sync=back or Latest())
     if relay:
         c = (Relay() @ Trigger("value")).named("C")
         pipe.connect(b, c, sync=Latest())
@@ -217,12 +217,12 @@ def test_cycle_hint_counts_two_sources_of_one_trigger_port_as_one_input():
 
 def test_cycle_hint_says_when_no_single_edge_is_safe():
     _, message = loop_hint(Trigger("value"), Trigger("value"), mode="warn")
-    assert "no single edge is safe to mark sync=Prev()" in message
+    assert "each edge of this cycle can trigger its consumer" in message
     assert "clock-driven" in message
     assert "pipe.connect(" not in message
 
 
-def test_cycle_hint_gives_the_shared_port_as_the_reason():
+def test_cycle_hint_names_no_edge_into_a_shared_trigger_port():
     pipe = Pipeline()
     a, b = (Add() @ Trigger("value")).named("A"), (Add() @ Trigger("value")).named("B")
     c = (Source() @ Rate(10)).named("C")
@@ -232,10 +232,8 @@ def test_cycle_hint_gives_the_shared_port_as_the_reason():
     with pytest.warns(UserWarning) as seen:
         pipe.validate()
     message = str(seen[0].message)
-    # C also triggers A, so B -> A is not the only live trigger input of A.
-    assert "no single edge is safe to mark sync=Prev()" in message
-    assert "only live trigger input" not in message
-    assert "edges into one port share one sync policy" in message
+    assert "each edge of this cycle can trigger its consumer" in message
+    assert "pipe.connect(" not in message
 
 
 def test_strict_asks_for_a_clock_inside_a_loop_that_an_outside_clock_feeds():
@@ -250,7 +248,7 @@ def test_strict_asks_for_a_clock_inside_a_loop_that_an_outside_clock_feeds():
 
     with pytest.warns(UserWarning) as seen:
         loop("warn", Latest()).validate()
-    assert "pipe.connect(b, a, sync=Prev())" in str(seen[0].message)
+    assert "where another input still triggers the consumer" in str(seen[0].message)
     assert set(loop("warn", Prev()).step(now=1).executed) == {"A", "B", "C"}
     # That edge is safe, so strict mode must not say otherwise when it rejects the loop.
     for back in (Latest(), Prev()):
@@ -259,14 +257,6 @@ def test_strict_asks_for_a_clock_inside_a_loop_that_an_outside_clock_feeds():
         assert "A, B needs a clock-driven node inside the loop" in str(err.value)
         assert "even if an edge uses sync=Prev()" in str(err.value)
         assert "safe" not in str(err.value)
-
-
-def test_cycle_hint_allows_for_a_trigger_input_fed_from_outside():
-    clocks = Trigger("value"), Trigger("value", "extra")
-    _, message = loop_hint(*clocks, mode="warn")
-    assert "if unconnected trigger inputs are fed from outside the pipeline" in message
-    assert "pipe.connect(a, b, sync=Prev())" in message
-    assert "pipe.connect(b, a" not in message
 
 
 def test_cycle_hint_prefers_an_edge_that_wakes_no_node():
@@ -291,18 +281,101 @@ def test_cycle_hint_prefers_an_edge_that_wakes_no_node():
     assert all(set(fixed.step(now=t).executed) == {"A", "B", "C", "D"} for t in range(1, 6))
 
 
-def test_cycle_hint_says_when_an_edge_is_safe_only_with_other_live_inputs():
-    pipe = Pipeline()
-    a, b = (Add() @ Trigger("value")).named("A"), (Add() @ Trigger("value", "extra")).named("B")
-    c = (Source() @ Rate(10)).named("C")
-    pipe.connect(a, b, sync=Latest())
-    pipe.connect(b, a, sync=Latest())
-    pipe.connect(c, b, map={"value": "extra"}, sync=Latest())
-    with pytest.warns(UserWarning) as seen:
-        pipe.validate()
-    message = str(seen[0].message)
-    assert "pipe.connect(a, b, sync=Prev())" in message
-    assert "while its other trigger inputs keep getting data" in message
+def test_cycle_hint_counts_the_trigger_of_a_hybrid_clock():
+    ran = []
+
+    class Counted(Add):
+        def step(self, inputs):
+            ran.append(inputs.value)
+            return super().step(inputs)
+
+    def loop(forward, back):
+        pipe = Pipeline(cycles="strict")
+        a = (Add() @ Rate(10)).named("A")
+        b = (Counted() @ Hybrid(hz=1, trigger=["value"])).named("B")
+        pipe.connect(a, b, sync=forward)
+        pipe.connect(b, a, map={"value": "extra"}, sync=back)
+        return pipe
+
+    with pytest.raises(FlowError) as err:
+        loop(Latest(), Latest()).validate()
+    assert "pipe.connect(b, a, map={'value': 'extra'}, sync=Prev())" in str(err.value)
+    assert "pipe.connect(a, b" not in str(err.value)
+
+    def runs(pipe):
+        ran.clear()
+        pipe.run_logical(1.0)
+        return len(ran)
+
+    assert runs(loop(Latest(), Prev())) >= 9
+    assert runs(loop(Prev(), Latest())) <= 2  # A no longer wakes B
+
+
+def test_cycle_hint_counts_every_input_of_a_nested_composite():
+    @register_pipeline("cycle_hint_nested", overwrite=True)
+    def inner_pipe():
+        with Pipeline("group") as inner:
+            (Relay() @ Trigger("value")).named("relay")
+        return inner
+
+    pipe = Pipeline(cycles="strict")
+    n = (Add() @ Rate(10)).named("N")
+    v = (build_pipeline_flow("cycle_hint_nested") @ Rate(10)).named("V")
+    pipe.connect(n, v, sync=Latest())
+    pipe.connect(v, n, sync=Latest())
+    # A pipeline that is nested in another one is checked before V is replaced by its nodes.
+    with pytest.raises(FlowError) as err:
+        pipe.validate(lower_composite_flows=False)
+    assert "pipe.connect(v, n, sync=Prev())" in str(err.value)
+    assert "pipe.connect(n, v" not in str(err.value)
+
+
+def test_cycle_hint_delays_one_port_of_a_connection_to_a_composite():
+    ran = []
+
+    class Side(Flow[Value, Value]):
+        def step(self, inputs):
+            ran.append(inputs.value)
+            return Value(value=inputs.value)
+
+    class Emit(Flow[Inputs, Inputs]):
+        def step(self, inputs):
+            return Inputs(value=1, extra=1)
+
+    @register_pipeline("cycle_hint_ports", overwrite=True, surface_policy="explicit",
+                       input_ports={"value": "loop.value", "extra": "side.value"},
+                       output_ports={"value": "loop.value"})
+    def inner_pipe():
+        with Pipeline("group") as inner:
+            (Add() @ Rate(10)).named("loop")
+            (Side() @ Trigger("value")).named("side")
+        return inner
+
+    def loop(sync, mode="strict"):
+        pipe = Pipeline(cycles=mode)
+        a = (Emit() @ Trigger("value")).named("A")
+        group = (build_pipeline_flow("cycle_hint_ports") @ Rate(10)).named("G")
+        pipe.connect(a, group, sync=sync)
+        pipe.connect(group, a, sync=Latest())
+        return pipe
+
+    with pytest.raises(FlowError) as err:
+        loop(Latest()).validate()
+    assert "A.value -> G__loop.value: set Prev() for this port" in str(err.value)
+    assert "sync={port: Prev(), '*': old_policy}" in str(err.value)
+
+    def side_runs(sync):
+        ran.clear()
+        loop(sync).validate()
+        with pytest.warns(UserWarning):  # a run checks the group as one node and still finds a loop
+            loop(sync, "warn").run_logical(1.0)
+        return len(ran)
+
+    assert side_runs({"value": Prev(), "*": Latest()}) >= 8
+    ran.clear()
+    loop(Prev(), "warn").run_logical(1.0)
+    assert not ran  # Prev() on the whole connection stops Side
+
 
 
 def test_cycle_hint_keeps_node_names_that_differ_only_in_case_apart():
@@ -331,7 +404,7 @@ def test_cycle_hint_names_no_handle_for_a_node_inside_a_composite():
     with pytest.raises(FlowError) as err:
         pipe.validate()
     message = str(err.value)
-    assert "group_one__relay.value -> A.value: set sync=Prev() on the connect() call that makes this edge" in message
+    assert "group_one__relay.value -> A.value: set Prev() for this port in the connect() call that makes this edge" in message
     assert "pipe.connect(" not in message and "get_handle_for_node" not in message
 
 
@@ -420,7 +493,7 @@ def test_cycle_hint_work_on_a_long_trigger_ring_is_not_cubic(monkeypatch):
     def edge_reads(n):
         pipe = Pipeline()
         nodes = [(Add() @ (Trigger("value") if i else Rate(10))).named(f"N{i:03}") for i in range(n)]
-        for src, dst in zip(nodes, nodes[1:] + nodes[:1]):
+        for src, dst in zip(nodes, nodes[1:] + nodes[:1], strict=True):
             pipe.connect(src, dst, sync=Latest())
         reads = 0
 

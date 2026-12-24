@@ -28,9 +28,9 @@ under "Changed" or "Breaking changes".
 
 ### Fixed
 
-- The same-tick cycle message first suggests `Prev()` on an edge that triggers no
-  node. It says when an edge is safe only while other inputs stay live, and when
-  no single edge is safe. It names only handles that exist in the pipeline.
+- The same-tick cycle message suggests `Prev()` only on edges that trigger no node,
+  and says when a cycle has no such edge. It names only handles that exist in the
+  pipeline.
 
 ## [0.2.0] — Unreleased
 
