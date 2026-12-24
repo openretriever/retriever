@@ -23,6 +23,10 @@ under "Changed" or "Breaking changes".
   inputs that the flow has received and a service call that still waits for its answer.
   `stop()` no longer answers with an error.
 
+- On the Dora backend, a service call raises its timeout error also while other inputs
+  arrive. A flow that catches a service error can make another call. An input that
+  arrives during a call starts its step when the call ends.
+
 ### Deprecated
 
 - Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,

@@ -9,7 +9,7 @@ import time
 import uuid
 import dora
 import multiprocessing
-from typing import Dict, List, Optional, Any, Generator
+from typing import Callable, Dict, List, Optional, Any, Generator
 
 from retriever.flow.base import Flow
 from retriever.flow.clock import Clock
@@ -126,6 +126,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
         self._catch_up = False
         self._held_by_pause = False
         self._srv_deadline: float = 0
+        self._srv_expired: Optional[float] = None
 
     @property
     def name(self) -> str:
@@ -370,19 +371,21 @@ class DoraExecutor(multiprocessing.Process, Executor):
                 event = self._next_event()
 
                 if event is None:
-                    self._check_service_timeout()
+                    self._check_service_timeout(idle=True)
                     continue
 
                 if event["type"] == "ERROR":
                     # Ignore timeout errors from dora
                     error_msg = event.get("error", "")
                     if "timed out" in error_msg:
+                        self._check_service_timeout(idle=True)
                         continue
 
                     logger.error(f"[{self.flow.name}] DoraExecutor error: {event}")
                     break
                 
                 self._dispatch_event(event)
+                self._check_service_timeout(idle=False)
 
         except KeyboardInterrupt:
             logger.info(f"[{self.node_id}] Interrupted by user")
@@ -423,7 +426,10 @@ class DoraExecutor(multiprocessing.Process, Executor):
 
     def _next_event(self) -> Optional[Dict[str, Any]]:
         """Get next event from dora node."""
-        return self.node.next(timeout=1.0)
+        timeout = 1.0
+        if self._srv_uuid:
+            timeout = min(timeout, max(0.001, self._srv_deadline - time.time()))
+        return self.node.next(timeout=timeout)
 
     def _dispatch_event(self, event: Dict[str, Any]) -> None:
         """Route event to appropriate handler."""
@@ -540,8 +546,19 @@ class DoraExecutor(multiprocessing.Process, Executor):
 
     def _drive_generator(self, value: Any) -> None:
         """Send value to generator, handle ServiceCall yield or StopIteration."""
+        if self._gen is not None:
+            self._advance_generator(self._gen.send, value)
+
+    def _throw_to_generator(self, exc: Exception) -> None:
+        """Throw exception into generator. It can catch it and make another call."""
+        if self._gen is not None:
+            self._advance_generator(self._gen.throw, exc)
+
+    def _advance_generator(self, resume: Callable[[Any], Any], argument: Any) -> None:
+        """Run the generator to its next service call or to its end."""
+        self._srv_uuid = None
         try:
-            yielded = self._gen.send(value)
+            yielded = resume(argument)
 
             if isinstance(yielded, ServiceCall):
                 self._send_service_request(yielded)
@@ -556,41 +573,25 @@ class DoraExecutor(multiprocessing.Process, Executor):
             ).publish(self.outputs)
             self._gen = None
             self._srv_uuid = None
+            self._catch_up = True  # An input that came during the call can start a step.
 
         except Exception as e:
             logger.error(f"[{self.node_id}] Error in flow execution: {e}", exc_info=True)
             self._gen = None
             self._srv_uuid = None
-
-    def _throw_to_generator(self, exc: Exception) -> None:
-        """Throw exception into generator."""
-        if self._gen is None:
-            return
-
-        try:
-            self._gen.throw(exc)
-        except StopIteration as e:
-            IOStep(
-                instance=e.value,
-                output_types=self.flow.output_types,
-                now=time.time(),
-            ).publish(self.outputs)
-        except Exception as e:
-            logger.error(f"[{self.node_id}] Exception in generator: {e}", exc_info=True)
-        finally:
-            self._gen = None
-            self._srv_uuid = None
+            self._catch_up = True  # An input that came during the call can start a step.
 
     def _send_service_request(self, call: ServiceCall) -> None:
         """Send service request, set up response tracking."""
         self._srv_uuid = str(uuid.uuid4())
-        self._srv_deadline = time.time() + call.timeout
-
         arrow, meta = serialize_arrow(call.request)
         meta['_srv_uuid'] = self._srv_uuid
         meta['_srv_id'] = call.service_method.descriptor.service_id
 
         self.node.send_output("_request_out", arrow, metadata=meta)
+        # A large request takes long to send. That time is not part of the wait.
+        self._srv_deadline = time.time() + call.timeout
+        self._srv_expired = None
         logger.debug(f"[{self.node_id}] Sent service request: {meta['_srv_id']}")
 
     def _handle_service_response(self, event: Dict[str, Any]) -> None:
@@ -636,9 +637,18 @@ class DoraExecutor(multiprocessing.Process, Executor):
             resp_meta['_srv_error'] = str(e)
             self.node.send_output("_response_out", arrow, metadata=resp_meta)
 
-    def _check_service_timeout(self) -> None:
-        """Check if pending service call has timed out."""
-        if self._srv_uuid and time.time() > self._srv_deadline:
+    def _check_service_timeout(self, idle: bool) -> None:
+        """Raise the timeout of a pending call in the flow.
+
+        The answer can already wait behind other events, for example after a long service
+        handler. So a busy node reads on for a short time before it gives up.
+        """
+        now = time.time()
+        if not self._srv_uuid or now <= self._srv_deadline:
+            return
+        if self._srv_expired is None:
+            self._srv_expired = now
+        if idle or now > self._srv_expired + 0.1:
             self._throw_to_generator(FlowError(ErrCode.FLOW_SERVICE_TIMEOUT, "Service timeout"))
             self._finish_step()
 

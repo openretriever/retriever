@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Service calls on the Dora executor, with a scripted node in place of dora.Node."""
+
+import time
+
+import pytest
+
+from retriever.flow import Flow, Latest, Rate, Trigger, io
+from retriever.flow.service import ServiceCall, handle_service
+
+pytest.importorskip("dora")
+pytest.importorskip("pyarrow")
+
+from retriever.rt.backend.dora import executor as dora_executor  # noqa: E402
+from retriever.rt.backend.dora.serde import deserialize_arrow, serialize_arrow  # noqa: E402
+
+LIMIT = 0.15
+
+
+@io
+class Value:
+    value: int
+
+
+class Provider(Flow[Value, Value]):
+    @handle_service
+    def ask(self, request: Value) -> Value:
+        return request
+
+    @handle_service
+    def spare(self, request: Value) -> Value:
+        return request
+
+    def step(self, inputs):
+        return inputs
+
+
+class Client(Flow[Value, Value]):
+    def __init__(self, retry=False):
+        super().__init__()
+        self.retry, self.seen = retry, []
+
+    def step(self, inputs):
+        try:
+            answer = yield ServiceCall(Provider.ask, Value(value=1), timeout=LIMIT)
+        except Exception as error:
+            self.seen.append(type(error).__name__)
+            if not self.retry:
+                return Value(value=-1)
+            answer = yield ServiceCall(Provider.spare, Value(value=2), timeout=LIMIT)
+        self.seen.append(answer.value)
+        return answer
+
+
+class Asks(Flow[Value, Value]):
+    """Call the provider once for each value."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def step(self, inputs):
+        answer = yield ServiceCall(Provider.ask, Value(value=inputs.value), timeout=LIMIT)
+        self.seen.append((inputs.value, answer.value))
+        return answer
+
+
+class Node:
+    """Give an event on each call and answer the requests that `answers` names."""
+
+    def __init__(self, idle, answers, seconds):
+        serialize_arrow(None)  # The first call is slow, so make it before the run starts.
+        self.idle, self.answers, self.end = idle, answers, time.time() + seconds
+        self.sent, self.requests, self.replies = [], [], []
+
+    def event(self, name, value, **metadata):
+        arrow, extra = serialize_arrow(value)
+        return {"type": "INPUT", "id": name, "value": arrow,
+                "metadata": {**extra, "_timestamp": str(time.time()), **metadata}}
+
+    def next(self, timeout=None):
+        if time.time() > self.end:
+            return {"type": "STOP"}
+        if self.replies:
+            return self.replies.pop(0)
+        if self.idle == "none":
+            time.sleep(timeout)
+            return None
+        if self.idle == "error":
+            time.sleep(timeout)
+            return {"type": "ERROR", "error": "Receiver timed out"}
+        time.sleep(0.005)
+        return self.event("tick", None)
+
+    def send_output(self, port, value, metadata=None):
+        if port != "_request_out":
+            self.sent.append(deserialize_arrow(value, metadata))
+            return
+        method = metadata["_srv_id"].split(".")[-1].split("/")[-1]
+        self.requests.append(method)
+        if method in self.answers:
+            extra = {"_srv_error": "busy"} if self.answers[method] is None else {}
+            self.replies.append(self.event("_response_in/x", self.answers[method],
+                                           _srv_uuid=metadata["_srv_uuid"], **extra))
+
+
+def run(monkeypatch, client, idle, answers, seconds=0.6, node=Node, clock=Rate(100), first=("tick", None)):
+    node = node(idle, answers, seconds)
+    monkeypatch.setattr(dora_executor.dora, "Node", lambda _: node)
+    executor = dora_executor.DoraExecutor(
+        "client", clock, input_ports=["value"], output_ports=["value"], adapters={"value": Latest()}, flow=client
+    )
+    if idle != "ticks":
+        node.replies.append(node.event(*first))
+    executor.run()
+    return node
+
+
+@pytest.mark.parametrize("idle", ["ticks", "none", "error"])
+def test_a_call_without_an_answer_times_out(monkeypatch, idle):
+    client = Client()
+    node = run(monkeypatch, client, idle, {})
+    assert client.seen and set(client.seen) == {"FlowError"}
+    assert node.sent[0] == -1
+    if idle == "ticks":
+        assert len(client.seen) >= 2
+
+
+@pytest.mark.parametrize("answers", [{"ask": None, "spare": Value(value=7)}, {"spare": Value(value=7)}])
+def test_a_flow_that_catches_the_error_can_call_again(monkeypatch, answers):
+    client = Client(retry=True)
+    node = run(monkeypatch, client, "ticks", answers)
+    assert client.seen[:2] == ["FlowError", 7]
+    assert node.requests[:2] == ["ask", "spare"]
+    assert node.sent[0] == 7
+
+
+def test_the_second_call_has_its_own_timeout(monkeypatch):
+    client = Client(retry=True)
+    node = run(monkeypatch, client, "ticks", {"ask": None}, seconds=LIMIT * 3.5)
+    assert node.requests.count("spare") >= 2
+    assert client.seen.count("FlowError") >= 2 and node.sent == []
+
+
+def test_an_answer_in_time_is_used(monkeypatch):
+    client = Client()
+    node = run(monkeypatch, client, "ticks", {"ask": Value(value=5)}, seconds=0.2)
+    assert set(client.seen) == {5} and set(node.sent) == {5}
+
+
+@pytest.mark.parametrize("queued", [0, 50])
+def test_an_answer_that_already_waits_is_not_a_timeout(monkeypatch, queued):
+    """The request is slow to send, and other events wait in front of its answer."""
+    client = Client()
+
+    class Slow(Node):
+        def send_output(self, port, value, metadata=None):
+            if port == "_request_out" and not self.requests:
+                time.sleep(2 * LIMIT)
+                self.replies += [self.event("tick", None) for _ in range(queued)]
+            super().send_output(port, value, metadata)
+
+        def next(self, timeout=None):
+            if self.requests and self.replies and not self.waited:
+                self.waited = True
+                time.sleep(1.5 * LIMIT)  # A service handler of this node is busy.
+            return super().next(timeout)
+
+        waited = False
+
+    run(monkeypatch, client, "none", {"ask": Value(value=5)}, seconds=1.2, node=Slow)
+    assert client.seen[0] == 5
+
+
+def test_an_input_that_came_during_the_call_starts_a_step(monkeypatch):
+    client = Asks()
+
+    class Two(Node):
+        def send_output(self, port, value, metadata=None):
+            if port == "_request_out" and not self.requests:
+                self.replies.append(self.event("value", 2))
+            super().send_output(port, value, metadata)
+
+    run(monkeypatch, client, "none", {"ask": Value(value=9)}, node=Two, clock=Trigger("value"), first=("value", 1))
+    assert client.seen == [(1, 9), (2, 9)]
