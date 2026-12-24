@@ -22,8 +22,8 @@ under "Changed" or "Breaking changes".
   already run. With `dora_fresh=True` it also stops the Dora runtime. The workers kept
   running before, and `stop()` did nothing.
 - On the multiprocessing backend, `stop()` no longer kills a worker that waits for its
-  next tick or that has unread output, so its `finalize()` runs. The limit of 5 s is now
-  for all workers together. A step that takes longer is still terminated.
+  next tick or that has unread output, so its `finalize()` runs. A step that takes longer
+  than 5 s is still terminated.
 
 ### Deprecated
 

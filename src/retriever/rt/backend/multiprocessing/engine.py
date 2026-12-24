@@ -199,8 +199,15 @@ class MPEngine(ExecutionEngine):
         done = threading.Event()
         # A daemon, because a read never ends if a worker died in the middle of a write.
         reader = threading.Thread(target=self._discard_unread, args=(done,), daemon=True)
+
+        def discard_unread():
+            try:
+                reader.start()
+            except RuntimeError as e:  # The system gives no more threads.
+                logger.warning(f"A worker with unread output can take long to stop: {e}")
+
         try:
-            stop_executors(self.executors, after_signal=reader.start)
+            stop_executors(self.executors, after_signal=discard_unread)
         finally:
             done.set()
         self._running = False

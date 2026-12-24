@@ -3,6 +3,7 @@
 
 import os
 import signal
+import threading
 import time
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from retriever.flow import Flow, Hybrid, Latest, Pipeline, Rate, Trigger, io  # noqa: E402
+from retriever.flow import Flow, Hybrid, Latest, Pipeline, Rate, io  # noqa: E402
 from retriever.rt.backend._shared import stop_executors  # noqa: E402
 from retriever.rt.backend.multiprocessing import scheduler as mp_scheduler  # noqa: E402
 from retriever.rt.backend.multiprocessing.engine import MPEngine  # noqa: E402
@@ -106,7 +107,7 @@ def test_a_camera_with_unread_frames_finishes(tmp_path, cameras, pause):
     names = [f"camera{i}" for i in range(cameras)]
     with Pipeline("cameras") as pipe:
         look = (Look(str(tmp_path), "look", pause) @ Rate(3 if pause else 60)).named("look")
-        for name, field in zip(names, "abc"):
+        for name, field in zip(names, "abc", strict=False):
             pipe.connect((Camera(str(tmp_path), name) @ Rate(30)).named(name), look, map={"image": field}, sync=Latest())
     engine = started(pipe, tmp_path, [*names, "look"])
     time.sleep(1.0)
@@ -115,17 +116,60 @@ def test_a_camera_with_unread_frames_finishes(tmp_path, cameras, pause):
     assert finalized(tmp_path) == sorted([*names, "look"])
 
 
-def test_the_time_limit_is_for_all_workers_together(tmp_path):
-    with Pipeline("long_steps") as pipe:
+class Saver:
+    """A worker that needs some seconds to save its data after the stop signal."""
+
+    pid, end, killed = 1, float("inf"), False
+
+    def __init__(self, seconds):
+        self.name, self.seconds = f"saver{seconds}", seconds
+
+    def is_alive(self):
+        return time.monotonic() < self.end and not self.killed
+
+    def stop(self):
+        self.end = time.monotonic() + self.seconds
+
+    def join(self, timeout=float("inf")):
+        while self.is_alive() and timeout > 0:
+            time.sleep(0.01)
+            timeout -= 0.01
+
+    def terminate(self):
+        self.killed = True
+
+
+def test_each_worker_has_its_own_time_to_finish():
+    savers = [Saver(0.4), Saver(0.8), Saver(30)]
+    stop_executors(savers, timeout=0.6)
+    assert [s.killed for s in savers] == [False, False, True]
+
+
+@pytest.mark.parametrize("threads", [True, False])
+def test_a_failed_start_and_a_missing_thread_leave_no_worker(tmp_path, monkeypatch, threads):
+    with Pipeline("failed_start") as pipe:
         camera = (Camera(str(tmp_path), "camera") @ Rate(30)).named("camera")
-        for i in range(3):
-            look = (Look(str(tmp_path), f"look{i}", 30.0) @ Trigger("a")).named(f"look{i}")
-            pipe.connect(camera, look, map={"image": "a"}, sync=Latest())
-    engine = started(pipe, tmp_path, ["look0", "look1", "look2"])
-    began = time.monotonic()
-    stop_executors(engine.executors, timeout=1.0)
-    assert time.monotonic() - began < 2.5
-    assert not engine.is_alive()
+        pipe.connect(camera, (Look(str(tmp_path), "look") @ Rate(3)).named("look"), map={"image": "a"}, sync=Latest())
+    engine = MPEngine(pipe.validate(), {})
+    engine.build()
+    workers = {e.name: e for e in engine.executors}
+
+    def fails_late():
+        time.sleep(1.5)
+        if not threads:
+            monkeypatch.setattr(threading.Thread, "start", no_thread)
+        raise OSError("process limit")
+
+    def no_thread(_):
+        raise RuntimeError("can't start new thread")
+
+    engine.executors = [workers["camera"], workers["look"]]
+    workers["look"].start = fails_late
+    with pytest.raises(OSError, match="process limit"):
+        engine.start()
+    assert not workers["camera"].is_alive()
+    if threads:
+        assert workers["camera"].exitcode == 0 and finalized(tmp_path) == ["camera"]
 
 
 def test_a_message_cut_off_by_a_crash_does_not_block_stop(tmp_path):
