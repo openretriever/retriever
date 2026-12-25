@@ -2,6 +2,7 @@
 """stop() on the multiprocessing backend lets each worker finish and is quick."""
 
 import os
+import pickle
 import signal
 import threading
 import time
@@ -231,6 +232,13 @@ def test_stop_does_not_unpickle_the_unread_messages(tmp_path):
     _, codes = stop(engine)
     assert set(codes.values()) == {0}
     assert not (tmp_path / f"{os.getpid()}.unpickled").exists()
+
+
+@pytest.mark.parametrize("clock", [Rate(1), Hybrid(1, trigger=["value"])])
+def test_a_scheduler_can_go_to_a_spawned_worker(clock):
+    """Windows starts each worker with spawn, which pickles the scheduler."""
+    copy = pickle.loads(pickle.dumps(mp_scheduler.MPScheduler(clock)))
+    assert copy.should_stop() is False
 
 
 def test_the_rate_keeps_its_times():

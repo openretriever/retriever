@@ -23,6 +23,7 @@ under "Changed" or "Breaking changes".
   The workers kept running before, and `stop()` did nothing.
 - If a flow in the main thread raises on the Dora backend, `start()` now stops the workers and
   the dataflow and removes the temporary files before it raises. Before, only `stop()` did this.
+  After such an error, a folder that you gave with `yaml_dir` stays. Before, `stop()` removed it.
 - On the multiprocessing backend, `stop()` no longer kills a worker that waits for its
   next tick or that has unread output, so its `finalize()` runs. A step that takes longer
   than 5 s is still terminated.

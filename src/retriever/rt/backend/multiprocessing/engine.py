@@ -222,6 +222,7 @@ class MPEngine(ExecutionEngine):
         """Read what the stopped consumers left: a worker cannot exit with a full pipe.
 
         This is get_nowait() without unpickling, which could run user code in this process.
+        The queue has no public call for that, so this uses its private members.
         """
         while not done.wait(0.01):
             while not done.is_set() and queue._rlock.acquire(False):

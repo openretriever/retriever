@@ -18,6 +18,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_INPUT_WAIT_TIMEOUT_S = 0.1
 
 
+def _never() -> bool:
+    return False
+
+
 class MPScheduler(Scheduler):
     """
     Scheduler implementation for multiprocessing backend.
@@ -32,8 +36,9 @@ class MPScheduler(Scheduler):
         self.clock = clock
         self.next_tick: Optional[float] = None
         self._last_lag_log: float = 0.0
-        # The executor replaces this with its stop flag.
-        self.should_stop: Callable[[], bool] = lambda: False
+        # The executor replaces this with its stop flag. Not a lambda: with the spawn start
+        # method (Windows), the scheduler is pickled.
+        self.should_stop: Callable[[], bool] = _never
 
     def reset(self) -> None:
         """Reset scheduler timing state."""
