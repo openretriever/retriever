@@ -9,7 +9,11 @@ from retriever.flow import Flow, Hybrid, Latest, Rate, Trigger, io
 from retriever.flow.clock import Synchronized
 from retriever.flow.service import ServiceCall, handle_service
 from retriever.rt.control import Controllable
-from retriever.rt.control.channel import ControlCommand, ControlMessage, InProcessControlChannel
+from retriever.rt.control.channel import (
+    ControlCommand,
+    ControlMessage,
+    InProcessControlChannel,
+)
 
 pytest.importorskip("dora")
 pytest.importorskip("pyarrow")
