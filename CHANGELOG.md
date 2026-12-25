@@ -16,6 +16,13 @@ under "Changed" or "Breaking changes".
   `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
   `__dir__`.
 
+### Fixed
+
+- `Synchronized` finds a match when one input runs ahead of the others. With
+  `Latest()` or `Hold()` edges, the matching record was dropped before the other
+  input had it, and the node never ran. This is for the multiprocessing and Dora
+  backends.
+
 ### Deprecated
 
 - Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,

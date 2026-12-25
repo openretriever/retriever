@@ -21,6 +21,7 @@ from retriever.rt.backend._shared import (
     build_rerun_path,
     configure_worker_logging,
     ensure_runtime_flow_initialized,
+    is_synchronized,
     poll_control_command,
     reset_adapters,
     resolve_viz_policy,
@@ -221,6 +222,16 @@ class DoraExecutor(multiprocessing.Process, Executor):
             return self.flow.control_pre_step()
         return True
 
+    @staticmethod
+    def _create_subscriber(
+        port: str, adapter: Adapter, clock: Clock, buffer_engine: str = "python"
+    ) -> DoraSubscriber:
+        return DoraSubscriber(
+            buffer_size=adapter.buffer_size,
+            buffer_engine=buffer_engine,
+            synchronized=is_synchronized(clock, port),
+        )
+
     def _reset_adapters(self) -> None:
         """Reset all adapters to clear their internal state."""
         reset_adapters(self.node_id, self.adapters)
@@ -278,9 +289,8 @@ class DoraExecutor(multiprocessing.Process, Executor):
 
             # Create input subscribers
             self.inputs = {
-                port: DoraSubscriber(
-                    buffer_size=self.adapters[port].buffer_size,
-                    buffer_engine=self.buffer_engine,  # Tier B.3
+                port: self._create_subscriber(
+                    port, self.adapters[port], self.clock, self.buffer_engine
                 )
                 for port in self.input_ports
             }

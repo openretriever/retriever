@@ -32,7 +32,7 @@ class MPChannel:
     Implements Publisher/Subscriber protocols.
     """
 
-    def __init__(self, queue: Queue, buffer_size: int, *, buffer_engine: BufferEngineKind = "python", on_full: Optional[str] = None):
+    def __init__(self, queue: Queue, buffer_size: int, *, buffer_engine: BufferEngineKind = "python", on_full: Optional[str] = None, synchronized: bool = False):
         """
         Initialize MPChannel.
 
@@ -40,9 +40,13 @@ class MPChannel:
             queue: multiprocessing.Queue for IPC
             buffer_size: temporal buffer capacity
             on_full: Behavior when queue is full ('drop' or 'warn')
+            synchronized: A Synchronized clock waits for this input
         """
         self._queues = [queue]
-        self._engine = create_buffer_engine(buffer_engine, buffer_size=buffer_size)
+        self.buffer_size = buffer_size
+        self._engine = create_buffer_engine(
+            buffer_engine, buffer_size=buffer_size, synchronized=synchronized
+        )
         self.arrival_flag = False
         self.on_full = on_full
         self.rerun_path: Optional[str] = None
