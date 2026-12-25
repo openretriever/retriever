@@ -26,6 +26,13 @@ under "Changed" or "Breaking changes".
   `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
   `DeprecationWarning` shims.
 
+### Fixed
+
+- The same-tick cycle message suggests `Prev()` only on edges that trigger no node,
+  and says when a cycle has no such edge. It names only handles that exist in the
+  pipeline, and gives no edit for an input inside a composite flow, which can have
+  another port name outside.
+
 ## [0.2.0] — Unreleased
 
 ### Added
