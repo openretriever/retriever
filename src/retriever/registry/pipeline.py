@@ -9,7 +9,6 @@ and reused locally.
 from __future__ import annotations
 
 import keyword
-import logging
 import re
 import time
 from collections.abc import Mapping
@@ -22,22 +21,6 @@ from retriever._internal import load_plugins
 
 PipelineFactory = Callable[..., Union[IR, PipelineBuilder]]
 PortSelectors = Iterable[str] | Mapping[str, str]
-logger = logging.getLogger(__name__)
-_plugins_load_warning_emitted = False
-
-
-def _ensure_plugins_loaded() -> None:
-    global _plugins_load_warning_emitted
-    # Best-effort plugin loading: enables external packages to register pipelines.
-    try:
-        load_plugins()
-    except Exception:
-        if not _plugins_load_warning_emitted:
-            logger.warning(
-                "Failed to load retriever pipeline plugins; continuing with local registry only.",
-                exc_info=True,
-            )
-            _plugins_load_warning_emitted = True
 
 
 @dataclass(frozen=True)
@@ -117,7 +100,7 @@ class PipelineRegistry:
         self._pipelines[name] = info
 
     def get(self, name: str) -> PipelineInfo:
-        _ensure_plugins_loaded()
+        load_plugins()
         try:
             return self._pipelines[name]
         except KeyError:
@@ -125,7 +108,7 @@ class PipelineRegistry:
             raise ValueError(f"Pipeline '{name}' not found. Available: {available}") from None
 
     def list(self, *, category: Optional[str] = None) -> Dict[str, PipelineInfo]:
-        _ensure_plugins_loaded()
+        load_plugins()
         if category is None:
             return dict(self._pipelines)
         return {name: info for name, info in self._pipelines.items() if info.category == category}
