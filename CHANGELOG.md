@@ -16,6 +16,12 @@ under "Changed" or "Breaking changes".
   `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
   `__dir__`.
 
+### Fixed
+
+- `Behavior.select` with an array control gives a missing value when both branches are
+  missing. A calculation or comparison on it raised `TypeError`. This value has no shape,
+  so `is_missing()` of it is one flag, not one for each part.
+
 ### Deprecated
 
 - Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
