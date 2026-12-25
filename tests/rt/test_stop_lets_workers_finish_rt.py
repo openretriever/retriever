@@ -188,6 +188,51 @@ def test_a_message_cut_off_by_a_crash_does_not_block_stop(tmp_path):
     assert seconds < 2.5
 
 
+def test_a_message_cut_off_by_a_crash_does_not_hold_up_another_camera(tmp_path):
+    with Pipeline("crash") as pipe:
+        look = (Look(str(tmp_path), "look", 60.0) @ Rate(20)).named("look")
+        for name, field in (("camera0", "a"), ("camera1", "b")):
+            pipe.connect((Camera(str(tmp_path), name) @ Rate(20)).named(name), look, map={"image": field}, sync=Latest())
+    engine = started(pipe, tmp_path, ["camera0", "camera1", "look"])
+    workers = {e.name: e for e in engine.executors}
+    time.sleep(1.0)  # The first step of "look" still runs, and each camera waits in the middle of a frame.
+    for name in ("look", "camera0"):
+        os.kill(workers[name].pid, signal.SIGKILL)
+        workers[name].join()
+    seconds, codes = stop(engine)
+    assert codes["camera1"] == 0 and seconds < 2.5
+    assert finalized(tmp_path) == ["camera1"]
+
+
+class Marked:
+    """A value that tells which process unpickles it."""
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def __setstate__(self, state):
+        mark(state["folder"], os.getpid(), "unpickled")
+
+
+class MarkedCamera(Camera):
+    def step(self, _):
+        mark(*self.where, "ran")
+        return Frame(image=Marked(self.where[0]))
+
+
+def test_stop_does_not_unpickle_the_unread_messages(tmp_path):
+    with Pipeline("marked") as pipe:
+        look = (Look(str(tmp_path), "look", 1.5) @ Rate(20)).named("look")
+        camera = (MarkedCamera(str(tmp_path), "camera") @ Rate(20)).named("camera")
+        pipe.connect(camera, look, map={"image": "a"}, sync=Latest())
+    engine = started(pipe, tmp_path, ["camera", "look"])
+    time.sleep(0.5)
+    assert any(channel.reader.poll() for channel in engine.channels.values())
+    _, codes = stop(engine)
+    assert set(codes.values()) == {0}
+    assert not (tmp_path / f"{os.getpid()}.unpickled").exists()
+
+
 def test_the_rate_keeps_its_times():
     scheduler = mp_scheduler.MPScheduler(Rate(20))
     began = time.time()

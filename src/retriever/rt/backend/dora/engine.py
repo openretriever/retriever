@@ -253,12 +253,16 @@ class DoraEngine(ExecutionEngine):
         try:
             self._start_all()
         except BaseException:
-            # The caller gets no engine back, so nobody else can stop the workers. The
-            # YAML stays: the user may need to read it, and start() can be tried again.
+            # The caller gets no engine back, so nobody else can stop the workers.
             logger.error("Start failed, stopping what already runs")
+            # A worker cannot start twice. Before the first one, start() can be tried again, so
+            # the YAML stays, and the user can read it.
+            used = self._running or any(getattr(e, "pid", None) is not None for e in self.executors)
             self._running = True  # The caller can stop() again if this cleanup is interrupted.
             try:
-                self._stop_what_runs(destroy=self.config.get("dora_fresh", False))
+                self._stop_what_runs()
+                if used and not self.config.get("yaml_dir"):
+                    self._cleanup_temp_files()
             except Exception:
                 logger.exception("Cleanup after the failed start failed too")
             raise
@@ -424,23 +428,18 @@ class DoraEngine(ExecutionEngine):
             return
 
         logger.info("Stopping all executors")
-        # Destroy dora runtime (optional, disabled by default)
-        self._stop_what_runs(
-            destroy=self.config.get("dora_destroy", False) or self.config.get("dora_fresh", False)
-        )
+        self._stop_what_runs()
+        self._cleanup_temp_files()
 
-        # Cleanup temp files
-        if not self.config.get("keep_yaml", False):
-            self._cleanup_temp_files()
-
-    def _stop_what_runs(self, destroy: bool) -> None:
-        """Stop the workers and the dataflow, and the dora runtime if `destroy`."""
+    def _stop_what_runs(self) -> None:
+        """Stop the workers, the dataflow and, if the config says so, the dora runtime."""
         stop_executors(self.executors)
         self._running = False
         logger.info("All executors stopped")
         if self._dora_started:
             self._stop_dataflow()
-        if destroy:
+        # Destroy dora runtime (optional, disabled by default)
+        if self.config.get("dora_destroy", False) or self.config.get("dora_fresh", False):
             self._destroy_dora_runtime()
 
     def _stop_dataflow(self) -> None:
@@ -498,7 +497,9 @@ class DoraEngine(ExecutionEngine):
             logger.warning(f"Failed to destroy dora runtime: {e}")
 
     def _cleanup_temp_files(self) -> None:
-        """Remove temporary directory and YAML file."""
+        """Remove temporary directory and YAML file, except with keep_yaml."""
+        if self.config.get("keep_yaml", False):
+            return
         if self._temp_dir and self._temp_dir.exists():
             logger.debug(f"Cleaning up temp directory: {self._temp_dir}")
 

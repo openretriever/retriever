@@ -19,8 +19,10 @@ under "Changed" or "Breaking changes".
 ### Fixed
 
 - If the multiprocessing or Dora backend cannot start, it now stops the workers that
-  already run. With `dora_fresh=True` it also stops the Dora runtime. The workers kept
-  running before, and `stop()` did nothing.
+  already run. With `dora_fresh=True` or `dora_destroy=True` it also stops the Dora runtime.
+  The workers kept running before, and `stop()` did nothing.
+- If a flow in the main thread raises on the Dora backend, `start()` now stops the workers and
+  the dataflow and removes the temporary files before it raises. Before, only `stop()` did this.
 - On the multiprocessing backend, `stop()` no longer kills a worker that waits for its
   next tick or that has unread output, so its `finalize()` runs. A step that takes longer
   than 5 s is still terminated.

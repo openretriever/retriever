@@ -6,7 +6,6 @@ Orchestrates pipeline execution using Python's multiprocessing module.
 
 import threading
 import time
-from queue import Empty
 from typing import Dict, List, Any, Optional
 
 from retriever.ir.core import IR, IRNode, IRVizPolicy
@@ -197,12 +196,17 @@ class MPEngine(ExecutionEngine):
 
         logger.info("Stopping all executors")
         done = threading.Event()
-        # A daemon, because a read never ends if a worker died in the middle of a write.
-        reader = threading.Thread(target=self._discard_unread, args=(done,), daemon=True)
+        # One daemon for each queue, because a read never ends if a worker died in the middle
+        # of a write.
+        readers = [
+            threading.Thread(target=self._discard_unread, args=(channel.queue, done), daemon=True)
+            for channel in self.channels.values()
+        ]
 
         def discard_unread():
             try:
-                reader.start()
+                for reader in readers:
+                    reader.start()
             except RuntimeError as e:  # The system gives no more threads.
                 logger.warning(f"A worker with unread output can take long to stop: {e}")
 
@@ -213,17 +217,21 @@ class MPEngine(ExecutionEngine):
         self._running = False
         logger.info("All executors stopped")
 
-    def _discard_unread(self, done: threading.Event) -> None:
-        """Read what the stopped consumers left: a worker cannot exit with a full pipe."""
+    @staticmethod
+    def _discard_unread(queue: Any, done: threading.Event) -> None:
+        """Read what the stopped consumers left: a worker cannot exit with a full pipe.
+
+        This is get_nowait() without unpickling, which could run user code in this process.
+        """
         while not done.wait(0.01):
-            for channel in list(self.channels.values()):
+            while not done.is_set() and queue._rlock.acquire(False):
                 try:
-                    while not done.is_set():
-                        channel.queue.get_nowait()
-                except Empty:
-                    continue
-                except Exception:
-                    logger.debug("Skipped an unread message", exc_info=True)
+                    if not queue._poll():
+                        break
+                    queue._recv_bytes()
+                    queue._sem.release()
+                finally:
+                    queue._rlock.release()
 
     def wait(self, timeout: Optional[float] = None) -> None:
         """

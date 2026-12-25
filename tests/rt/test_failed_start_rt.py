@@ -4,6 +4,7 @@
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -91,14 +92,51 @@ def dora(monkeypatch):
     return built
 
 
-@pytest.mark.parametrize("fresh", [True, False])
-def test_dora_stops_only_the_runtime_that_it_started(dora, fresh):
-    engine, commands = dora(fail="start", dora_fresh=fresh)
+@pytest.mark.parametrize("option", ["dora_fresh", "dora_destroy", None])
+def test_dora_stops_the_runtime_only_if_the_config_says_so(dora, option):
+    engine, commands = dora(fail="start", **({option: True} if option else {}))
     with pytest.raises(RuntimeError, match="dora start failed"):
         engine.start()
     after = commands[commands.index("start") + 1 :]
-    assert after == (["destroy"] if fresh else [])
+    assert after == (["destroy"] if option else [])
     assert engine.get_yaml_path().exists() and not engine._running
+
+
+def fails():
+    raise ValueError("window closed")
+
+
+def runs_in_main_thread(engine):
+    engine.executors = []
+    engine.main_thread_runners = [SimpleNamespace(name="window", run=fails)]
+
+
+def second_worker_cannot_start(engine):
+    first = SimpleNamespace(name="a", pid=1, start=lambda: None, is_alive=lambda: False, join=lambda **_: None)
+    engine.executors = [first, SimpleNamespace(name="b", pid=None, start=fails)]
+
+
+@pytest.mark.parametrize("option", ["dora_fresh", "dora_destroy", None])
+@pytest.mark.parametrize("failure", [runs_in_main_thread, second_worker_cannot_start])
+def test_an_error_after_a_worker_ran_leaves_no_runtime_and_no_files(dora, failure, option):
+    engine, commands = dora(**({option: True} if option else {}))
+    failure(engine)
+    with pytest.raises(ValueError, match="window closed"):
+        engine.start()
+    after = ["stop", "destroy"] if option else ["stop"]
+    assert commands[commands.index("start") + 1 :] == after
+    assert not engine.get_yaml_path().parent.exists()
+    engine.stop()
+    assert commands[commands.index("start") + 1 :] == after
+
+
+@pytest.mark.parametrize("option", ["keep_yaml", "yaml_dir"])
+def test_an_error_after_a_worker_ran_keeps_the_files_that_the_user_wants(dora, tmp_path, option):
+    engine, _ = dora(**{option: str(tmp_path)})
+    runs_in_main_thread(engine)
+    with pytest.raises(ValueError, match="window closed"):
+        engine.start()
+    assert engine.get_yaml_path().exists()
 
 
 def test_dora_stops_the_dataflow_and_the_workers_if_a_worker_cannot_start(dora):
