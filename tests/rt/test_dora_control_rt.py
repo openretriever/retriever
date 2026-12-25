@@ -159,8 +159,25 @@ def test_an_error_in_a_command_is_an_answer_and_not_a_crash(play):
             if self.resets > 1:
                 raise RuntimeError("no home position")
 
-    flow, answers = play([value(1), RESET, STATE, value(2)], Trigger("value"), Fragile())
+    script = [value(1), RESET, STATE, value(2), lambda _: flow.seen.append("paused"), RESUME, STATE]
+    flow = Fragile()
+    _, answers = play(script, Trigger("value"), flow)
     assert not answers[0].success and "no home position" in answers[0].error
+    assert [a.data["state"].value for a in answers if a.data] == ["paused", "running"]
+    assert flow.seen == [1, "paused", 2]
+
+
+def test_a_flow_without_control_runs_on_after_an_error_in_reset(play):
+    class Fragile(Seen):
+        def reset(self):
+            super().reset()
+            self.resets += 1
+            if self.resets > 1:
+                raise RuntimeError("no home position")
+
+    flow, answers = play([value(1), RESET, value(2)], Trigger("value"), Fragile())
+    assert not answers[0].success and "no home position" in answers[0].error
+    assert flow.seen == [1, 2]
 
 
 class Doubler(Flow[Value, None]):

@@ -22,6 +22,11 @@ under "Changed" or "Breaking changes".
   It answered with success before, but the flow kept running. `reset()` also drops the
   inputs that the flow has received and a service call that still waits for its answer.
   `stop()` no longer answers with an error.
+- An error in the `reset()` of a flow after a reset command on the Dora backend is now an
+  answer with `success=False`, and the node keeps running. A `Controllable` flow stays paused
+  until `resume()`. Before, the error ended the node without an answer.
+- `get_state()` on the Dora backend now reports the real state. A flow that runs is
+  `running`. Before, it was `uninitialized` until the first `pause()`.
 
 - On the Dora backend, a service call raises its timeout error also while other inputs
   arrive. A flow that catches a service error can make another call. An input that
