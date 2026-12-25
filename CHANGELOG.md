@@ -27,10 +27,13 @@ under "Changed" or "Breaking changes".
   until `resume()`. Before, the error ended the node without an answer.
 - `get_state()` on the Dora backend now reports the real state. A flow that runs is
   `running`. Before, it was `uninitialized` until the first `pause()`.
-
 - On the Dora backend, a service call raises its timeout error also while other inputs
   arrive. A flow that catches a service error can make another call. An input that
   arrives during a call starts its step when the call ends.
+- A service call on the Dora backend now ends at its timeout. Before, a node without other
+  inputs could wait up to 1 s longer and still take the answer. Use a longer timeout if your
+  service needs that time. An answer that arrived while the node was busy still counts. On a node
+  that always has a next input, the error can come 1 s after the timeout.
 
 ### Deprecated
 

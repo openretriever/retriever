@@ -119,7 +119,7 @@ class DoraScheduler(Scheduler):
         self._tick_received = True
         self._pending_tick_ts = tick_ts
 
-    def next(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
+    def next(self, inputs: Dict[str, Subscriber], use_tick: bool = True) -> ScheduleResult:
         """
         Advance to next execution point.
 
@@ -127,12 +127,13 @@ class DoraScheduler(Scheduler):
 
         Args:
             inputs: Dict mapping port name to Subscriber
+            use_tick: False leaves a waiting tick for the next call, so only an input counts
 
         Returns:
             ScheduleResult with execution decision and fields to sample
         """
         if isinstance(self.clock, Rate):
-            return self._check_rate()
+            return self._check_rate(use_tick)
         elif isinstance(self.clock, Trigger):
             # Synchronized is a subclass of Trigger but needs special logic
             from retriever.flow.clock import Synchronized
@@ -140,13 +141,13 @@ class DoraScheduler(Scheduler):
                 return self._check_synchronized(inputs)
             return self._check_trigger(inputs)
         elif isinstance(self.clock, Hybrid):
-            return self._check_hybrid(inputs)
+            return self._check_hybrid(inputs, use_tick)
         else:
             raise ValueError(f"Unknown clock type: {type(self.clock)}")
 
-    def _check_rate(self) -> ScheduleResult:
+    def _check_rate(self, use_tick: bool) -> ScheduleResult:
         """Check if tick event received."""
-        if self._tick_received:
+        if use_tick and self._tick_received:
             self._tick_received = False
             now = self._pending_tick_ts or time.time()
             self._pending_tick_ts = None
@@ -167,10 +168,10 @@ class DoraScheduler(Scheduler):
         result, self._last_tick_ts = check_synchronized(inputs, self.clock.fields, self._last_tick_ts)
         return result
 
-    def _check_hybrid(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
+    def _check_hybrid(self, inputs: Dict[str, Subscriber], use_tick: bool) -> ScheduleResult:
         """Check tick or trigger fields."""
         # Check tick first
-        if self._tick_received:
+        if use_tick and self._tick_received:
             self._tick_received = False
             now = self._pending_tick_ts or time.time()
             self._pending_tick_ts = None

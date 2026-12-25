@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from retriever.flow import Flow, Latest, Rate, Trigger, io
+from retriever.flow import Flow, Hybrid, Latest, Rate, Trigger, io
 from retriever.flow.service import ServiceCall, handle_service
 
 pytest.importorskip("dora")
@@ -109,11 +109,11 @@ class Node:
                                            _srv_uuid=metadata["_srv_uuid"], **extra))
 
 
-def run(monkeypatch, client, idle, answers, seconds=0.6, node=Node, clock=Rate(100), first=("tick", None)):
+def run(monkeypatch, client, idle, answers, seconds=0.6, node=Node, clock=None, first=("tick", None)):
     node = node(idle, answers, seconds)
     monkeypatch.setattr(dora_executor.dora, "Node", lambda _: node)
     executor = dora_executor.DoraExecutor(
-        "client", clock, input_ports=["value"], output_ports=["value"], adapters={"value": Latest()}, flow=client
+        "client", clock or Rate(100), input_ports=["value"], output_ports=["value"], adapters={"value": Latest()}, flow=client
     )
     if idle != "ticks":
         node.replies.append(node.event(*first))
@@ -192,12 +192,75 @@ def test_an_input_that_came_during_the_call_starts_a_step(monkeypatch):
     assert client.seen == [(1, 9), (2, 9)]
 
 
-def test_a_call_times_out_also_if_the_node_never_waits(monkeypatch):
+class TickDuringCall(Node):
+    """While the first call waits, a tick (and an input) come, and then the answer."""
+
+    names = ["tick"]
+
+    def send_output(self, port, value, metadata=None):
+        if port == "_request_out" and not self.requests:
+            for name in self.names:
+                later = {"_timestamp": str(time.time() + 0.02)} if name == "tick" else {}
+                self.replies.append(self.event(name, 2 if name == "value" else None, **later))
+        super().send_output(port, value, metadata)
+
+
+def test_a_tick_that_came_during_the_call_starts_no_step_between_two_ticks(monkeypatch):
+    node = run(monkeypatch, Client(), "none", {"ask": Value(value=5)}, node=TickDuringCall)
+    assert node.sent == [5] and node.requests == ["ask"]
+
+
+def test_the_next_tick_starts_one_step(monkeypatch):
+    class Next(TickDuringCall):
+        def send_output(self, port, value, metadata=None):
+            super().send_output(port, value, metadata)
+            if port != "_request_out" and len(self.sent) == 1:
+                self.replies.append(self.event("tick", None, _timestamp=str(time.time() + 0.04)))
+
+    node = run(monkeypatch, Client(), "none", {"ask": Value(value=5)}, node=Next)
+    assert node.sent == [5, 5] and node.requests == ["ask", "ask"]
+
+
+def test_an_input_starts_a_step_at_once_also_if_a_tick_waits(monkeypatch):
+    class Both(TickDuringCall):
+        names = ["tick", "value"]
+
+    client = Asks()
+    run(monkeypatch, client, "none", {"ask": Value(value=9)}, node=Both,
+        clock=Hybrid(100, trigger=["value"]), first=("value", 1))
+    assert client.seen == [(1, 9), (2, 9)]
+
+
+@pytest.mark.parametrize("work", [0.0, 0.02])
+def test_a_call_times_out_also_if_the_node_never_waits(monkeypatch, work):
     class Busy(Node):
         def next(self, timeout=None):
             self.tick = 0.0  # The next event is always there.
+            time.sleep(work)
             return super().next(timeout)
 
     client = Client()
-    run(monkeypatch, client, "ticks", {}, seconds=3.0, node=Busy)
-    assert client.seen and set(client.seen) == {"FlowError"}
+    run(monkeypatch, client, "ticks", {}, seconds=LIMIT + 1.5, node=Busy)
+    assert client.seen == ["FlowError"]
+
+
+def test_slow_handlers_in_front_of_the_answer_make_no_timeout(monkeypatch):
+    class Both(Client):
+        @handle_service
+        def own(self, request: Value) -> Value:
+            self.seen.append("own")
+            time.sleep(1.2)
+            return request
+
+    class Asked(Node):
+        def send_output(self, port, value, metadata=None):
+            if port == "_request_out" and not self.requests:
+                service = Both.own.descriptor.service_id
+                self.replies += [self.event("_request_in/x", Value(value=n), _srv_uuid=str(n), _srv_id=service)
+                                 for n in range(3)]
+            super().send_output(port, value, metadata)
+
+    client = Both()
+    node = run(monkeypatch, client, "none", {"ask": Value(value=5)}, seconds=4.5, node=Asked)
+    assert client.seen == ["own", 5, "own", "own"]
+    assert len(node.sent) == 4
