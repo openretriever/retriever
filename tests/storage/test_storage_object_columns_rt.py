@@ -203,3 +203,15 @@ def test_infer_object_encoding_works_without_numpy(monkeypatch):
     assert _arrow.infer_object_encoding([["red"], None, []]) == _arrow.ENCODING_STRING_LIST
     assert _arrow.infer_object_encoding([[], None]) is None
     assert _arrow.infer_object_encoding(["red", None]) is None
+
+
+@pytest.mark.parametrize("backend", ["arrow", "numpy", "python"])
+@pytest.mark.parametrize(("values", "dtype"), [([0, .5], "float64"), ([None, 2**63], "uint64")])
+def test_promoted_scalar_column_reads_back_with_a_scalar_shape(tmp_path, values, dtype, backend):
+    pytest.importorskip("pyarrow")
+    from retriever.storage import Storage
+
+    path = tmp_path / "rows.arrow"
+    Storage.from_numpy([0., 1.], {"u": np.array(values, dtype=object)}).save(path)
+    column = Storage.open(path, backend=backend)["u"]
+    assert (column.dtype, column.shape, column.tolist()) == (np.dtype(dtype), (), values)
