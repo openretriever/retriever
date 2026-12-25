@@ -29,11 +29,16 @@ under "Changed" or "Breaking changes".
   `running`. Before, it was `uninitialized` until the first `pause()`.
 - On the Dora backend, a service call raises its timeout error also while other inputs
   arrive. A flow that catches a service error can make another call. An input that
-  arrives during a call starts its step when the call ends.
+  arrives during a call starts its step when the call ends, so a `Trigger` or `Hybrid` flow
+  with service calls can run more often than before.
 - A service call on the Dora backend now ends at its timeout. Before, a node without other
   inputs could wait up to 1 s longer and still take the answer. Use a longer timeout if your
-  service needs that time. An answer that arrived while the node was busy still counts. On a node
-  that always has a next input, the error can come 1 s after the timeout.
+  service needs that time. `timeout=0` takes only an answer that is already there. The time to
+  send the request does not count.
+- An answer that arrived while the node was busy still counts. So if the node was busy until
+  the timeout, for example in its own service handler, the error comes about 0.1 s later. On a node
+  that always has a next input, it can come 1 s later. Requests to the node's own service
+  handlers wait during that time.
 
 ### Deprecated
 

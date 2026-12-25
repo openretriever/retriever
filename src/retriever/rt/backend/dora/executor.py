@@ -47,6 +47,10 @@ logger = logging.getLogger(__name__)
 
 # A node that always has a next event looks this long for an answer that already waits.
 LATE_ANSWER_WAIT_S = 1.0
+# After work longer than LONG_WORK_S, an answer that waits needs up to ANSWER_DELIVERY_S to
+# come out of dora on a loaded computer.
+LONG_WORK_S = 0.01
+ANSWER_DELIVERY_S = 0.1
 
 
 class DoraExecutor(multiprocessing.Process, Executor):
@@ -130,6 +134,8 @@ class DoraExecutor(multiprocessing.Process, Executor):
         self._held_by_pause = False
         self._srv_deadline: float = 0
         self._srv_late_since: Optional[float] = None
+        self._srv_look_until: float = 0
+        self._work_since: float = 0
         self._held_requests: List[Dict[str, Any]] = []
 
     @property
@@ -374,6 +380,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
                     continue
 
                 event = self._next_event()
+                self._work_since = time.time()
 
                 if event is None:
                     self._check_service_timeout(idle=True)
@@ -600,7 +607,8 @@ class DoraExecutor(multiprocessing.Process, Executor):
 
         self.node.send_output("_request_out", arrow, metadata=meta)
         # A large request takes long to send. That time is not part of the wait.
-        self._srv_deadline = time.time() + call.timeout
+        self._work_since = time.time()
+        self._srv_deadline = self._work_since + call.timeout
         logger.debug(f"[{self.node_id}] Sent service request: {meta['_srv_id']}")
 
     def _handle_service_response(self, event: Dict[str, Any]) -> None:
@@ -653,11 +661,14 @@ class DoraExecutor(multiprocessing.Process, Executor):
         handler. So the node first reads what waits, but not longer than LATE_ANSWER_WAIT_S.
         """
         now = time.time()
+        if not idle and now - self._work_since > LONG_WORK_S:
+            self._srv_look_until = now + ANSWER_DELIVERY_S
         if not self._srv_uuid or now <= self._srv_deadline:
             return
         if self._srv_late_since is None:
             self._srv_late_since = now
-        if idle or now - self._srv_late_since > LATE_ANSWER_WAIT_S:
+        waited = idle and now > self._srv_look_until
+        if waited or now - self._srv_late_since > LATE_ANSWER_WAIT_S:
             self._throw_to_generator(FlowError(ErrCode.FLOW_SERVICE_TIMEOUT, "Service timeout"))
             self._finish_step()
 

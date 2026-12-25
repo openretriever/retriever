@@ -244,6 +244,41 @@ def test_a_call_times_out_also_if_the_node_never_waits(monkeypatch, work):
     assert client.seen == ["FlowError"]
 
 
+@pytest.mark.parametrize("answers, seen", [({"ask": Value(value=5)}, 5), ({}, "FlowError")])
+@pytest.mark.parametrize("work", [0.95 * LIMIT, 1.2 * LIMIT])
+def test_an_answer_that_comes_out_slowly_after_a_long_handler_is_used(monkeypatch, work, answers, seen):
+    """On a loaded computer, a waiting event needs longer to come out than the node's shortest wait."""
+
+    class Both(Client):
+        @handle_service
+        def own(self, request: Value) -> Value:
+            time.sleep(work)
+            return request
+
+    class Loaded(Node):
+        ready = 0.0
+
+        def send_output(self, port, value, metadata=None):
+            if port == "_request_out" and not self.requests:
+                service = Both.own.descriptor.service_id
+                self.replies.append(self.event("_request_in/x", Value(value=1), _srv_uuid="1", _srv_id=service))
+            super().send_output(port, value, metadata)
+            if port == "_response_out":
+                self.ready = time.time() + 0.04
+
+        def next(self, timeout=None):
+            left = self.ready - time.time()
+            if left > 0:
+                time.sleep(min(timeout, left))
+                if timeout < left:
+                    return None
+            return super().next(timeout)
+
+    client = Both()
+    run(monkeypatch, client, "none", answers, node=Loaded)
+    assert client.seen == [seen]
+
+
 def test_slow_handlers_in_front_of_the_answer_make_no_timeout(monkeypatch):
     class Both(Client):
         @handle_service
