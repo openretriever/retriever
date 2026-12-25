@@ -5,7 +5,7 @@ Sleep-based timing for Rate, connection.wait() for Trigger/Hybrid.
 """
 
 import time
-from typing import Callable, Dict
+from typing import Callable, Dict, Optional
 from multiprocessing.connection import wait as connection_wait
 from retriever.flow.clock import Clock, Rate, Trigger, Hybrid, Synchronized
 from retriever.rt.backend._shared import check_arrival, check_synchronized
@@ -30,7 +30,7 @@ class MPScheduler(Scheduler):
     def __init__(self, clock: Clock):
         """Initialize scheduler with clock configuration."""
         self.clock = clock
-        self.next_tick = None
+        self.next_tick: Optional[float] = None
         self._last_lag_log: float = 0.0
         # The executor replaces this with its stop flag.
         self.should_stop: Callable[[], bool] = lambda: False
