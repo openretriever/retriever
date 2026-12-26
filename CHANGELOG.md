@@ -5,110 +5,14 @@ under "Changed" or "Breaking changes".
 
 ## [Unreleased]
 
-### Changed
-
-- Narrowed top-level `retriever.__all__` to core authoring and stream primitives
-  (`Flow`, `Pipeline`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`,
-  `Prev`, `Hold`, `Window`, `Events`, `RecordConfig`, `VizConfig`, `io`,
-  `compose`, `select`, `TemporalFlow`, `PipelineBuilder`, `Stream`, `Behavior`,
-  `EventStream`, `stream`, `behavior`, `event_stream`).
-- Added lazy submodule namespace loading on `retriever` (`hub`, `registry`,
-  `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
-  `__dir__`.
-
-### Deprecated
-
-- Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
-  `default_pipeline`, `reset_default_pipeline`, `clear_default_pipeline`, `run`,
-  `step`, `reset`, `view` -> `retriever.flow.pipeline`), config helpers (`init`,
-  `set_global_config` -> `retriever.config`), and registry helpers
-  (`register_flow`, `get_flow`, `register_pipeline`, `get_pipeline`,
-  `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
-  `DeprecationWarning` shims.
-
-### Removed
-
-- Unexported, undocumented code with no callers, importable by module path in
-  0.1.0: `retriever.flow.types.EventManager` and `events_from_iter`,
-  `retriever.ir.execution.partition_chains`
-  (use `ChainPartitioner`), `retriever.rt.backend.dora.compiler.compile_to_yaml`,
-  `retriever.lib.jax.from_flax` (use `from_jax`), and the split-learning helpers
-  `JaxSplitOptimizer`, `JaxRemoteGrad`, `SplitOptimizer` and `RemoteAutograd`.
-  `retriever.lib.jax` no longer needs `optax` to import.
-
-### Fixed
-
-- `RowRecorder.close()` and `Storage.save()` store a scalar column whose numeric
-  type changes between rows (`0`, then `0.5`) with one exact common dtype. A
-  `bool` mixed with numbers is stored as a number.
-- `RowRecorder.close()` no longer loses the recording when Arrow or JSON cannot
-  hold a value. It stores the column as JSON text, with `repr` text where JSON
-  has no form, and warns. It also keeps a row with a key that is not a string,
-  or with a column name that another key path already has, under a changed name.
-  `append()` rejects a row that is not a `Mapping`.
-- `RowRecorder.close()` also warns when a column rounds an int because it holds
-  floats too, and when an empty mapping is not stored.
-- On the Dora backend, boolean NumPy arrays and tensors reach their consumer, and so
-  do tensors without an axis, such as `torch.tensor(2.5)`. They raised an error on
-  receipt, and the input stayed empty.
-- `pause()` on the Dora backend stops the steps of a `Controllable` flow until `resume()`.
-  It answered with success before, but the flow kept running. `reset()` also drops the
-  inputs that the flow has received and a service call that still waits for its answer.
-  `stop()` no longer answers with an error.
-- Ticks during a pause on the Dora backend are dropped. Inputs that arrive during a pause do
-  not each get a step: at `resume()` the flow samples them once, as its adapter does. With
-  `Latest`, a `Trigger` flow that gets 7, a pause, 8, 9, `resume()` and 10 runs with 7, 9 and 10.
-- An error in the `reset()` of a flow after a reset command on the Dora backend is now an
-  answer with `success=False`, and the node keeps running. A `Controllable` flow stays paused
-  until `resume()`. Before, the error ended the node without an answer.
-- `get_state()` on the Dora backend now reports the real state. A flow that runs is
-  `running`. Before, it was `uninitialized` until the first `pause()`.
-- On the Dora backend, a service call raises its timeout error also while other inputs
-  arrive. A flow that catches a service error can make another call. An input that
-  arrives during a call starts its step when the call ends, so a `Trigger` or `Hybrid` flow
-  with service calls can run more often than before.
-- A service call on the Dora backend now ends at its timeout, or later if the node is busy then.
-  If inputs keep the node busy, the error comes up to about 1 s after the timeout. If the node's
-  own service handler runs past the timeout, the error comes about 0.1 s after the handler ends,
-  or up to about 1 s if inputs wait too. An answer that the node reads before the error is still
-  taken, also if it was sent after the timeout. New requests to the node's own service handlers
-  wait during that time. `timeout=0` follows the same rule: a node without other work ends the
-  call at once. Before, a node without other inputs could wait up to 1 s longer and still take
-  the answer. Use a longer timeout if your service needs that time.
-- The time to send a service request on the Dora backend does not count. Sending the first
-  request after a start is slow, so the first call can take about 0.5 s although its timeout is
-  shorter. A very short timeout can sometimes end this call. The default timeout of 5 s is
-  not affected.
-- `Pipeline.step`, `Pipeline.run_logical` and `Pipeline.run(backend="in-process")`
-  work again on a plain install without NumPy. NumPy is no longer required to import
-  `retriever.recording`.
-- If the multiprocessing backend cannot start, it now stops the workers that already run.
-  Before, they kept running, and `stop()` did nothing.
-- `with pipe.run(backend="multiprocessing", blocking=False) as engine:` works. Before, the
-  engine built its workers a second time, and the end of the block raised `AssertionError`.
-  `build()` on a running engine now does nothing.
-- A `stop()` of the multiprocessing backend that was interrupted, for example by Ctrl+C, can
-  be called again and finishes the cleanup.
-- On the multiprocessing backend, `stop()` no longer kills a worker that waits for its next
-  tick, so its `finalize()` runs. `stop()` discards unread messages, so workers need not wait
-  for a consumer. Before, a worker with unread output was killed after 5 s. `stop()` still
-  waits up to 5 s for each worker, one after the other, and then terminates a worker that is
-  not finished.
-- A worker that waits for its next `Rate` tick when `stop()` is called on the multiprocessing
-  backend runs no further step. Before, it could run one more. A `Trigger` or `Hybrid` flow can
-  still run one step if an input or a tick comes within 0.1 s.
-- `Synchronized` finds a match when one input runs ahead of the others. With
-  `Latest()` or `Hold()` edges, the matching record was dropped before the other
-  input had it, and the node never ran. This is for the multiprocessing and Dora
-  backends.
-- The same-tick cycle message suggests `Prev()` only on edges that trigger no node,
-  and says when a cycle has no such edge. It names only handles that exist in the
-  pipeline, and gives no edit for an input inside a composite flow, which can have
-  another port name outside.
-
 ## [0.2.0] — Unreleased
 
 ### Added
+
+- `Pipeline.as_flow(input_ports=..., output_ports=...)` exposes a pipeline as
+  one typed `Flow` whose ports are `node_id.port` selectors; inner flows keep
+  their own clocks. `StepResult.children` holds the inner step result of each
+  composite node that ran. Binding one inner input twice raises `ValueError` (#71).
 
 - Add `step_program(..., strict_inputs=True)` to check each tick's sample shapes
   and exact representation for leaves with a known boolean, integer, or
@@ -208,6 +112,20 @@ under "Changed" or "Breaking changes".
 
 ### Changed
 
+- Narrowed top-level `retriever.__all__` to core authoring and stream primitives
+  (`Flow`, `Pipeline`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`,
+  `Prev`, `Hold`, `Window`, `Events`, `RecordConfig`, `VizConfig`, `io`,
+  `compose`, `select`, `TemporalFlow`, `PipelineBuilder`, `Stream`, `Behavior`,
+  `EventStream`, `stream`, `behavior`, `event_stream`).
+- Added lazy submodule namespace loading on `retriever` (`hub`, `registry`,
+  `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
+  `__dir__`.
+- CI uses `actions/checkout` 7 (#56) and `actions/setup-python` 7 (#55).
+- The concepts and lineage docs relate the design to the Big World Hypothesis
+  (Javed and Sutton, 2024) (#72).
+- Root tests are organized into subsystem folders. The docs state that
+  module-level `connect` uses the active `with Pipeline():` block, while `run`,
+  `step` and `reset` always use the thread-local default pipeline (#73).
 - Stream graph equality now compares operation parameter types and contents. Different container types (such as `dict` and `OrderedDict`) or different `OrderedDict` entry orders make graphs unequal.
 
 - `RecordConfig.format` now chooses the primary artifact's format. Paths ending in `.recorded-run` always select the Arrow recorded-run format.
@@ -238,6 +156,26 @@ under "Changed" or "Breaking changes".
   has branches with different shapes or no lossless common dtype, preventing
   broadcasting or rounding. For example, step
   `select(choose, constant(7), constant([1, 2]))` with `choose=[True, False]`.
+
+### Deprecated
+
+- Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
+  `default_pipeline`, `reset_default_pipeline`, `clear_default_pipeline`, `run`,
+  `step`, `reset`, `view` -> `retriever.flow.pipeline`), config helpers (`init`,
+  `set_global_config` -> `retriever.config`), and registry helpers
+  (`register_flow`, `get_flow`, `register_pipeline`, `get_pipeline`,
+  `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
+  `DeprecationWarning` shims.
+
+### Removed
+
+- Unexported, undocumented code with no callers, importable by module path in
+  0.1.0: `retriever.flow.types.EventManager` and `events_from_iter`,
+  `retriever.ir.execution.partition_chains`
+  (use `ChainPartitioner`), `retriever.rt.backend.dora.compiler.compile_to_yaml`,
+  `retriever.lib.jax.from_flax` (use `from_jax`), and the split-learning helpers
+  `JaxSplitOptimizer`, `JaxRemoteGrad`, `SplitOptimizer` and `RemoteAutograd`.
+  `retriever.lib.jax` no longer needs `optax` to import.
 
 ### Breaking changes
 
@@ -271,6 +209,84 @@ under "Changed" or "Breaking changes".
 
 ### Fixed
 
+- `RowRecorder.close()` and `Storage.save()` store a scalar column whose numeric
+  type changes between rows (`0`, then `0.5`) with one exact common dtype. A
+  `bool` mixed with numbers is stored as a number.
+- `RowRecorder.close()` no longer loses the recording when Arrow or JSON cannot
+  hold a value. It stores the column as JSON text, with `repr` text where JSON
+  has no form, and warns. It also keeps a row with a key that is not a string,
+  or with a column name that another key path already has, under a changed name.
+  `append()` rejects a row that is not a `Mapping`.
+- `RowRecorder.close()` also warns when a column rounds an int because it holds
+  floats too, and when an empty mapping is not stored.
+- On the Dora backend, boolean NumPy arrays and tensors reach their consumer, and so
+  do tensors without an axis, such as `torch.tensor(2.5)`. They raised an error on
+  receipt, and the input stayed empty.
+- `pause()` on the Dora backend stops the steps of a `Controllable` flow until `resume()`.
+  It answered with success before, but the flow kept running. `reset()` also drops the
+  inputs that the flow has received and a service call that still waits for its answer.
+  `stop()` no longer answers with an error.
+- Ticks during a pause on the Dora backend are dropped. Inputs that arrive during a pause do
+  not each get a step: at `resume()` the flow samples them once, as its adapter does. With
+  `Latest`, a `Trigger` flow that gets 7, a pause, 8, 9, `resume()` and 10 runs with 7, 9 and 10.
+- An error in the `reset()` of a flow after a reset command on the Dora backend is now an
+  answer with `success=False`, and the node keeps running. A `Controllable` flow stays paused
+  until `resume()`. Before, the error ended the node without an answer.
+- `get_state()` on the Dora backend now reports the real state. A flow that runs is
+  `running`. Before, it was `uninitialized` until the first `pause()`.
+- On the Dora backend, a service call raises its timeout error also while other inputs
+  arrive. A flow that catches a service error can make another call. An input that
+  arrives during a call starts its step when the call ends, so a `Trigger` or `Hybrid` flow
+  with service calls can run more often than before.
+- A service call on the Dora backend now ends at its timeout, or later if the node is busy then.
+  If inputs keep the node busy, the error comes up to about 1 s after the timeout. If the node's
+  own service handler runs past the timeout, the error comes about 0.1 s after the handler ends,
+  or up to about 1 s if inputs wait too. An answer that the node reads before the error is still
+  taken, also if it was sent after the timeout. New requests to the node's own service handlers
+  wait during that time. `timeout=0` follows the same rule: a node without other work ends the
+  call at once. Before, a node without other inputs could wait up to 1 s longer and still take
+  the answer. Use a longer timeout if your service needs that time.
+- The time to send a service request on the Dora backend does not count. Sending the first
+  request after a start is slow, so the first call can take about 0.5 s although its timeout is
+  shorter. A very short timeout can sometimes end this call. The default timeout of 5 s is
+  not affected.
+- `Pipeline.step`, `Pipeline.run_logical` and `Pipeline.run(backend="in-process")`
+  work again on a plain install without NumPy. NumPy is no longer required to import
+  `retriever.recording`.
+- If the multiprocessing backend cannot start, it now stops the workers that already run.
+  Before, they kept running, and `stop()` did nothing.
+- `with pipe.run(backend="multiprocessing", blocking=False) as engine:` works. Before, the
+  engine built its workers a second time, and the end of the block raised `AssertionError`.
+  `build()` on a running engine now does nothing.
+- A `stop()` of the multiprocessing backend that was interrupted, for example by Ctrl+C, can
+  be called again and finishes the cleanup.
+- On the multiprocessing backend, `stop()` no longer kills a worker that waits for its next
+  tick, so its `finalize()` runs. `stop()` discards unread messages, so workers need not wait
+  for a consumer. Before, a worker with unread output was killed after 5 s. `stop()` still
+  waits up to 5 s for each worker, one after the other, and then terminates a worker that is
+  not finished.
+- A worker that waits for its next `Rate` tick when `stop()` is called on the multiprocessing
+  backend runs no further step. Before, it could run one more. A `Trigger` or `Hybrid` flow can
+  still run one step if an input or a tick comes within 0.1 s.
+- `Synchronized` finds a match when one input runs ahead of the others. With
+  `Latest()` or `Hold()` edges, the matching record was dropped before the other
+  input had it, and the node never ran. This is for the multiprocessing and Dora
+  backends.
+- The same-tick cycle message suggests `Prev()` only on edges that trigger no node,
+  and says when a cycle has no such edge. It names only handles that exist in the
+  pipeline, and gives no edit for an input inside a composite flow, which can have
+  another port name outside.
+- Presence checks in vectorized `step_batch` read only the known mask, even
+  when lax inputs change dtype between rows. A `prev` whose scalar initial value
+  cannot share its source's dtype uses the per-row path instead of breaking
+  single steps (#67).
+- `SimFlow` copies each sample's columns into a plain dict, so its outputs can
+  be pickled, deep-copied and recorded. The runtime tracer keeps checking for
+  an OpenTelemetry provider installed after the first step (#68).
+- Vectorized NumPy `step_batch` matches the per-row path: a masked row's
+  division check no longer drops valid results in other rows, scalar samples
+  keep Python-number arithmetic and the stream dtype on all-missing batches,
+  and stateful slots stay in their row across sample-shape changes (#70).
 - Live `StepFlow` ticks can continue while any memory schedule still has work.
 - Scalar `Behavior.select` samples only the chosen branch. Torch single steps
   preserve the chosen value's shape and dtype, including a scalar mask for a
