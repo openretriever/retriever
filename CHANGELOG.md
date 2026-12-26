@@ -22,6 +22,9 @@ under "Changed" or "Breaking changes".
   It answered with success before, but the flow kept running. `reset()` also drops the
   inputs that the flow has received and a service call that still waits for its answer.
   `stop()` no longer answers with an error.
+- Ticks during a pause on the Dora backend are dropped. Inputs that arrive during a pause do
+  not each get a step: at `resume()` the flow samples them once, as its adapter does. With
+  `Latest`, a `Trigger` flow that gets 7, a pause, 8, 9, `resume()` and 10 runs with 7, 9 and 10.
 - An error in the `reset()` of a flow after a reset command on the Dora backend is now an
   answer with `success=False`, and the node keeps running. A `Controllable` flow stays paused
   until `resume()`. Before, the error ended the node without an answer.
