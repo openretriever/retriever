@@ -7,7 +7,8 @@ title: Runtime
 A `Pipeline` is the executable graph. You normally wire Flows with the fluent `source.then(target, sync=...)` form; the examples on this page use the explicit `connect(source, target, sync=...)` equivalent because runtime validation and IR examples benefit from naming both endpoints. After wiring, the same object exposes four surfaces:
 
 ```python
-from retriever import Latest, Pipeline, Rate, Trigger, connect
+from retriever import Latest, Pipeline, Rate, Trigger
+from retriever.flow.pipeline import connect
 
 with Pipeline("agent") as pipe:
     camera   = CameraSource(id=0) @ Rate(hz=30)
@@ -26,7 +27,8 @@ pipe.run(backend="dora")            # 4. deploy asynchronously
 
 ```python
 import json
-from retriever import Flow, Latest, Pipeline, Rate, Trigger, connect, io
+from retriever import Flow, Latest, Pipeline, Rate, Trigger, io
+from retriever.flow.pipeline import connect
 from retriever.ir.core import IR
 from retriever.error import IRError
 
@@ -120,7 +122,8 @@ default: 3
 ```
 
 ```python
-from retriever import Flow, Latest, Pipeline, Rate, Trigger, connect, io
+from retriever import Flow, Latest, Pipeline, Rate, Trigger, io
+from retriever.flow.pipeline import connect
 
 @io
 class Value:

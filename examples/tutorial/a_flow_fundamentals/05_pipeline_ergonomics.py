@@ -8,7 +8,7 @@ This example shows three equivalent ways to build the same graph:
 Modes:
   1) explicit:      `pipe.connect(a, b, sync=Latest())`
   2) context:       `with pipe: a >> b` (then keep chaining outside the context)
-  3) functional:    `retriever.connect(a, b)` (thread-local default pipeline with a shared default sync)
+  3) functional:    `retriever.flow.pipeline.connect(a, b)` (thread-local default pipeline with a shared default sync)
 
 Run:
   pixi run python -m examples.tutorial.a_flow_fundamentals.05_pipeline_ergonomics --mode context --exec step
@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import argparse
 
-import retriever
 from retriever.flow import Flow, Latest, Pipeline, Rate, Trigger, io
+from retriever.flow.pipeline import clear_default_pipeline, connect, default_pipeline
 
 
 @io
@@ -75,14 +75,14 @@ def build_context() -> Pipeline:
 
 def build_functional() -> Pipeline:
     # Reset default pipeline
-    retriever.clear_default_pipeline()
+    clear_default_pipeline()
     a = Source() @ Rate(hz=10)
     b = Double() @ Trigger("value")
     c = Sink() @ Rate(hz=10)
 
-    retriever.connect(a, b, sync=Latest())
-    retriever.connect(b, c, sync=Latest())
-    return retriever.default_pipeline()
+    connect(a, b, sync=Latest())
+    connect(b, c, sync=Latest())
+    return default_pipeline()
 
 
 def parse_args() -> argparse.Namespace:

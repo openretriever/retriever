@@ -65,7 +65,7 @@ If you are iterating in a REPL or notebook, you can set a process-wide default p
 import retriever
 from retriever.flow import Latest
 
-retriever.init(default_sync=Latest())
+retriever.config.init(default_sync=Latest())
 ```
 
 Do not rely on this in shared examples or reusable libraries. Prefer explicit

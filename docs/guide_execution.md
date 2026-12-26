@@ -56,7 +56,7 @@ general so we can later support non-linear subgraphs and multi-node deployment.
 pipe.run(backend="dora", duration=10.0)
 ```
 
-`retriever.run(...)` still exists as a convenience wrapper around the thread-local
+`retriever.flow.pipeline.run(...)` still exists as a convenience wrapper around the thread-local
 default pipeline. Use an explicit `Pipeline` object for review code, scripts, and
 reusable examples.
 
@@ -139,19 +139,19 @@ These policies are composed from predicates like:
 For debugging logic without running the full runtime, you can manually step the pipeline in-process.
 
 ```python
-import retriever
+from retriever.flow.pipeline import reset, step
 
 # Ensure state is fresh
-retriever.reset()
+reset()
 
 # Manually advance time by dt
-retriever.step(dt=0.1)
+step(dt=0.1)
 
 # Check your flows/state...
-retriever.step(dt=0.1)
+step(dt=0.1)
 ```
 
-**Note**: `retriever.step` simulates execution in the *current process*. It ignores the `backend` argument normally passed to `run()`.
+**Note**: `retriever.flow.pipeline.step` simulates execution in the *current process*. It ignores the `backend` argument normally passed to `run()`.
 
 ---
 

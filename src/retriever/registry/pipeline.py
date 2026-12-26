@@ -12,14 +12,16 @@ import keyword
 import logging
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, make_dataclass, replace
-from typing import Any, Callable, Dict, Optional, Union, Iterable, Tuple, Literal, Type
+from typing import Any, Callable, Dict, Optional, Union, Iterable, Sequence, Tuple, Literal, Type
 
 from retriever.flow.builder import PipelineBuilder
 from retriever.ir import IR
 from retriever._internal import load_plugins
 
 PipelineFactory = Callable[..., Union[IR, PipelineBuilder]]
+PortSelectors = Iterable[str] | Mapping[str, str]
 logger = logging.getLogger(__name__)
 _plugins_load_warning_emitted = False
 
@@ -48,8 +50,8 @@ class PipelineInfo:
     description: str = ""
     tags: Tuple[str, ...] = field(default_factory=tuple)
     surface_policy: Literal["auto_unused", "explicit", "none"] = "auto_unused"
-    input_ports: Tuple[str, ...] = field(default_factory=tuple)
-    output_ports: Tuple[str, ...] = field(default_factory=tuple)
+    input_ports: Tuple[str, ...] | Mapping[str, str] = field(default_factory=tuple)
+    output_ports: Tuple[str, ...] | Mapping[str, str] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -95,8 +97,8 @@ class PipelineRegistry:
         description: str = "",
         tags: Optional[Iterable[str]] = None,
         surface_policy: Literal["auto_unused", "explicit", "none"] = "auto_unused",
-        input_ports: Optional[Iterable[str]] = None,
-        output_ports: Optional[Iterable[str]] = None,
+        input_ports: Optional[PortSelectors] = None,
+        output_ports: Optional[PortSelectors] = None,
         overwrite: bool = False,
     ) -> None:
         if name in self._pipelines and not overwrite:
@@ -109,8 +111,8 @@ class PipelineRegistry:
             description=description,
             tags=tuple(tags or ()),
             surface_policy=surface_policy,
-            input_ports=tuple(input_ports or ()),
-            output_ports=tuple(output_ports or ()),
+            input_ports=dict(input_ports) if isinstance(input_ports, Mapping) else tuple(input_ports or ()),
+            output_ports=dict(output_ports) if isinstance(output_ports, Mapping) else tuple(output_ports or ()),
         )
         self._pipelines[name] = info
 
@@ -131,26 +133,12 @@ class PipelineRegistry:
     def build_ir(self, name: str, **kwargs: Any) -> IR:
         """Build an IR for a registered pipeline."""
         info = self.get(name)
-        result = info.factory(**kwargs)
-
-        if isinstance(result, IR):
-            return result
-        if isinstance(result, PipelineBuilder):
-            return result.validate(lower_composite_flows=True)
-
-        # Support Pipeline objects (via duck typing or direct import)
-        if hasattr(result, "validate") and hasattr(result, "_build_ir"):
-            return result.validate(lower_composite_flows=True)
-
-        raise TypeError(
-            f"Pipeline factory '{name}' returned unsupported type: {type(result)} "
-            "(expected IR, PipelineBuilder, or Pipeline)"
-        )
+        return _resolve_pipeline_ir(info.factory(**kwargs), name, lower_composite_flows=True)
 
     def build_surface(self, name: str, **kwargs: Any) -> PipelineSurface:
         """Build the inferred external input/output surface for a registered pipeline."""
         info = self.get(name)
-        ir = self.build_ir(name, **kwargs)
+        ir = _resolve_pipeline_ir(info.factory(**kwargs), name, lower_composite_flows=False)
         return _build_pipeline_surface_from_ir(
             ir,
             surface_policy=info.surface_policy,
@@ -159,22 +147,20 @@ class PipelineRegistry:
         )
 
     def build_flow(self, name: str, **kwargs: Any):
-        """Build an in-process-only composite Flow wrapper from a registered pipeline.
+        """Build a composite Flow wrapper from a registered pipeline.
 
-        The returned wrapper executes a live authored pipeline in the current
-        Python process. It is marked in-process-only and cannot be sent to worker
-        backends such as multiprocessing or Dora.
+        A local step runs its live inner flows. Backend validation lowers the
+        wrapper to the inner graph.
         """
         info = self.get(name)
         live_ctx = _build_live_pipeline_context(info, **kwargs)
-        ir = live_ctx.validate()
-        surface = _build_pipeline_surface_from_ir(
-            ir,
+        return _build_live_pipeline_flow(
+            name,
+            live_ctx,
             surface_policy=info.surface_policy,
             input_selectors=info.input_ports,
             output_selectors=info.output_ports,
         )
-        return _build_pipeline_flow_from_surface(name, live_ctx, surface, ir)
 
 
 _global_pipeline_registry = PipelineRegistry()
@@ -187,8 +173,8 @@ def register_pipeline(
     description: str = "",
     tags: Optional[Iterable[str]] = None,
     surface_policy: Literal["auto_unused", "explicit", "none"] = "auto_unused",
-    input_ports: Optional[Iterable[str]] = None,
-    output_ports: Optional[Iterable[str]] = None,
+    input_ports: Optional[PortSelectors] = None,
+    output_ports: Optional[PortSelectors] = None,
     overwrite: bool = False,
 ) -> Callable[[PipelineFactory], PipelineFactory]:
     """
@@ -197,7 +183,8 @@ def register_pipeline(
     Surface controls:
       - `surface_policy="auto_unused"`: expose unconnected non-internal ports
       - `surface_policy="explicit"`: expose only selectors from `input_ports`
-        / `output_ports`, using `flow_id.port`
+        / `output_ports`, using `flow_id.port`. A mapping names each external port
+        explicitly.
       - `surface_policy="none"`: do not expose a flow-like surface
 
     Example:
@@ -305,21 +292,53 @@ def get_global_pipeline_registry() -> PipelineRegistry:
     return _global_pipeline_registry
 
 
+def _resolve_pipeline_ir(result: Any, name: str, *, lower_composite_flows: bool) -> IR:
+    if isinstance(result, IR):
+        return result
+    if isinstance(result, PipelineBuilder) or (
+        hasattr(result, "validate") and hasattr(result, "_build_ir")
+    ):
+        return result.validate(lower_composite_flows=lower_composite_flows)
+    raise TypeError(
+        f"Pipeline factory '{name}' returned unsupported type: {type(result)} "
+        "(expected IR, PipelineBuilder, or Pipeline)"
+    )
+
+
+def _build_live_pipeline_flow(
+    name: str,
+    ctx: Any,
+    *,
+    surface_policy: Literal["auto_unused", "explicit", "none"],
+    input_selectors: PortSelectors,
+    output_selectors: PortSelectors,
+):
+    # Bind the authored ports. Lowering moves them to the corresponding leaf ports.
+    ir = ctx.validate(lower_composite_flows=False)
+    surface = _build_pipeline_surface_from_ir(
+        ir,
+        surface_policy=surface_policy,
+        input_selectors=input_selectors,
+        output_selectors=output_selectors,
+    )
+    return _build_pipeline_flow_from_surface(name, ctx, surface, ir)
+
+
 def _build_pipeline_surface_from_ir(
     ir: IR,
     *,
     surface_policy: Literal["auto_unused", "explicit", "none"],
-    input_selectors: Tuple[str, ...],
-    output_selectors: Tuple[str, ...],
+    input_selectors: PortSelectors,
+    output_selectors: PortSelectors,
 ) -> PipelineSurface:
     if surface_policy == "none":
         return PipelineSurface()
 
     if surface_policy == "explicit":
-        return _with_external_names(PipelineSurface(
-            inputs=tuple(_resolve_surface_selector(ir, selector, direction="input") for selector in input_selectors),
-            outputs=tuple(_resolve_surface_selector(ir, selector, direction="output") for selector in output_selectors),
-        ))
+        return PipelineSurface(
+            inputs=_select_surface_ports(ir, input_selectors, direction="input"),
+            outputs=_select_surface_ports(ir, output_selectors, direction="output"),
+        )
 
     incoming = {
         (edge.destination.node, IR.get_logical_port(edge.destination.port))
@@ -364,13 +383,47 @@ def _build_pipeline_surface_from_ir(
     return _with_external_names(PipelineSurface(inputs=tuple(inputs), outputs=tuple(outputs)))
 
 
+def _select_surface_ports(
+    ir: IR, selectors: PortSelectors, *, direction: Literal["input", "output"]
+) -> Tuple[PipelineSurfacePort, ...]:
+    if not isinstance(selectors, Mapping):
+        named = _assign_external_names(tuple(
+            _resolve_surface_selector(ir, selector, direction=direction)
+            for selector in selectors
+        ))
+        _check_one_name_per_input(named, direction)
+        return named
+
+    named = []
+    for name, selector in selectors.items():
+        if (
+            not isinstance(name, str)
+            or not name.isidentifier()
+            or name.startswith("_")
+            or keyword.iskeyword(name)
+        ):
+            raise ValueError(f"Invalid external pipeline port name {name!r}")
+        port = _resolve_surface_selector(ir, selector, direction=direction)
+        named.append(replace(port, external_name=name))
+    _check_one_name_per_input(named, direction)
+    return tuple(named)
+
+
+def _check_one_name_per_input(
+    ports: Sequence[PipelineSurfacePort], direction: Literal["input", "output"]
+) -> None:
+    # Two external inputs bound to one inner port would overwrite each other.
+    if direction == "input" and len({(p.node_id, p.port) for p in ports}) != len(ports):
+        raise ValueError("Each pipeline input port can have only one external name")
+
+
 def _resolve_surface_selector(
     ir: IR,
     selector: str,
     *,
     direction: Literal["input", "output"],
 ) -> PipelineSurfacePort:
-    if "." not in selector:
+    if not isinstance(selector, str) or "." not in selector:
         raise ValueError(
             f"Invalid pipeline surface selector '{selector}'. "
             "Expected 'flow_id.port'. Named flow selectors like 'camera.image' are preferred; "
@@ -587,7 +640,12 @@ def _build_pipeline_flow_from_surface(
     ir: IR,
 ):
     from retriever.flow import Flow
-    from retriever.rt.stepper import PipelineStepper, current_step_time, current_wrapper_inputs
+    from retriever.rt.stepper import (
+        PipelineStepper,
+        _record_wrapper_step,
+        current_step_time,
+        current_wrapper_inputs,
+    )
 
     input_bindings, output_bindings = _build_surface_bindings(ctx, surface)
     class_stem = _sanitize_identifier(name.title())
@@ -671,6 +729,7 @@ def _build_pipeline_flow_from_surface(
                     )
 
             result = stepper.step(now=step_now)
+            _record_wrapper_step(self, result)
 
             if output_type is None:
                 return None

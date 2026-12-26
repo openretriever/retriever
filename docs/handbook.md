@@ -164,7 +164,7 @@ pipe.connect(src, add, sync=Latest())
 
 Notes:
 - Prefer explicit `sync=...` on each connection in scripts and shared examples.
-- `retriever.init(default_sync=...)` is optional convenience for notebooks/REPL work.
+- `retriever.config.init(default_sync=...)` is optional convenience for notebooks/REPL work.
 - `map={"*": "*"}` is the default port mapping.
 
 You can also use a `Pipeline` as a context manager to enable `then(...)` / `>>` wiring:
@@ -244,7 +244,7 @@ Topic-focused tutorials (legacy extractions):
 
 ---
 
-## 5.5 Notebook-only ergonomics: `retriever.connect(...)` (default pipeline)
+## 5.5 Notebook-only ergonomics: `retriever.flow.pipeline.connect(...)` (default pipeline)
 
 For lightweight experiments (REPL/notebooks), you can build a graph without explicitly passing a `Pipeline` around.
 Retriever maintains a thread-local **default pipeline**:
@@ -252,27 +252,28 @@ Retriever maintains a thread-local **default pipeline**:
 ```py
 import retriever
 from retriever.flow import Latest, Rate
+from retriever.flow.pipeline import connect, default_pipeline, reset_default_pipeline
 
 # Start a fresh pipeline immediately
 # (For scripts, we recommend 'with Pipeline():' instead of global state)
-retriever.reset_default_pipeline()
+reset_default_pipeline()
 
 a = Source() @ Rate(hz=10)
 b = AddOne() @ Rate(hz=10)
 
-retriever.init(default_sync=Latest())
-retriever.connect(a, b)
+retriever.config.init(default_sync=Latest())
+connect(a, b)
 
 # Run the accumulated default pipeline
-retriever.default_pipeline().run(backend="multiprocessing", duration=1.0)
+default_pipeline().run(backend="multiprocessing", duration=1.0)
 ```
 
 Notes:
-- `retriever.connect(...)` respects an active `with Pipeline(...):` context.
-- `retriever.connect(...)` does not inject `Latest()` implicitly; either pass `sync=...`
-  or set a shared default with `retriever.init(default_sync=...)`.
-- `retriever.reset_default_pipeline()` eagerly replaces the current thread-local pipeline with a fresh empty one.
-- `retriever.clear_default_pipeline()` only clears the current thread-local handle; Retriever recreates a new pipeline lazily on the next access.
+- `retriever.flow.pipeline.connect(...)` respects an active `with Pipeline(...):` context.
+- `connect(...)` does not inject `Latest()` implicitly; either pass `sync=...`
+  or set a shared default with `retriever.config.init(default_sync=...)`.
+- `retriever.flow.pipeline.reset_default_pipeline()` eagerly replaces the current thread-local pipeline with a fresh empty one.
+- `retriever.flow.pipeline.clear_default_pipeline()` only clears the current thread-local handle; Retriever recreates a new pipeline lazily on the next access.
 - Canonical demo: `examples/tutorial/a_flow_fundamentals/05_pipeline_ergonomics.py`
 
 ---

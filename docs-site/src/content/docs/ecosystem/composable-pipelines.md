@@ -27,7 +27,7 @@ wrapped stage output: Tutorial_Composable_CounterOutput(aux=99, value=5)
 import retriever
 from retriever.flow import Flow, Pipeline, Rate, Latest
 
-@retriever.register_pipeline(
+@retriever.registry.register_pipeline(
     "tutorial.composable_counter",
     surface_policy="explicit",
     input_ports=["policy.bias"],
@@ -60,13 +60,13 @@ pipe.close_stepper()
 
 ## 3. Reuse the whole pipeline as one Flow stage
 
-`build_pipeline_flow(name)` returns the registered pipeline as a Flow you can name, rate, and wire like any other node:
+`retriever.registry.build_pipeline_flow(name)` returns the registered pipeline as a Flow you can name, rate, and wire like any other node:
 
 ```python
 outer = Pipeline("outer.composable_counter")
 with outer:
     bias_source = BiasSource(bias=4) @ Rate(hz=10)
-    stage = (retriever.build_pipeline_flow("tutorial.composable_counter") @ Rate(hz=10)).named("stage")
+    stage = (retriever.registry.build_pipeline_flow("tutorial.composable_counter") @ Rate(hz=10)).named("stage")
     sink = DecisionPrinter() @ Rate(hz=10)
     bias_source.then(stage, sync=Latest())
     stage.then(sink, sync=Latest())
@@ -88,6 +88,57 @@ Nesting boundary:
 - For a future-stamped input using `Latest()`, a stepped wrapper keeps the arrival pending until the timestamp is visible. A flat Trigger consumes the arrival when it first runs. If that step precedes the timestamp, it sees no signal and needs another arrival to run again.
 - With `Hold()` or `Linear()`, both flat and wrapped Trigger flows keep a future arrival pending and run on the first step at or after its timestamp. This also applies when an unstamped injection takes the previous step time and the next step rewinds.
 - A wrapper output with no new value carries no event. Use `sync=Latest()` downstream to keep the previous value.
+
+## Compose a local pipeline
+
+Use `Pipeline.as_flow()` to compose an authored graph in the same program.
+A mapping names each external port and selects its internal `node_id.port`.
+An iterable of selectors keeps the inferred port names.
+
+```python
+from retriever.flow import Flow, Latest, Pipeline, Rate, Trigger, io
+
+
+@io
+class Value:
+    value: int
+
+
+class Increment(Flow[Value, Value]):
+    def step(self, x):
+        return Value(value=x.value + 1)
+
+
+with Pipeline("arithmetic") as inner:
+    (Increment() @ Trigger("value")).named("increment")
+
+with Pipeline("program") as outer:
+    stage = (
+        inner.as_flow(
+            input_ports={"value": "increment.value"},
+            output_ports={"value": "increment.value"},
+        )
+        @ Trigger("value")
+    ).named("stage")
+    sink = (Increment() @ Rate(hz=16)).named("sink")
+    stage.then(sink, sync=Latest())
+
+try:
+    outer.inject_input(stage, "value", 4, timestamp=0)
+    first = outer.step(now=0, honor_rates=True)
+    idle = outer.step(now=1 / 16, honor_rates=True)
+    assert first.children["stage"].executed == ["increment"]
+    assert idle.children["stage"].executed == []
+    assert first.outputs["sink"].value == idle.outputs["sink"].value == 6
+finally:
+    outer.close_stepper()
+```
+
+Build a fresh inner pipeline for each independent instance. Its flows own
+their state and their clocks. A wrapper can expose ports from other wrappers.
+`Pipeline.step()` reports each wrapper's inner execution in `StepResult.children`.
+`Pipeline.validate()` lowers the groups to leaf nodes and keeps their hierarchy
+in the IR visualization metadata.
 
 ## Distributing a builder over Hub
 

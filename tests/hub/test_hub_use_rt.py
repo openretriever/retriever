@@ -149,7 +149,7 @@ class TestFlow(Flow[TestFlowIn, TestFlowOut]):
         "test_mod/config.py": f"""class TestConfig:
     delta = {flow_delta}
 """,
-        "test_mod/types.py": """from retriever import register_type
+        "test_mod/types.py": """from retriever.registry import register_type
 from retriever.flow import io
 
 

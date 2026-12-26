@@ -63,7 +63,7 @@ class DecisionPrinter(Flow[DecisionView, None]):
         return None
 
 
-@retriever.register_pipeline(
+@retriever.registry.register_pipeline(
     "tutorial.composable_counter",
     category="examples",
     description="Small registered pipeline that can be extended or wrapped as a flow",
@@ -101,7 +101,7 @@ def build_outer_composable_counter(*, bias: int = 4) -> Pipeline:
 
     with outer:
         bias_source = BiasSource(bias=bias) @ Rate(hz=10)
-        sub = (retriever.build_pipeline_flow("tutorial.composable_counter") @ Rate(hz=10)).named("stage")
+        sub = (retriever.registry.build_pipeline_flow("tutorial.composable_counter") @ Rate(hz=10)).named("stage")
         sink = DecisionPrinter() @ Rate(hz=10)
 
         bias_source.then(sub, sync=Latest())

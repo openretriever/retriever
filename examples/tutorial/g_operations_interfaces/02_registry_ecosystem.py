@@ -26,21 +26,21 @@ from retriever.flow import Flow, Pipeline, Rate, Trigger, Latest, io
 # 1) Type registry (custom I/O dataclasses)
 # =============================================================================
 
-@retriever.register_type("Frame", category="vision", description="Mock camera frame summary", tags=["mock"])
+@retriever.registry.register_type("Frame", category="vision", description="Mock camera frame summary", tags=["mock"])
 @io
 class Frame:
     frame_id: int
     brightness: float
 
 
-@retriever.register_type("Pose2D", category="spatial", description="Tiny 2D pose type", tags=["geometry", "spatial"])
+@retriever.registry.register_type("Pose2D", category="spatial", description="Tiny 2D pose type", tags=["geometry", "spatial"])
 @io
 class Pose2D:
     x: float
     y: float
 
 
-@retriever.register_type("RobotStatus", category="spatial", description="Toy robot status", tags=["status", "monitoring"])
+@retriever.registry.register_type("RobotStatus", category="spatial", description="Toy robot status", tags=["status", "monitoring"])
 @io
 class RobotStatus:
     battery: float
@@ -51,7 +51,7 @@ class RobotStatus:
 # 2) Flow registry (components you can swap by name)
 # =============================================================================
 
-@retriever.register_flow("mock_camera", category="vision", description="Deterministic mock camera", tags=["mock", "input"])
+@retriever.registry.register_flow("mock_camera", category="vision", description="Deterministic mock camera", tags=["mock", "input"])
 class MockCamera(Flow[None, Frame]):
     def reset(self) -> None:
         self.frame_id = 0
@@ -62,7 +62,7 @@ class MockCamera(Flow[None, Frame]):
         return Frame(frame_id=self.frame_id, brightness=b)
 
 
-@retriever.register_flow(
+@retriever.registry.register_flow(
     "noisy_camera",
     category="vision",
     description="Mock camera with deterministic 'noise' injected into brightness",
@@ -84,7 +84,7 @@ class NoisyCamera(Flow[None, Frame]):
         return Frame(frame_id=self.frame_id, brightness=b)
 
 
-@retriever.register_flow("pose_estimator", category="perception", description="Estimate Pose2D from Frame", tags=["pose"])
+@retriever.registry.register_flow("pose_estimator", category="perception", description="Estimate Pose2D from Frame", tags=["pose"])
 class PoseEstimator(Flow[Frame, Pose2D]):
     def step(self, input: Frame) -> Pose2D:
         if input.brightness is None:
@@ -94,7 +94,7 @@ class PoseEstimator(Flow[Frame, Pose2D]):
         return Pose2D(x=x, y=y)
 
 
-@retriever.register_flow("robot_monitor", category="system", description="Battery drain + mode from pose", tags=["status"])
+@retriever.registry.register_flow("robot_monitor", category="system", description="Battery drain + mode from pose", tags=["status"])
 class RobotMonitor(Flow[Pose2D, RobotStatus]):
     def reset(self) -> None:
         self.battery = 100.0
@@ -116,7 +116,7 @@ class RobotMonitor(Flow[Pose2D, RobotStatus]):
         return RobotStatus(battery=self.battery, mode=mode)
 
 
-@retriever.register_flow("status_printer", category="examples", description="Prints RobotStatus", tags=["output"])
+@retriever.registry.register_flow("status_printer", category="examples", description="Prints RobotStatus", tags=["output"])
 class StatusPrinter(Flow[RobotStatus, None]):
     def step(self, input: RobotStatus) -> None:
         if input.battery is None or input.mode is None:
@@ -129,7 +129,7 @@ class StatusPrinter(Flow[RobotStatus, None]):
 # 3) Pipeline registry (register pipeline factories)
 # =============================================================================
 
-@retriever.register_pipeline(
+@retriever.registry.register_pipeline(
     "robot_localization",
     category="examples",
     description="Mock camera → pose estimator → robot monitor",
@@ -144,19 +144,19 @@ def build_robot_localization_pipeline(*, camera: str = "mock_camera") -> Pipelin
       - `PipelineBuilder` / `Pipeline`
 
     Returning `Pipeline` lets you:
-      - `retriever.build_ir(...)` (validates to IR), and also
+      - `retriever.registry.build_ir(...)` (validates to IR), and also
       - use the same factory for `Pipeline.step()` debugging (in-process).
     """
     pipe = Pipeline("robot_localization")
 
     with pipe:
-        cam = retriever.get_flow(camera) @ Rate(hz=10)
+        cam = retriever.registry.get_flow(camera) @ Rate(hz=10)
         # Use Rate clocks here so `Pipeline.step()` samples all available inputs each
         # step (Trigger sampling is field-by-field and is better suited to single-port
         # inputs like `image`).
-        est = retriever.get_flow("pose_estimator") @ Rate(hz=10)
-        mon = retriever.get_flow("robot_monitor") @ Rate(hz=10)
-        out = retriever.get_flow("status_printer") @ Rate(hz=10)
+        est = retriever.registry.get_flow("pose_estimator") @ Rate(hz=10)
+        mon = retriever.registry.get_flow("robot_monitor") @ Rate(hz=10)
+        out = retriever.registry.get_flow("status_printer") @ Rate(hz=10)
 
         cam.then(est, sync=Latest())
         est.then(mon, sync=Latest())
@@ -177,21 +177,21 @@ def main() -> None:
     args = parse_args()
 
     print("=== Types ===")
-    print("geometry:", sorted(retriever.list_types(category="geometry").keys()))
-    print("spatial:", sorted(retriever.find_types(category="spatial", tags=["status"]).keys()))
+    print("geometry:", sorted(retriever.registry.list_types(category="geometry").keys()))
+    print("spatial:", sorted(retriever.registry.find_types(category="spatial", tags=["status"]).keys()))
 
     print("\n=== Flows ===")
-    print("vision flows:", sorted(retriever.list_flows(category="vision").keys()))
-    print("pose flows:", sorted(retriever.find_flows(tags=["pose"]).keys()))
+    print("vision flows:", sorted(retriever.registry.list_flows(category="vision").keys()))
+    print("pose flows:", sorted(retriever.registry.find_flows(tags=["pose"]).keys()))
 
     print("\n=== Pipelines ===")
-    print("examples pipelines:", sorted(retriever.list_pipelines(category="examples").keys()))
-    print("tagged vision:", sorted(retriever.find_pipelines(tags=["vision"]).keys()))
+    print("examples pipelines:", sorted(retriever.registry.list_pipelines(category="examples").keys()))
+    print("tagged vision:", sorted(retriever.registry.find_pipelines(tags=["vision"]).keys()))
 
     # Build IR via pipeline registry (factory → Pipeline.validate → IR)
-    ir = retriever.build_ir("robot_localization", camera=args.camera)
+    ir = retriever.registry.build_ir("robot_localization", camera=args.camera)
     print(f"\n[IR] name={ir.metadata.name!r} nodes={len(ir.nodes)} edges={len(ir.edges)} camera={args.camera!r}")
-    surface = retriever.build_pipeline_surface("robot_localization", camera=args.camera)
+    surface = retriever.registry.build_pipeline_surface("robot_localization", camera=args.camera)
     print(
         "[surface] inputs=",
         [(port.node_type, port.port) for port in surface.inputs],
@@ -200,7 +200,7 @@ def main() -> None:
     )
 
     # Debug-friendly execution: run in-process so breakpoints inside Flow.step() work.
-    factory = retriever.get_pipeline_factory("robot_localization")
+    factory = retriever.registry.get_pipeline_factory("robot_localization")
     pipe = factory(camera=args.camera)  # type: ignore[call-arg]
 
     print(f"\n=== Run (Pipeline.step, {args.steps} steps) ===")

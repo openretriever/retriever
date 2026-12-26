@@ -20,6 +20,10 @@ These docs are organized around adoption first: run a small graph, understand Fl
 
 If you only read one operational page, read `docs/handbook.md`.
 
+## Structured Entrance
+
+`import retriever` exposes 25 core authoring primitives at the top level (`Flow`, `TemporalFlow`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`, `Prev`, `Hold`, `Window`, `Events`, `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, `event_stream`, `Pipeline`, `PipelineBuilder`, `io`, `compose`, `select`, `RecordConfig`, `VizConfig`) and lazy namespace access to every package layer (`flow`, `rt`, `sim`, `storage`, `recording`, `registry`, `types`, `config`, `hub`), plus optional extras (`demo`, `recording`, `arrow`, `dora`, `vision`, `jax`, `otel`, `web`, `mcp`, `docs`, `dev`).
+
 ## Main Guides
 
 - `docs/getting_started/install.md` — Pixi, pip/uv, dora CLI notes, and troubleshooting.

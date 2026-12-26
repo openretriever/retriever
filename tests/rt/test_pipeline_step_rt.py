@@ -105,7 +105,8 @@ def test_pipeline_record_to_and_replay_helpers(tmp_path):
     pipe1.connect(src1, drain1, sync=Latest())
 
     try:
-        buffer = pipe1.record_to(src1, rec_path, steps=3, dt=0.1)
+        with pytest.warns(DeprecationWarning, match="record_to"):
+            buffer = pipe1.record_to(src1, rec_path, steps=3, dt=0.1)
     finally:
         pipe1.close_stepper()
 
@@ -331,7 +332,8 @@ def test_pipeline_replay_from_calls_replay_for_each_input(
     monkeypatch.setattr(pipe, "replay", fake_replay)
 
     record_path = tmp_path / "session.mcap"
-    pipe.replay_from(path=record_path, inputs=[src1, src2], timestamped=timestamped)
+    with pytest.warns(DeprecationWarning, match="replay_from"):
+        pipe.replay_from(path=record_path, inputs=[src1, src2], timestamped=timestamped)
 
     assert calls == [(src1, record_path, timestamped), (src2, record_path, timestamped)]
 

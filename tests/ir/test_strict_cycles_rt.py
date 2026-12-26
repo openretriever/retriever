@@ -383,7 +383,7 @@ def test_two_loops_sharing_one_node_keep_groups_and_trace(branch):
     if branch:
         sink = (Relay() @ Rate(10)).named("observer")
         p.connect(b, sink, sync=Latest())
-    graph = p.get_graph()
+    graph = p.graph()
     loops = {frozenset(g) for g in graph.get_cycles()}
     assert loops == {frozenset(("A", "B", "C"))}
     assert loops == {frozenset(g) for g in graph.get_topological_groups() if len(g) > 1}

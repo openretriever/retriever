@@ -174,7 +174,7 @@ import retriever
 from retriever.flow import Latest
 
 # Optional notebook/REPL convenience, not the preferred shared-example surface.
-retriever.init(default_sync=Latest())
+retriever.config.init(default_sync=Latest())
 ```
 
 Use `Pipeline(..., on_lag=...)` or `pipe.set_on_lag(...)` to set lag policy defaults for a graph.
