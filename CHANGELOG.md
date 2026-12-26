@@ -16,8 +16,31 @@ under "Changed" or "Breaking changes".
   `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
   `__dir__`.
 
+### Deprecated
+
+- Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
+  `default_pipeline`, `reset_default_pipeline`, `clear_default_pipeline`, `run`,
+  `step`, `reset`, `view` -> `retriever.flow.pipeline`), config helpers (`init`,
+  `set_global_config` -> `retriever.config`), and registry helpers
+  (`register_flow`, `get_flow`, `register_pipeline`, `get_pipeline`,
+  `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
+  `DeprecationWarning` shims.
+
 ### Fixed
 
+- `RowRecorder.close()` and `Storage.save()` store a scalar column whose numeric
+  type changes between rows (`0`, then `0.5`) with one exact common dtype. A
+  `bool` mixed with numbers is stored as a number.
+- `RowRecorder.close()` no longer loses the recording when Arrow or JSON cannot
+  hold a value. It stores the column as JSON text, with `repr` text where JSON
+  has no form, and warns. It also keeps a row with a key that is not a string,
+  or with a column name that another key path already has, under a changed name.
+  `append()` rejects a row that is not a `Mapping`.
+- `RowRecorder.close()` also warns when a column rounds an int because it holds
+  floats too, and when an empty mapping is not stored.
+- On the Dora backend, boolean NumPy arrays and tensors reach their consumer, and so
+  do tensors without an axis, such as `torch.tensor(2.5)`. They raised an error on
+  receipt, and the input stayed empty.
 - `pause()` on the Dora backend stops the steps of a `Controllable` flow until `resume()`.
   It answered with success before, but the flow kept running. `reset()` also drops the
   inputs that the flow has received and a service call that still waits for its answer.
@@ -46,16 +69,6 @@ under "Changed" or "Breaking changes".
   request after a start is slow, so the first call can take about 0.5 s although its timeout is
   shorter. A very short timeout can sometimes end this call. The default timeout of 5 s is
   not affected.
-
-### Deprecated
-
-- Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
-  `default_pipeline`, `reset_default_pipeline`, `clear_default_pipeline`, `run`,
-  `step`, `reset`, `view` -> `retriever.flow.pipeline`), config helpers (`init`,
-  `set_global_config` -> `retriever.config`), and registry helpers
-  (`register_flow`, `get_flow`, `register_pipeline`, `get_pipeline`,
-  `register_type`, `get_type`, etc. -> `retriever.registry`) now emit
-  `DeprecationWarning` shims.
 
 ## [0.2.0] — Unreleased
 
