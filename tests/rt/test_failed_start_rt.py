@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A failed start or an interrupted stop() leaves nothing running."""
+"""A failed start or an interrupted stop() leaves no worker on the multiprocessing backend."""
 
-import shutil
-import subprocess
-import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -71,120 +67,13 @@ def test_a_good_start_still_runs_and_stops():
     assert not engine.is_alive()
 
 
-@pytest.fixture
-def dora(monkeypatch):
-    pytest.importorskip("dora")
-    pytest.importorskip("pyarrow")
-    from retriever.rt.backend.dora.engine import DoraEngine
-
-    commands = []
-
-    def built(fail=None, **config):
-        def run(command, **_):
-            commands.append(" ".join(command[1:2]))
-            code = int(command[1] == fail)
-            return subprocess.CompletedProcess(command, code, "", "refused" if code else "")
-
-        monkeypatch.setattr(subprocess, "run", run)
-        engine = DoraEngine(graph(), {"init_delay": 0, **config})
-        engine.build()
-        return engine, commands
-
-    return built
-
-
-@pytest.mark.parametrize("option", ["dora_fresh", "dora_destroy", None])
-def test_dora_stops_the_runtime_only_if_the_config_says_so(dora, option):
-    engine, commands = dora(fail="start", **({option: True} if option else {}))
-    with pytest.raises(RuntimeError, match="dora start failed"):
-        engine.start()
-    after = commands[commands.index("start") + 1 :]
-    assert after == (["destroy"] if option else [])
-    assert engine.get_yaml_path().exists() and not engine._running
-
-
-def fails():
-    raise ValueError("window closed")
-
-
-def runs_in_main_thread(engine):
-    engine.executors = []
-    engine.main_thread_runners = [SimpleNamespace(name="window", run=fails)]
-
-
-def second_worker_cannot_start(engine):
-    first = SimpleNamespace(name="a", pid=1, start=lambda: None, is_alive=lambda: False, join=lambda **_: None)
-    engine.executors = [first, SimpleNamespace(name="b", pid=None, start=fails)]
-
-
-@pytest.mark.parametrize("option", ["dora_fresh", "dora_destroy", None])
-@pytest.mark.parametrize("failure", [runs_in_main_thread, second_worker_cannot_start])
-def test_an_error_after_a_worker_ran_leaves_no_runtime_and_no_files(dora, failure, option):
-    engine, commands = dora(**({option: True} if option else {}))
-    failure(engine)
-    with pytest.raises(ValueError, match="window closed"):
-        engine.start()
-    after = ["stop", "destroy"] if option else ["stop"]
-    assert commands[commands.index("start") + 1 :] == after
-    assert not engine.get_yaml_path().parent.exists()
-    engine.stop()
-    assert commands[commands.index("start") + 1 :] == after
-
-
-@pytest.mark.parametrize("option", ["keep_yaml", "yaml_dir"])
-def test_an_error_after_a_worker_ran_keeps_the_files_that_the_user_wants(dora, tmp_path, option):
-    engine, _ = dora(**{option: str(tmp_path)})
-    runs_in_main_thread(engine)
-    with pytest.raises(ValueError, match="window closed"):
-        engine.start()
-    assert engine.get_yaml_path().exists()
-
-
-def test_dora_stops_the_dataflow_and_the_workers_if_a_worker_cannot_start(dora):
-    engine, commands = dora()
-    events = []
-    first, second = engine.executors
-    for executor, action in ((first, lambda: events.append("start")), (second, refuse(BlockingIOError("limit")))):
-        executor.start = action
-    with pytest.raises(BlockingIOError):
-        engine.start()
-    assert events == ["start"]
-    assert commands[-1] == "stop"
-
-
 def test_a_failed_cleanup_does_not_hide_the_first_error(monkeypatch):
     engine = MPEngine(graph(), {})
     engine.build()
     monkeypatch.setattr(engine.executors[0], "start", refuse(BlockingIOError("limit")))
-    monkeypatch.setattr(mp_engine, "stop_executors", lambda *_: refuse(OSError("cleanup"))())
+    monkeypatch.setattr(mp_engine, "stop_executors", lambda *_, **__: refuse(OSError("cleanup"))())
     with pytest.raises(BlockingIOError, match="limit"):
         engine.start()
-
-
-def test_a_failed_dora_start_keeps_the_folder_of_the_user(dora, tmp_path):
-    (tmp_path / "results.csv").write_text("keep")
-    engine, _ = dora(fail="start", yaml_dir=str(tmp_path))
-    with pytest.raises(RuntimeError, match="dora start failed"):
-        engine.start()
-    assert (tmp_path / "results.csv").read_text() == "keep"
-
-
-def test_dora_can_start_after_a_failed_start(dora, monkeypatch):
-    engine, commands = dora(fail="start")
-    with pytest.raises(RuntimeError, match="dora start failed"):
-        engine.start()
-
-    def works(command, **options):
-        if command[1] == "start":
-            assert engine.get_yaml_path().exists()
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    monkeypatch.setattr(subprocess, "run", works)
-    started = []
-    for executor in engine.executors:
-        executor.start = lambda: started.append("start")
-    engine.start()
-    assert started == ["start", "start"] and engine._running
 
 
 def test_a_stop_during_the_start_can_be_repeated():
@@ -208,94 +97,19 @@ def test_a_stop_during_the_start_can_be_repeated():
                 executor.terminate()
 
 
-@pytest.mark.parametrize("backend", ["multiprocessing", "dora"])
-def test_an_interrupted_cleanup_can_be_finished(backend, dora, monkeypatch):
-    if backend == "dora":
-        engine, commands = dora()
-    else:
-        engine, commands = MPEngine(graph(), {}), []
-        engine.build()
-    module = sys.modules[type(engine).__module__]
-    engine.executors[0].start = lambda: None
-    engine.executors[1].start = refuse(BlockingIOError("limit"))
-    calls = []
-
-    def interrupted_once(executors, **_):
-        calls.append(len(executors))
-        if len(calls) == 1:
-            raise KeyboardInterrupt
-
-    monkeypatch.setattr(module, "stop_executors", interrupted_once)
-    with pytest.raises(KeyboardInterrupt):
-        engine.start()
+def test_an_interrupted_cleanup_can_be_finished(monkeypatch):
+    engine = MPEngine(graph(), {})
+    engine.build()
+    first, second = engine.executors
+    second.start = refuse(BlockingIOError("limit"))
+    with monkeypatch.context() as patch:
+        patch.setattr(first, "join", refuse_join)
+        with pytest.raises(KeyboardInterrupt):
+            engine.start()
     engine.stop()
+    assert not engine.is_alive() and first.exitcode == 0
+    monkeypatch.setattr(mp_engine, "stop_executors", refuse(AssertionError("stopped twice")))
     engine.stop()
-    assert calls == [2, 2]
-    assert backend != "dora" or commands[-1] == "stop"
-
-
-STEPS = ["workers", "stop", "destroy", "files"]
-
-
-@pytest.fixture
-def interrupted_dora(dora, monkeypatch):
-    """A Dora engine that the user interrupts once, before or after one step of the cleanup."""
-
-    def built(step, moment, **config):
-        engine, _ = dora(dora_destroy=True, **config)
-        done, waiting = [], [step]
-
-        def watched(name, work, *args, **options):
-            interrupt = name in waiting
-            if interrupt:
-                waiting.remove(name)
-            if not (interrupt and moment == "before"):
-                result = work(*args, **options)
-                done.append(name)
-            if interrupt:
-                raise KeyboardInterrupt
-            return result
-
-        run, remove = subprocess.run, shutil.rmtree
-        module = sys.modules[type(engine).__module__]
-        monkeypatch.setattr(module, "stop_executors", lambda *_: watched("workers", lambda: None))
-        monkeypatch.setattr(subprocess, "run", lambda command, **options: watched(command[1], run, command, **options))
-        monkeypatch.setattr(shutil, "rmtree", lambda *args, **options: watched("files", remove, *args, **options))
-        for executor in engine.executors:
-            executor.start = lambda: None
-        return engine, done
-
-    return built
-
-
-@pytest.mark.parametrize("moment", ["before", "after"])
-@pytest.mark.parametrize("step", STEPS)
-def test_an_interrupted_dora_stop_can_be_finished(interrupted_dora, step, moment):
-    engine, done = interrupted_dora(step, moment)
-    engine.start()
-    with pytest.raises(KeyboardInterrupt):
-        engine.stop()
-    engine.stop()
-    assert set(STEPS) <= set(done)
-    assert not engine.get_yaml_path().parent.exists()
-    count = len(done)
-    engine.stop()
-    assert len(done) == count
-
-
-@pytest.mark.parametrize("own_folder", [False, True])
-@pytest.mark.parametrize("step", STEPS[:3])
-def test_an_interrupted_cleanup_of_a_failed_dora_start_can_be_finished(interrupted_dora, tmp_path, step, own_folder):
-    engine, done = interrupted_dora(step, "before", **({"yaml_dir": str(tmp_path)} if own_folder else {}))
-    runs_in_main_thread(engine)
-    with pytest.raises(KeyboardInterrupt):
-        engine.start()
-    engine.stop()
-    assert set(STEPS[:3]) <= set(done)
-    assert engine.get_yaml_path().exists() == own_folder
-    count = len(done)
-    engine.stop()
-    assert len(done) == count
 
 
 def test_an_interrupted_multiprocessing_stop_can_be_finished(monkeypatch):
@@ -311,6 +125,24 @@ def test_an_interrupted_multiprocessing_stop_can_be_finished(monkeypatch):
     assert not engine.is_alive() and [e.exitcode for e in engine.executors] == [0, 0]
     monkeypatch.setattr(mp_engine, "stop_executors", refuse(AssertionError("stopped twice")))
     engine.stop()
+
+
+@pytest.mark.parametrize("interrupted", ["in the block", "at the end of the block"])
+def test_a_with_block_can_finish_an_interrupted_stop(interrupted, monkeypatch):
+    engine = MPEngine(graph(), {})
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        with engine:
+            patch.setattr(engine.executors[0], "join", refuse_join)
+            if interrupted == "in the block":
+                try:
+                    engine.stop()
+                finally:
+                    patch.undo()  # Only this stop() is interrupted. The end of the block stops again.
+    if interrupted == "at the end of the block":
+        assert engine._running
+        engine.stop()
+    assert not engine._running
+    assert [e.exitcode for e in engine.executors] == [0, 0]
 
 
 def refuse_join(timeout=None):

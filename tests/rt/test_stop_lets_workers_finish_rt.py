@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """stop() on the multiprocessing backend lets each worker finish and is quick."""
 
+import multiprocessing
 import os
 import pickle
 import subprocess
@@ -145,6 +146,12 @@ def test_each_worker_has_its_own_time_to_finish():
     savers = [Saver(0.4), Saver(0.8), Saver(30)]
     stop_executors(savers, timeout=0.6)
     assert [s.killed for s in savers] == [False, False, True]
+
+
+def test_a_worker_that_never_started_does_not_block_the_others():
+    saver = Saver(0.1)
+    stop_executors([multiprocessing.Process(), saver], timeout=0.6)
+    assert not saver.is_alive() and not saver.killed
 
 
 @pytest.mark.parametrize("threads", [True, False])
