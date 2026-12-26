@@ -38,6 +38,37 @@ under "Changed" or "Breaking changes".
   `append()` rejects a row that is not a `Mapping`.
 - `RowRecorder.close()` also warns when a column rounds an int because it holds
   floats too, and when an empty mapping is not stored.
+- On the Dora backend, boolean NumPy arrays and tensors reach their consumer, and so
+  do tensors without an axis, such as `torch.tensor(2.5)`. They raised an error on
+  receipt, and the input stayed empty.
+- `pause()` on the Dora backend stops the steps of a `Controllable` flow until `resume()`.
+  It answered with success before, but the flow kept running. `reset()` also drops the
+  inputs that the flow has received and a service call that still waits for its answer.
+  `stop()` no longer answers with an error.
+- Ticks during a pause on the Dora backend are dropped. Inputs that arrive during a pause do
+  not each get a step: at `resume()` the flow samples them once, as its adapter does. With
+  `Latest`, a `Trigger` flow that gets 7, a pause, 8, 9, `resume()` and 10 runs with 7, 9 and 10.
+- An error in the `reset()` of a flow after a reset command on the Dora backend is now an
+  answer with `success=False`, and the node keeps running. A `Controllable` flow stays paused
+  until `resume()`. Before, the error ended the node without an answer.
+- `get_state()` on the Dora backend now reports the real state. A flow that runs is
+  `running`. Before, it was `uninitialized` until the first `pause()`.
+- On the Dora backend, a service call raises its timeout error also while other inputs
+  arrive. A flow that catches a service error can make another call. An input that
+  arrives during a call starts its step when the call ends, so a `Trigger` or `Hybrid` flow
+  with service calls can run more often than before.
+- A service call on the Dora backend now ends at its timeout, or later if the node is busy then.
+  If inputs keep the node busy, the error comes up to about 1 s after the timeout. If the node's
+  own service handler runs past the timeout, the error comes about 0.1 s after the handler ends,
+  or up to about 1 s if inputs wait too. An answer that the node reads before the error is still
+  taken, also if it was sent after the timeout. New requests to the node's own service handlers
+  wait during that time. `timeout=0` follows the same rule: a node without other work ends the
+  call at once. Before, a node without other inputs could wait up to 1 s longer and still take
+  the answer. Use a longer timeout if your service needs that time.
+- The time to send a service request on the Dora backend does not count. Sending the first
+  request after a start is slow, so the first call can take about 0.5 s although its timeout is
+  shorter. A very short timeout can sometimes end this call. The default timeout of 5 s is
+  not affected.
 - `Pipeline.step`, `Pipeline.run_logical` and `Pipeline.run(backend="in-process")`
   work again on a plain install without NumPy. NumPy is no longer required to import
   `retriever.recording`.
