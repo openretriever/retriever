@@ -39,8 +39,8 @@ under "Changed" or "Breaking changes".
 - `RowRecorder.close()` also warns when a column rounds an int because it holds
   floats too, and when an empty mapping is not stored.
 - `Pipeline.step`, `Pipeline.run_logical` and `Pipeline.run(backend="in-process")`
-  work again on a plain install without NumPy. `retriever.recording` now imports
-  NumPy only when a recording needs it.
+  work again on a plain install without NumPy. NumPy is no longer required to import
+  `retriever.recording`.
 
 ## [0.2.0] — Unreleased
 
