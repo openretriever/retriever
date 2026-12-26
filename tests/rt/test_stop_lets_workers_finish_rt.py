@@ -3,7 +3,8 @@
 
 import os
 import pickle
-import signal
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -181,7 +182,7 @@ def test_a_message_cut_off_by_a_crash_does_not_block_stop(tmp_path):
     workers = {e.name: e for e in engine.executors}
     for name in ("look", "camera"):
         # Without its reader, the camera stays in the middle of a frame.
-        os.kill(workers[name].pid, signal.SIGKILL)
+        workers[name].kill()
         workers[name].join()
         time.sleep(1.0)
     assert any(channel.reader.poll() for channel in engine.channels.values())
@@ -198,7 +199,7 @@ def test_a_message_cut_off_by_a_crash_does_not_hold_up_another_camera(tmp_path):
     workers = {e.name: e for e in engine.executors}
     time.sleep(1.0)  # The first step of "look" still runs, and each camera waits in the middle of a frame.
     for name in ("look", "camera0"):
-        os.kill(workers[name].pid, signal.SIGKILL)
+        workers[name].kill()
         workers[name].join()
     seconds, codes = stop(engine)
     assert codes["camera1"] == 0 and seconds < 2.5
@@ -239,6 +240,61 @@ def test_a_scheduler_can_go_to_a_spawned_worker(clock):
     """Windows starts each worker with spawn, which pickles the scheduler."""
     copy = pickle.loads(pickle.dumps(mp_scheduler.MPScheduler(clock)))
     assert copy.should_stop() is False
+
+
+SPAWNED = """
+import multiprocessing
+import time
+from pathlib import Path
+
+multiprocessing.set_start_method("spawn", force=True)
+
+from retriever.rt.backend.multiprocessing import mp_context
+
+mp_context.MP_CTX = multiprocessing.get_context("spawn")
+
+from retriever.flow import Flow, Latest, Pipeline, Rate, io
+
+
+@io
+class Number:
+    value: int
+
+
+class Source(Flow[None, Number]):
+    def step(self, _):
+        return Number(value=7)
+
+
+class Sink(Flow[Number, None]):
+    def step(self, number):
+        if number.value == 7:
+            Path("got").touch()
+
+
+if __name__ == "__main__":
+    with Pipeline("spawned") as pipe:
+        pipe.connect((Source() @ Rate(20)).named("source"), (Sink() @ Rate(20)).named("sink"), sync=Latest())
+    engine = pipe.run(backend="multiprocessing", blocking=False)
+    try:
+        assert {type(e)._start_method for e in engine.executors} == {"spawn"}
+        end = time.monotonic() + 60
+        while not Path("got").exists():
+            assert time.monotonic() < end and engine.is_alive()
+            time.sleep(0.02)
+    finally:
+        engine.stop()
+    assert [e.exitcode for e in engine.executors] == [0, 0]
+    Path("stopped").touch()
+"""
+
+
+def test_a_pipeline_runs_and_stops_with_the_spawn_start_method(tmp_path):
+    """Windows always uses spawn. The own process keeps this process on its start method."""
+    (tmp_path / "spawned.py").write_text(SPAWNED)
+    done = subprocess.run([sys.executable, "spawned.py"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert (tmp_path / "got").exists() and (tmp_path / "stopped").exists()
 
 
 def test_the_rate_keeps_its_times():
