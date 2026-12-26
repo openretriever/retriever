@@ -69,6 +69,9 @@ under "Changed" or "Breaking changes".
   request after a start is slow, so the first call can take about 0.5 s although its timeout is
   shorter. A very short timeout can sometimes end this call. The default timeout of 5 s is
   not affected.
+- `Pipeline.step`, `Pipeline.run_logical` and `Pipeline.run(backend="in-process")`
+  work again on a plain install without NumPy. NumPy is no longer required to import
+  `retriever.recording`.
 
 ## [0.2.0] — Unreleased
 
