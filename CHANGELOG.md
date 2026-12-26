@@ -28,6 +28,16 @@ under "Changed" or "Breaking changes".
 
 ### Fixed
 
+- `RowRecorder.close()` and `Storage.save()` store a scalar column whose numeric
+  type changes between rows (`0`, then `0.5`) with one exact common dtype. A
+  `bool` mixed with numbers is stored as a number.
+- `RowRecorder.close()` no longer loses the recording when Arrow or JSON cannot
+  hold a value. It stores the column as JSON text, with `repr` text where JSON
+  has no form, and warns. It also keeps a row with a key that is not a string,
+  or with a column name that another key path already has, under a changed name.
+  `append()` rejects a row that is not a `Mapping`.
+- `RowRecorder.close()` also warns when a column rounds an int because it holds
+  floats too, and when an empty mapping is not stored.
 - `Pipeline.step`, `Pipeline.run_logical` and `Pipeline.run(backend="in-process")`
   work again on a plain install without NumPy. `retriever.recording` now imports
   NumPy only when a recording needs it.
