@@ -91,6 +91,10 @@ under "Changed" or "Breaking changes".
   `Latest()` or `Hold()` edges, the matching record was dropped before the other
   input had it, and the node never ran. This is for the multiprocessing and Dora
   backends.
+- The same-tick cycle message suggests `Prev()` only on edges that trigger no node,
+  and says when a cycle has no such edge. It names only handles that exist in the
+  pipeline, and gives no edit for an input inside a composite flow, which can have
+  another port name outside.
 
 ## [0.2.0] — Unreleased
 
