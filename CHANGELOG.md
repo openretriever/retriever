@@ -34,7 +34,9 @@ under "Changed" or "Breaking changes".
 - A service call on the Dora backend now ends at its timeout. Before, a node without other
   inputs could wait up to 1 s longer and still take the answer. Use a longer timeout if your
   service needs that time. `timeout=0` takes only an answer that is already there. The time to
-  send the request does not count.
+  send the request does not count. The first calls after a start can take longer, often about
+  0.5 s and up to about 1 s, so a short timeout can end them. The default timeout of 5 s is not
+  affected.
 - An answer that arrived while the node was busy still counts. So if the node was busy until
   the timeout, for example in its own service handler, the error comes about 0.1 s later. On a node
   that always has a next input, it can come 1 s later. Requests to the node's own service
