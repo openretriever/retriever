@@ -37,8 +37,7 @@ except ImportError:  # pragma: no cover - Python < 3.10
     UnionType = None
 from typing import Any, Iterator, Literal, Optional, Protocol, Sequence, Type, Union, get_args, get_origin
 
-import numpy as np
-
+from retriever._internal.optional import np_or_none
 from retriever.types.schema import ClockDomain, SchemaRef, StreamId
 from retriever.registry.types import resolve_schema_ref
 from retriever.config import (
@@ -323,6 +322,8 @@ def _recorded_run_value(value: Any) -> Any:
             data = data.detach().cpu().tolist()
         if hasattr(known, "detach"):
             known = known.detach().cpu().tolist()
+        import numpy as np
+
         data = np.asarray(data)
         mask = ~np.broadcast_to(np.asarray(known, dtype=bool), data.shape)
         return np.ma.array(data, mask=mask)
@@ -710,6 +711,8 @@ class RrdRecordingSink(_FileRecordingSink):
     def write_step(self, result: Any, step_idx: int) -> None:
         if self._manager is None:
             raise RuntimeError("RRD recording sink is not open")
+        import numpy as np
+
         self._manager.log_step_result(result, step_idx)
         self._manager.set_time(float(getattr(result, "now", 0.0) or 0.0), step_idx)
         self._emit_new_stream_specs(
@@ -1173,7 +1176,8 @@ def _deserialize_rrd_replay_value(payload: bytes) -> Any:
 
 
 def _encode_recorded_value(value: Any, *, lossless: bool = False) -> Any:
-    if isinstance(value, np.ndarray):
+    np = np_or_none()
+    if np is not None and isinstance(value, np.ndarray):
         buf = io.BytesIO()
         np.save(buf, value, allow_pickle=False)
         return {
@@ -1228,6 +1232,8 @@ def _unwrap_optional_type(expected_type: Any) -> Any:
 def _restore_recorded_value(value: Any, *, lossless: bool = False) -> Any:
     if isinstance(value, dict):
         if value.get("__numpy__"):
+            import numpy as np
+
             if "npy_b64" in value:
                 buf = io.BytesIO(base64.b64decode(value["npy_b64"]))
                 return np.load(buf, allow_pickle=False)
@@ -1295,7 +1301,8 @@ def _hydrate_recorded_value(
             for k, v in (value or {}).items()
         }
 
-    if expected is np.ndarray:
+    np = np_or_none()
+    if np is not None and expected is np.ndarray:
         restored = restore(value)
         if isinstance(restored, np.ndarray):
             return restored
