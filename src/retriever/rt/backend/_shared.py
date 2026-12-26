@@ -9,8 +9,10 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from retriever.config import get_global_config
 from retriever.flow.adapter import Adapter
 from retriever.flow.base import Flow
+from retriever.flow.clock import Synchronized
 from retriever.ir.core import IRNode, IRVizPolicy
 from retriever.rt.backend.interface import ScheduleResult, Subscriber
+from retriever.rt.buffer_engine import SYNCHRONIZED_HISTORY
 from retriever.rt.lifecycle import initialize_flow_runtime, instantiate_flow_from_node
 from retriever.rt.logging.handlers.otel import shutdown_otel
 from retriever.rt.logging.manager import LogManager
@@ -31,12 +33,44 @@ def check_arrival(inputs: Dict[str, Subscriber], fields: Iterable[str]) -> Sched
     return ScheduleResult(should_execute=False)
 
 
+def is_synchronized(clock: Any, port: str) -> bool:
+    """Tell if a Synchronized clock waits for this port."""
+    return isinstance(clock, Synchronized) and port in clock.fields
+
+
+def _report_no_match(
+    inputs: Dict[str, Subscriber], fields: List[str], last_ts: Optional[float]
+) -> None:
+    """Warn once if every field has a full history and no timestamp is shared.
+
+    One fast field can fill its history between two matches. That is normal.
+    """
+    first = inputs[fields[0]]
+    if getattr(first, "no_match_reported", False):
+        return
+    for field in fields:
+        waiting = sum(last_ts is None or ts > last_ts for ts, _ in inputs[field].get_all())
+        if waiting < SYNCHRONIZED_HISTORY:
+            return
+    first.no_match_reported = True  # type: ignore[attr-defined]
+    logger.warning(
+        "The synchronized inputs %s have no shared timestamp in their last %d records, "
+        "so the node does not run. Check that they carry the same timestamps.",
+        ", ".join(map(repr, fields)), SYNCHRONIZED_HISTORY,
+    )
+
+
 def check_synchronized(
     inputs: Dict[str, Subscriber],
     fields: List[str],
     last_ts: Optional[float],
 ) -> Tuple[ScheduleResult, Optional[float]]:
-    """Select the next finite timestamp present across all synchronized fields."""
+    """
+    Select the next finite timestamp present across all synchronized fields.
+
+    The smallest `buffer_size` of these fields bounds the matches that wait.
+    With Latest() a slow node goes to the newest match and skips the others.
+    """
     candidates = None
     for field in fields:
         if field not in inputs:
@@ -47,17 +81,16 @@ def check_synchronized(
         timestamps = {ts for ts, _ in buffer}
         candidates = timestamps if candidates is None else (candidates & timestamps)
 
-    if not candidates:
+    matches = sorted(
+        ts for ts in candidates or () if math.isfinite(ts) and (last_ts is None or ts > last_ts)
+    )
+    if not matches:
+        _report_no_match(inputs, fields, last_ts)
         return ScheduleResult(should_execute=False), last_ts
 
-    for ts in sorted(ts for ts in candidates if math.isfinite(ts)):
-        if last_ts is None or ts > last_ts:
-            return (
-                ScheduleResult(should_execute=True, fields_to_sample=fields, now=ts),
-                ts,
-            )
-
-    return ScheduleResult(should_execute=False), last_ts
+    waiting = min(getattr(inputs[field], "buffer_size", len(matches)) for field in fields)
+    ts = matches[-waiting:][0]
+    return ScheduleResult(should_execute=True, fields_to_sample=fields, now=ts), ts
 
 
 def resolve_viz_policy(node: Optional[IRNode]) -> Optional[IRVizPolicy]:

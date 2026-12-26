@@ -87,6 +87,10 @@ under "Changed" or "Breaking changes".
 - A worker that waits for its next `Rate` tick when `stop()` is called on the multiprocessing
   backend runs no further step. Before, it could run one more. A `Trigger` or `Hybrid` flow can
   still run one step if an input or a tick comes within 0.1 s.
+- `Synchronized` finds a match when one input runs ahead of the others. With
+  `Latest()` or `Hold()` edges, the matching record was dropped before the other
+  input had it, and the node never ran. This is for the multiprocessing and Dora
+  backends.
 
 ## [0.2.0] — Unreleased
 

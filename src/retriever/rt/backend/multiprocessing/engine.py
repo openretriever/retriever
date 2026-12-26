@@ -13,6 +13,7 @@ from retriever.rt.backend._shared import (
     build_rerun_path,
     extract_control_queues,
     get_worker_log_params,
+    is_synchronized,
     resolve_viz_policy,
     stop_executors,
     wait_for_executors,
@@ -80,6 +81,7 @@ class MPEngine(ExecutionEngine):
     def _create_channels(self):
         """Create MPChannel for each edge."""
         buffer_engine = self.config.get("buffer_engine", "python")
+        clocks = {node.id: IRNode.instantiate_clock(node.config) for node in self.ir.nodes}
         for edge in self.ir.edges:
             queue = MP_CTX.Queue(maxsize=edge.qsize)
             adapter = edge.instantiate_adapter()
@@ -87,7 +89,10 @@ class MPEngine(ExecutionEngine):
                 queue,
                 adapter.buffer_size,
                 buffer_engine=buffer_engine,
-                on_full=edge.on_full
+                on_full=edge.on_full,
+                synchronized=is_synchronized(
+                    clocks.get(edge.destination.node), IR.get_logical_port(edge.destination.port)
+                ),
             )
             logger.debug(f"Created channel {edge.id} "
                          f"(queue_size={edge.qsize}, buffer_size={adapter.buffer_size})")
