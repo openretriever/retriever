@@ -26,7 +26,14 @@ under "Changed" or "Breaking changes".
   After such an error, a folder that you gave with `yaml_dir` stays. Before, `stop()` removed it.
 - On the multiprocessing backend, `stop()` no longer kills a worker that waits for its
   next tick or that has unread output, so its `finalize()` runs. A step that takes longer
-  than 5 s is still terminated.
+  than 5 s is still terminated. A worker that waits for its next `Rate` tick when `stop()` is
+  called runs no further step. Before, it could run one more. A `Trigger` or `Hybrid` flow can
+  still run one step if an input or a tick comes within 0.1 s.
+- On the Dora backend, you can call `stop()` again if it was interrupted, for example with
+  Ctrl+C. The second call finishes the cleanup: the temporary files, and the Dora runtime with
+  `dora_fresh=True` or `dora_destroy=True`. Before, it did nothing if the workers had already
+  stopped. After an interrupted cleanup of a failed start, a folder that you gave with
+  `yaml_dir` stays.
 
 ### Deprecated
 

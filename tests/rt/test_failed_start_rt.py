@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A backend that cannot start leaves nothing running."""
+"""A failed start or an interrupted stop() leaves nothing running."""
 
+import shutil
 import subprocess
 import sys
 import time
@@ -231,3 +232,86 @@ def test_an_interrupted_cleanup_can_be_finished(backend, dora, monkeypatch):
     engine.stop()
     assert calls == [2, 2]
     assert backend != "dora" or commands[-1] == "stop"
+
+
+STEPS = ["workers", "stop", "destroy", "files"]
+
+
+@pytest.fixture
+def interrupted_dora(dora, monkeypatch):
+    """A Dora engine that the user interrupts once, before or after one step of the cleanup."""
+
+    def built(step, moment, **config):
+        engine, _ = dora(dora_destroy=True, **config)
+        done, waiting = [], [step]
+
+        def watched(name, work, *args, **options):
+            interrupt = name in waiting
+            if interrupt:
+                waiting.remove(name)
+            if not (interrupt and moment == "before"):
+                result = work(*args, **options)
+                done.append(name)
+            if interrupt:
+                raise KeyboardInterrupt
+            return result
+
+        run, remove = subprocess.run, shutil.rmtree
+        module = sys.modules[type(engine).__module__]
+        monkeypatch.setattr(module, "stop_executors", lambda *_: watched("workers", lambda: None))
+        monkeypatch.setattr(subprocess, "run", lambda command, **options: watched(command[1], run, command, **options))
+        monkeypatch.setattr(shutil, "rmtree", lambda *args, **options: watched("files", remove, *args, **options))
+        for executor in engine.executors:
+            executor.start = lambda: None
+        return engine, done
+
+    return built
+
+
+@pytest.mark.parametrize("moment", ["before", "after"])
+@pytest.mark.parametrize("step", STEPS)
+def test_an_interrupted_dora_stop_can_be_finished(interrupted_dora, step, moment):
+    engine, done = interrupted_dora(step, moment)
+    engine.start()
+    with pytest.raises(KeyboardInterrupt):
+        engine.stop()
+    engine.stop()
+    assert set(STEPS) <= set(done)
+    assert not engine.get_yaml_path().parent.exists()
+    count = len(done)
+    engine.stop()
+    assert len(done) == count
+
+
+@pytest.mark.parametrize("own_folder", [False, True])
+@pytest.mark.parametrize("step", STEPS[:3])
+def test_an_interrupted_cleanup_of_a_failed_dora_start_can_be_finished(interrupted_dora, tmp_path, step, own_folder):
+    engine, done = interrupted_dora(step, "before", **({"yaml_dir": str(tmp_path)} if own_folder else {}))
+    runs_in_main_thread(engine)
+    with pytest.raises(KeyboardInterrupt):
+        engine.start()
+    engine.stop()
+    assert set(STEPS[:3]) <= set(done)
+    assert engine.get_yaml_path().exists() == own_folder
+    count = len(done)
+    engine.stop()
+    assert len(done) == count
+
+
+def test_an_interrupted_multiprocessing_stop_can_be_finished(monkeypatch):
+    engine = MPEngine(graph(), {})
+    engine.build()
+    engine.start()
+    for executor in engine.executors:
+        with monkeypatch.context() as patch:
+            patch.setattr(executor, "join", refuse_join)
+            with pytest.raises(KeyboardInterrupt):
+                engine.stop()
+    engine.stop()
+    assert not engine.is_alive() and [e.exitcode for e in engine.executors] == [0, 0]
+    monkeypatch.setattr(mp_engine, "stop_executors", refuse(AssertionError("stopped twice")))
+    engine.stop()
+
+
+def refuse_join(timeout=None):
+    raise KeyboardInterrupt
