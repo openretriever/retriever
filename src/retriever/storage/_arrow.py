@@ -68,12 +68,18 @@ def encode_shape(shape: Optional[Tuple[int, ...]]) -> str:
     return "null" if shape is None else json.dumps(list(shape))
 
 
-def decode_shape(text: Optional[str]) -> Any:
-    """``(shape, known)``: ``known`` is False when the metadata has no shape."""
-    if text is None:
-        return None, False
-    value = json.loads(text)
-    return (None if value is None else tuple(int(n) for n in value)), True
+def decode_shape(text: Optional[str]) -> Optional[Tuple[int, ...]]:
+    value = None if text is None else json.loads(text)
+    return None if value is None else tuple(int(n) for n in value)
+
+
+def write_table(path: Any, table: Any, compression: Optional[str]) -> None:
+    """Write an Arrow IPC file with one record batch, or with several when a column has several chunks."""
+    pa = arrow_module()
+    comp = None if compression in (None, "none", "uncompressed") else compression
+    opts = pa.ipc.IpcWriteOptions(compression=comp)
+    with pa.ipc.new_file(str(path), table.schema, options=opts) as writer:
+        writer.write_table(table, max_chunksize=max(1, table.num_rows))
 
 
 def make_metadata(dtype: Any, shape: Optional[Tuple[int, ...]], encoding: Optional[str] = None) -> Dict[str, str]:
@@ -88,13 +94,13 @@ def make_metadata(dtype: Any, shape: Optional[Tuple[int, ...]], encoding: Option
 def arrow_meta(field: Any) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[str]]:
     """``(dtype, shape, encoding)`` of one sample of an Arrow field.
 
-    Field metadata wins; otherwise they come from the Arrow type.
+    Field metadata wins; a part that it does not give comes from the Arrow type.
     """
     np = np_module()
     pa = arrow_module()
     meta = field_metadata(field)
     encoding = meta.get(META_ENCODING)
-    shape, shape_known = decode_shape(meta.get(META_SHAPE))
+    shape = decode_shape(meta.get(META_SHAPE))
     if encoding == ENCODING_STRING_TENSOR and shape is None:
         raise ValueError(f"column {field.name!r}: string_tensor requires a sample shape")
     dtype = np.dtype(meta[META_DTYPE]) if META_DTYPE in meta else None
@@ -104,13 +110,11 @@ def arrow_meta(field: Any) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[str
             encoding = ENCODING_STRING_LIST
     if dtype is None:
         dtype = _type_dtype(typ)
-    if not shape_known:
+    if shape is None:
         if isinstance(typ, pa.FixedShapeTensorType):
             shape = tuple(int(n) for n in typ.shape)
         elif _is_scalar_type(typ) and dtype is not None:
             shape = ()
-        else:
-            shape = None
     return dtype, shape, encoding
 
 
@@ -372,6 +376,7 @@ def numpy_to_column(
 
     Multidimensional object-string arrays keep their sample shape in field metadata.
     For one-dimensional object arrays, all ``str`` (or ``None``) gives a string column.
+    Numbers of different types give a primitive column of their common dtype when it holds every value exactly.
     Numeric sequences and lists of strings give variable-length ``list<T>`` columns.
     The ``"string_list"`` encoding preserves the list type when no string items are present.
     ``encoding="json"`` stores one JSON text per row for any other values.
@@ -503,8 +508,18 @@ def _object_to_column(data: Any, mask: Any, rows_null: Any, encoding: Optional[s
         if kinds and kinds <= set("biuf") and all(r.ndim == 1 for r in rows if r is not None):
             item_dtype = np.result_type(*[r.dtype for r in rows if r is not None])
             return _list_column(rows, item_dtype), make_metadata(item_dtype, None)
+    if present and all(isinstance(v, (int, float, np.number, np.bool_)) for v in present):
+        # Numbers whose type changed between rows: use the common dtype if it holds every value exactly.
+        common = np.asarray(present)
+        exact = [v.item() if isinstance(v, np.generic) else v for v in present]
+        if common.dtype.kind in "biuf" and all(a == b or b != b for a, b in zip(common.tolist(), exact, strict=True)):
+            missing = np.array([v is None for v in items])
+            column = np.zeros(len(items), dtype=common.dtype)
+            column[~missing] = common
+            return numpy_to_column(np.ma.array(column, mask=missing))
     raise TypeError(
-        "object column values must all be strings, 1-D numeric sequences, or lists of strings; "
+        "object column values must all be strings, numbers with an exact common dtype, "
+        "1-D numeric sequences, or lists of strings; "
         "pass encoding='json' to store other Python values as JSON text"
     )
 
