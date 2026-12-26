@@ -52,6 +52,7 @@ class MPEngine(ExecutionEngine):
         self.executors: List[MPExecutor] = []
         self.channels: Dict[str, MPChannel] = {}
         self._running = False
+        self._start_failed = False
 
     def build(self):
         """
@@ -168,8 +169,8 @@ class MPEngine(ExecutionEngine):
 
     def start(self):
         """Start all executors."""
-        if self._running and any(executor.pid is None for executor in self.executors):
-            self.stop()  # The last start failed and its cleanup was interrupted.
+        if self._start_failed:
+            self.stop()  # The cleanup after the last start was interrupted.
         if self._running:
             logger.warning("Engine already running")
             return
@@ -182,7 +183,7 @@ class MPEngine(ExecutionEngine):
         except BaseException:
             # The caller gets no engine back, so nobody else can stop the workers.
             logger.error("Start failed, stopping what already runs")
-            self._running = True  # The caller can stop() again if this cleanup is interrupted.
+            self._running = self._start_failed = True  # An interrupted cleanup can be finished.
             try:
                 self.stop()
             except Exception:
@@ -216,7 +217,7 @@ class MPEngine(ExecutionEngine):
             stop_executors(self.executors, after_signal=discard_unread)
         finally:
             done.set()
-        self._running = False
+        self._running = self._start_failed = False
         logger.info("All executors stopped")
 
     @staticmethod

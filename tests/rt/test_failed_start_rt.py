@@ -126,6 +126,16 @@ def test_a_new_start_does_not_hide_an_interrupted_cleanup(monkeypatch):
     assert not engine.is_alive() and not engine._running and first.exitcode == 0
 
 
+def test_a_with_block_on_a_running_engine_keeps_its_workers():
+    engine = MPEngine(graph(), {})
+    engine.build()
+    engine.start()
+    first = engine.executors[0]
+    with engine:  # It builds and starts again.
+        assert first.is_alive()
+    assert not engine.is_alive() and first.exitcode == 0
+
+
 def test_an_interrupted_multiprocessing_stop_can_be_finished(monkeypatch):
     engine = MPEngine(graph(), {})
     engine.build()
