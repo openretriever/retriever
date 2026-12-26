@@ -265,7 +265,13 @@ exactly equal timestamps in all named fields in the multiprocessing and Dora
 schedulers. Each matched timestamp executes at most once, in increasing order.
 Records at or before the last executed timestamp are skipped. The first matching
 finite timestamp may be negative, zero, or positive in both backends. Non-finite
-timestamps are not eligible synchronization candidates. The
+timestamps are not eligible synchronization candidates. One input can run up to
+256 records ahead of the others, with any sync policy. These records stay in
+memory, so inputs with images and no shared timestamps can hold much of it. An
+input that is not synchronized needs a `buffer_size` that covers the lag of the
+match, because the node reads it at the matched timestamp. The smallest `buffer_size`
+of the synchronized edges bounds the matches that wait: with `Latest()` a slow
+node goes to the newest match and skips the older ones. The
 `tolerance` argument is stored but is currently ignored by these schedulers.
 The in-process backend and manual `pipe.step()` use trigger arrival checks and
 do not provide this timestamp barrier.

@@ -75,6 +75,9 @@ class PythonBufferEngine(BufferEngine[T]):
 
     def push_event(self, event: tuple[float, T]) -> tuple[float, T] | None:
         """Insert an event and return the exact tuple evicted, if any."""
+        return self._insert(event, self.buffer_size)
+
+    def _insert(self, event: tuple[float, T], limit: int) -> tuple[float, T] | None:
         timestamp = event[0]
         if not math.isfinite(timestamp):
             raise ValueError(f"timestamp must be finite (got {timestamp!r})")
@@ -82,7 +85,7 @@ class PythonBufferEngine(BufferEngine[T]):
         # drain fan-in queues in a different append order. `insort_right` places an
         # equal timestamp after existing ones, so ties preserve arrival order.
         insort_right(self._buffer, event, key=_EVENT_TIMESTAMP)
-        if len(self._buffer) > self.buffer_size:
+        if len(self._buffer) > limit:
             # Evict the oldest timestamp (front) — a late-arriving old event can
             # never evict a newer one.
             return self._buffer.pop(0)
@@ -131,6 +134,41 @@ class PythonBufferEngine(BufferEngine[T]):
         return adapter.sample(snapshot(events), now=now)
 
 
+# How many records one input of a Synchronized node can run ahead of the others.
+SYNCHRONIZED_HISTORY = 256
+
+
+@dataclass
+class SynchronizedBufferEngine(PythonBufferEngine[T]):
+    """
+    Buffer engine for one field of a Synchronized clock.
+
+    A record waits here until the other fields have its timestamp, so the edge
+    policy cannot drop it first. An adapter still reads what its own
+    `buffer_size` would hold at the matched time. Records that no later match
+    can read are released.
+    """
+
+    def push_event(self, event: tuple[float, T]) -> tuple[float, T] | None:
+        # Up to buffer_size matches can wait, and an adapter can still read
+        # buffer_size records up to the oldest of them.
+        return self._insert(event, 2 * self.buffer_size + SYNCHRONIZED_HISTORY)
+
+    def sample(self, adapter: Adapter[T], *, now: Optional[float] = None) -> Any:
+        if now is not None and not math.isfinite(now):
+            raise ValueError(f"now must be finite (got {now!r})")
+        end = len(self._buffer)
+        if now is not None:
+            end = bisect_right(self._buffer, now, key=_EVENT_TIMESTAMP)
+        start = max(0, end - self.buffer_size)
+        view: PythonBufferEngine[T] = PythonBufferEngine(self.buffer_size)
+        view._buffer = self._buffer[start:end]
+        if now is not None:
+            # A read without a time names no match, so it releases nothing.
+            del self._buffer[:start]
+        return view.sample(adapter, now=now)
+
+
 def visible_for(
     adapter: Adapter[T], events: Iterable[tuple[float, T]], now: Optional[float],
 ) -> TimedBuffer[T]:
@@ -143,15 +181,20 @@ def visible_for(
     return visible
 
 
-def create_buffer_engine(kind: BufferEngineKind, *, buffer_size: int) -> BufferEngine[Any]:
+def create_buffer_engine(
+    kind: BufferEngineKind, *, buffer_size: int, synchronized: bool = False,
+) -> BufferEngine[Any]:
     """
     Create a buffer engine instance.
 
     Args:
         kind: "python" (default) or "native"
         buffer_size: retention depth for the per-port event buffer
+        synchronized: a Synchronized clock waits for this port
     """
     if kind == "python":
+        if synchronized:
+            return SynchronizedBufferEngine(buffer_size=buffer_size)
         return PythonBufferEngine(buffer_size=buffer_size)
 
     if kind == "native":
