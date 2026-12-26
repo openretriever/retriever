@@ -168,6 +168,8 @@ class MPEngine(ExecutionEngine):
 
     def start(self):
         """Start all executors."""
+        if self._running and any(executor.pid is None for executor in self.executors):
+            self.stop()  # The last start failed and its cleanup was interrupted.
         if self._running:
             logger.warning("Engine already running")
             return

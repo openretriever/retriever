@@ -21,9 +21,11 @@ under "Changed" or "Breaking changes".
 - If the multiprocessing backend cannot start, it now stops the workers that already run.
   Before, they kept running, and `stop()` did nothing.
 - On the multiprocessing backend, `stop()` no longer kills a worker that waits for its
-  next tick or that has unread output, so its `finalize()` runs. A step that takes longer
-  than 5 s is still terminated. A worker that waits for its next `Rate` tick when `stop()` is
-  called runs no further step. Before, it could run one more. A `Trigger` or `Hybrid` flow can
+  next tick, so its `finalize()` runs. A worker with unread output now exits at once.
+  Before, it was killed after 5 s. `stop()` still waits up to 5 s for each worker, one after
+  the other, and then terminates a worker that is not finished.
+- A worker that waits for its next `Rate` tick when `stop()` is called on the multiprocessing
+  backend runs no further step. Before, it could run one more. A `Trigger` or `Hybrid` flow can
   still run one step if an input or a tick comes within 0.1 s.
 
 ### Deprecated

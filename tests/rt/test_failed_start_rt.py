@@ -112,6 +112,20 @@ def test_an_interrupted_cleanup_can_be_finished(monkeypatch):
     engine.stop()
 
 
+def test_a_new_start_does_not_hide_an_interrupted_cleanup(monkeypatch):
+    engine = MPEngine(graph(), {})
+    engine.build()
+    first, second = engine.executors
+    with monkeypatch.context() as patch:
+        patch.setattr(second, "start", refuse(BlockingIOError("limit")))
+        patch.setattr(first, "join", refuse_join)
+        with pytest.raises(KeyboardInterrupt):
+            engine.start()
+    with pytest.raises(AssertionError, match="cannot start a process twice"):
+        engine.start()
+    assert not engine.is_alive() and not engine._running and first.exitcode == 0
+
+
 def test_an_interrupted_multiprocessing_stop_can_be_finished(monkeypatch):
     engine = MPEngine(graph(), {})
     engine.build()
