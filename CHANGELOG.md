@@ -38,6 +38,9 @@ under "Changed" or "Breaking changes".
   `append()` rejects a row that is not a `Mapping`.
 - `RowRecorder.close()` also warns when a column rounds an int because it holds
   floats too, and when an empty mapping is not stored.
+- On the Dora backend, boolean NumPy arrays and tensors reach their consumer, and so
+  do tensors without an axis, such as `torch.tensor(2.5)`. They raised an error on
+  receipt, and the input stayed empty.
 
 ## [0.2.0] — Unreleased
 
