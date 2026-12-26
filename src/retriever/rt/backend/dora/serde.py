@@ -8,7 +8,6 @@ import json
 import pickle
 import dataclasses
 import importlib
-import warnings
 from typing import Any, Dict, Tuple
 
 import pyarrow as pa
@@ -200,6 +199,18 @@ def serialize_arrow(value: Any) -> Tuple[pa.Array, Dict[str, Any]]:
 # Deserialization
 # ============================================================================
 
+def _sent_shape(metadata: Dict[str, Any], default: Tuple[int, ...]) -> Tuple[int, ...]:
+    """Return the shape of the sent array. Dora sends an empty list as the text "[]"."""
+    shape = metadata.get("_shape", default)
+    return () if shape == "[]" else tuple(shape)
+
+
+def _to_numpy(arrow_array: pa.Array) -> np.ndarray:
+    """Return a view of the values. Arrow packs booleans into bits, so they need a copy."""
+    packed = pa.types.is_boolean(arrow_array.type) and not arrow_array.null_count
+    return arrow_array.to_numpy(zero_copy_only=not packed)
+
+
 def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
     """
     Deserialize Arrow array to Python value using metadata.
@@ -237,7 +248,7 @@ def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
     
     # Handle numpy arrays
     elif type_info == "ndarray":
-        shape = tuple(metadata.get("_shape", ()))
+        shape = _sent_shape(metadata, ())
         dtype = metadata.get("_dtype")
 
         # Check if we have the binary blob format (legacy/specific dtypes)
@@ -251,8 +262,7 @@ def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
                 return arr.reshape(shape)
         
         # Arrow numeric array (Zero-Copy capable path)
-        flat = arrow_array.to_numpy()
-        return flat.reshape(shape)
+        return _to_numpy(arrow_array).reshape(shape)
 
     # Handle dataclasses encoded as json
     elif type_info == "dataclass":
@@ -303,32 +313,10 @@ def deserialize_arrow(arrow_array: pa.Array, metadata: Dict[str, Any]) -> Any:
             
         else:
             # CPU Reconstruct (or CUDA fallback to CPU if local has no GPU)
-            # Arrow -> Numpy -> Torch
-            # .to_numpy() on Arrow array is zero-copy in many cases
-            np_arr = arrow_array.to_numpy()
-            
-            # Reshape
-            shape_list = metadata.get("_shape", [])
-            if shape_list:
-                np_arr = np_arr.reshape(shape_list)
-                
-            # Convert to Torch (Share memory)
-            # Note: Arrow arrays are read-only. Torch might complain if we try to mutate.
-            # We copy if we need to ensure writeability, but for input execution it's usually fine.
-            # safe path:
-                # Create a tensor from numpy.
-                # Suppress warning about non-writable tensors (we want zero-copy read-only).
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", category=UserWarning, message="The given NumPy array is not writable")
-                    try:
-                        tensor = torch.from_numpy(np_arr)
-                    except ValueError:
-                        # Fallback for very strict numpy versions
-                         tensor = torch.from_numpy(np_arr.copy())
+            np_arr = _to_numpy(arrow_array).reshape(_sent_shape(metadata, (-1,)))
+            # Arrow memory is read-only, so the tensor needs its own copy.
+            tensor = torch.from_numpy(np_arr.copy())
 
-                # If buffer is not writable, we must copy
-                tensor = torch.from_numpy(np_arr.copy())
-                
             # If original was CUDA but we are on CPU/No-Dora-Cuda, we just keep it on CPU.
             return tensor
 

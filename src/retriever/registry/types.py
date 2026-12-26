@@ -22,22 +22,8 @@ from typing import Any, Callable, Dict, Iterable, Optional, Tuple, Type, TypeVar
 from retriever._internal import load_plugins
 
 logger = logging.getLogger(__name__)
-_plugins_load_warning_emitted = False
 
 T = TypeVar("T")
-
-
-def _ensure_plugins_loaded() -> None:
-    global _plugins_load_warning_emitted
-    try:
-        load_plugins()
-    except Exception:
-        if not _plugins_load_warning_emitted:
-            logger.warning(
-                "Failed to load retriever type plugins; continuing with local registry only.",
-                exc_info=True,
-            )
-            _plugins_load_warning_emitted = True
 
 
 @dataclass(frozen=True)
@@ -201,7 +187,7 @@ class TypeRegistry:
         return self._aliases.get(name, name)
 
     def get_type(self, name: str) -> Type[Any]:
-        _ensure_plugins_loaded()
+        load_plugins()
         resolved = self._resolve_name(name)
         if resolved not in self._types:
             available = sorted(set(self._types.keys()) | set(self._aliases.keys()))
@@ -209,7 +195,7 @@ class TypeRegistry:
         return self._types[resolved].type_class
 
     def get_type_info(self, name_or_type: str | Type[Any]) -> TypeInfo:
-        _ensure_plugins_loaded()
+        load_plugins()
         if isinstance(name_or_type, str):
             resolved = self._resolve_name(name_or_type)
             if resolved not in self._types:
@@ -223,7 +209,7 @@ class TypeRegistry:
             raise ValueError(f"Type class '{name_or_type}' not registered.") from None
 
     def list_types(self, category: Optional[str] = None) -> Dict[str, TypeInfo]:
-        _ensure_plugins_loaded()
+        load_plugins()
         if category is None:
             return dict(self._types)
         return dict(self._categories.get(category, {}))
@@ -232,11 +218,11 @@ class TypeRegistry:
         return self.list_types(category=category)
 
     def is_registered(self, type_class: Type[Any]) -> bool:
-        _ensure_plugins_loaded()
+        load_plugins()
         return type_class in self._types_by_class
 
     def get_type_name(self, type_class: Type[Any]) -> Optional[str]:
-        _ensure_plugins_loaded()
+        load_plugins()
         info = self._types_by_class.get(type_class)
         return info.name if info else None
 
@@ -248,7 +234,7 @@ class TypeRegistry:
         namespace: Optional[str] = None,
         kind: Optional[str] = None,
     ) -> Dict[str, TypeInfo]:
-        _ensure_plugins_loaded()
+        load_plugins()
         infos = self.list_types(category=category)
         wanted_tags = set(tags or ())
         results: Dict[str, TypeInfo] = {}
@@ -264,7 +250,7 @@ class TypeRegistry:
 
     def resolve_schema_ref(self, value_or_type: Any) -> Any:
         """Resolve a registered `SchemaRef` for a value or type if available."""
-        _ensure_plugins_loaded()
+        load_plugins()
         cls = value_or_type if inspect.isclass(value_or_type) else type(value_or_type)
         info = self._types_by_class.get(cls)
         return info.schema_ref if info else None

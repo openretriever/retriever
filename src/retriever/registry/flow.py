@@ -18,26 +18,11 @@ from retriever.flow.base import Flow as FlowBase
 from retriever._internal import load_plugins
 
 logger = logging.getLogger(__name__)
-_plugins_load_warning_emitted = False
 
 if TYPE_CHECKING:
     from retriever.flow.base import Flow
 
 F = TypeVar('F', bound=FlowBase)
-
-
-def _ensure_plugins_loaded() -> None:
-    global _plugins_load_warning_emitted
-    # Best-effort plugin loading: enables external packages to register flows.
-    try:
-        load_plugins()
-    except Exception:
-        if not _plugins_load_warning_emitted:
-            logger.warning(
-                "Failed to load retriever flow plugins; continuing with local registry only.",
-                exc_info=True,
-            )
-            _plugins_load_warning_emitted = True
 
 @dataclass 
 class FlowInfo:
@@ -159,7 +144,7 @@ class FlowRegistry:
             camera = get_flow("camera", camera_id=1)
             detector = get_flow("yolo_detector", confidence_threshold=0.8)
         """
-        _ensure_plugins_loaded()
+        load_plugins()
         if name not in self._flows:
             available = list(self._flows.keys())
             raise ValueError(f"Flow '{name}' not registered. Available: {available}")
@@ -169,7 +154,7 @@ class FlowRegistry:
     
     def get_flow_class(self, name: str) -> Type['Flow']:
         """Get the registered Flow class itself (without constructing it)."""
-        _ensure_plugins_loaded()
+        load_plugins()
         if name not in self._flows:
             available = list(self._flows.keys())
             raise ValueError(f"Flow '{name}' not registered. Available: {available}")
@@ -177,7 +162,7 @@ class FlowRegistry:
     
     def list_flows(self, category: Optional[str] = None) -> Dict[str, FlowInfo]:
         """List all registered flows, optionally filtered by category."""
-        _ensure_plugins_loaded()
+        load_plugins()
         if category is None:
             return dict(self._flows)
         else:
@@ -192,7 +177,7 @@ class FlowRegistry:
                    output_type: Optional[Type] = None,
                    tags: Optional[list] = None) -> Dict[str, FlowInfo]:
         """Find flows by type signature or tags."""
-        _ensure_plugins_loaded()
+        load_plugins()
         results = {}
         
         for name, flow_info in self._flows.items():
