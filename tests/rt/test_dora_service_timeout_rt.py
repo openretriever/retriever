@@ -246,7 +246,7 @@ def test_a_call_times_out_also_if_the_node_never_waits(monkeypatch, work):
 
 
 @pytest.mark.parametrize("limit", [0.0, 0.05])
-def test_a_busy_node_takes_an_answer_that_was_sent_shortly_after_the_timeout(monkeypatch, limit):
+def test_a_node_that_always_has_an_input_takes_an_answer_from_shortly_after_the_timeout(monkeypatch, limit):
     class Late(Node):
         due = None
 
