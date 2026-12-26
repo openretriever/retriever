@@ -16,6 +16,14 @@ under "Changed" or "Breaking changes".
   `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
   `__dir__`.
 
+### Fixed
+
+- `step(dt=...)` no longer drifts. It added `dt` to the Unix time at each step and
+  lost a little each time, for example 0.26 s in one hour at 1 kHz.
+- `run_logical()` and `step(honor_rates=True)` run each Rate, Tick and Hybrid flow
+  once at each of its ticks for any start time. With a start near a Unix time, they
+  skipped ticks and `run_logical()` added steps that ran no flow.
+
 ### Deprecated
 
 - Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
