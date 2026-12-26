@@ -28,6 +28,16 @@ under "Changed" or "Breaking changes".
 
 ### Fixed
 
+- `RowRecorder.close()` and `Storage.save()` store a scalar column whose numeric
+  type changes between rows (`0`, then `0.5`) with one exact common dtype. A
+  `bool` mixed with numbers is stored as a number.
+- `RowRecorder.close()` no longer loses the recording when Arrow or JSON cannot
+  hold a value. It stores the column as JSON text, with `repr` text where JSON
+  has no form, and warns. It also keeps a row with a key that is not a string,
+  or with a column name that another key path already has, under a changed name.
+  `append()` rejects a row that is not a `Mapping`.
+- `RowRecorder.close()` also warns when a column rounds an int because it holds
+  floats too, and when an empty mapping is not stored.
 - On the Dora backend, boolean NumPy arrays and tensors reach their consumer, and so
   do tensors without an axis, such as `torch.tensor(2.5)`. They raised an error on
   receipt, and the input stayed empty.
