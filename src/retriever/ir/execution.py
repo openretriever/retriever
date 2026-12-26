@@ -4,7 +4,7 @@ Execution Graph & Placement - Physical execution plan and partitioning.
 This module defines:
 1. `ExecutionGraph`: The physical graph (partitions + cross-edges) derived from a logical IR.
 2. `PlacementRule`: Rules for grouping nodes into partitions (e.g. Rate, Compatibility).
-3. `partition_chains`: Algorithms to find co-locatable node groups.
+3. `ChainPartitioner`: Algorithm to find co-locatable node groups.
 """
 
 from __future__ import annotations
@@ -262,8 +262,3 @@ class ChainPartitioner(Partitioner):
                 visited.update(chain)
 
         return chains
-
-# Backward compatibility / Helper
-def partition_chains(ir: IR, analysis: IRAnalysis, rule: PlacementRule) -> List[List[str]]:
-    """Legacy helper: Use ChainPartitioner."""
-    return ChainPartitioner().partition(ir, analysis, rule)

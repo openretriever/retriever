@@ -334,17 +334,6 @@ def _float64(name: str, values: np.ndarray, noun: str = "real numbers") -> np.nd
     return out
 
 
-def _real_array(name: str, values: Any, noun: str = "real numbers") -> np.ndarray:
-    """``values`` as a numeric array (dtype kind ``i``, ``u`` or ``f``), checked before any cast.
-
-    See :func:`_real_values`. Exact values that no numeric dtype holds
-    (integers beyond 64 bits, fractions) become float64; a finite value
-    beyond the float range raises ``ValueError``.
-    """
-    values = _real_values(name, values, noun)
-    return _float64(name, values, noun) if values.dtype.kind == "O" else values
-
-
 def _has_nan(values: np.ndarray) -> bool:
     """A NaN among the values of an array from :func:`_real_values`."""
     if values.dtype.kind == "f":

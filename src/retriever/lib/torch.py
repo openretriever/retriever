@@ -2,16 +2,14 @@
 import logging
 import pickle
 import codecs
-from typing import Any, Type, Optional, Union, Dict
+from typing import Any, Type, Optional, Union
 
 try:
     import torch
     import torch.nn as nn
-    import torch.optim as optim
 except ImportError:
     torch = None
     nn = None
-    optim = None
 
 from retriever.flow import Flow, io
 
@@ -84,47 +82,3 @@ def from_torch(module: Union["nn.Module", Any]) -> Flow[TorchIO, TorchIO]:
         raise ImportError("PyTorch not installed. Cannot use from_torch.")
         
     return TorchModuleFlow(module=module)
-
-
-# ============================================================================
-# PART 2: SPLIT LEARNING HELPERS
-# ============================================================================
-
-class SplitOptimizer:
-    """Helper for the SOURCE node in split learning."""
-    def __init__(self, optimizer: "optim.Optimizer", verbose: bool = False):
-        if torch is None: raise ImportError("torch is required")
-        self.optimizer = optimizer
-        self.saved_tensors: Dict[int, Any] = {}
-        self.verbose = verbose
-
-    def forward_pass(self, batch_index: int, output_tensor: "torch.Tensor") -> "torch.Tensor":
-        self.saved_tensors[batch_index] = output_tensor
-        return output_tensor.detach()
-
-    def backward_pass(self, batch_index: int, grad_tensor: "torch.Tensor") -> bool:
-        if batch_index not in self.saved_tensors:
-            if self.verbose:
-                logger.warning(f"Batch {batch_index} not found. Ignoring gradient.")
-            return False
-        saved_output = self.saved_tensors.pop(batch_index)
-        if grad_tensor.device != saved_output.device:
-            grad_tensor = grad_tensor.to(saved_output.device)
-        self.optimizer.zero_grad()
-        saved_output.backward(grad_tensor)
-        self.optimizer.step()
-        return True
-
-class RemoteAutograd:
-    """Helper for the COMPUTE node in split learning."""
-    @staticmethod
-    def attach(tensor: "torch.Tensor") -> "torch.Tensor":
-        tensor.requires_grad_(True)
-        return tensor
-
-    @staticmethod
-    def backward_and_return_grad(loss: "torch.Tensor", input_tensor: "torch.Tensor") -> "torch.Tensor":
-        loss.backward()
-        if input_tensor.grad is None:
-            raise RuntimeError("No gradient computed for input tensor.")
-        return input_tensor.grad

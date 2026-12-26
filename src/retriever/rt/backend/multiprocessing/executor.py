@@ -284,6 +284,7 @@ class MPExecutor(MP_CTX.Process, Executor):
             logger.info(f"[{self.node_id}] Flow initialized")
 
             # Reset scheduler
+            self.scheduler.should_stop = self._stop_flag.is_set
             self.scheduler.reset()
 
             # Main execution loop
