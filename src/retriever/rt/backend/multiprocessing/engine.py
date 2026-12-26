@@ -4,6 +4,7 @@ MPEngine - Multiprocessing-based execution engine.
 Orchestrates pipeline execution using Python's multiprocessing module.
 """
 
+import threading
 import time
 from typing import Dict, List, Any, Optional
 
@@ -51,13 +52,17 @@ class MPEngine(ExecutionEngine):
         self.executors: List[MPExecutor] = []
         self.channels: Dict[str, MPChannel] = {}
         self._running = False
+        self._start_failed = False
 
     def build(self):
         """
         Build runtime from IR.
 
-        Creates MPChannel for each edge and MPExecutor for each node.
+        Creates MPChannel for each edge and MPExecutor for each node. A running engine
+        keeps the ones it has, for example in a with block after run(blocking=False).
         """
+        if self._running:
+            return
         logger.info(f"Building multiprocessing runtime for '{self.ir.metadata.name}'")
 
         # Step 1: Create channels for each edge
@@ -167,15 +172,26 @@ class MPEngine(ExecutionEngine):
 
     def start(self):
         """Start all executors."""
+        if self._start_failed:
+            self.stop()  # The cleanup after the last start was interrupted.
         if self._running:
             logger.warning("Engine already running")
             return
 
         logger.info("Starting all executors")
-
-        for executor in self.executors:
-            executor.start()
-            logger.info(f"Started executor: {executor.name} (PID: {executor.pid})")
+        try:
+            for executor in self.executors:
+                executor.start()
+                logger.info(f"Started executor: {executor.name} (PID: {executor.pid})")
+        except BaseException:
+            # The caller gets no engine back, so nobody else can stop the workers.
+            logger.error("Start failed, stopping what already runs")
+            self._running = self._start_failed = True  # An interrupted cleanup can be finished.
+            try:
+                self.stop()
+            except Exception:
+                logger.exception("Cleanup after the failed start failed too")
+            raise
 
         self._running = True
 
@@ -185,9 +201,44 @@ class MPEngine(ExecutionEngine):
             return
 
         logger.info("Stopping all executors")
-        stop_executors(self.executors)
-        self._running = False
+        done = threading.Event()
+        # One daemon for each queue, because a read never ends if a worker died in the middle
+        # of a write.
+        readers = [
+            threading.Thread(target=self._discard_unread, args=(channel.queue, done), daemon=True)
+            for channel in self.channels.values()
+        ]
+
+        def discard_unread():
+            try:
+                for reader in readers:
+                    reader.start()
+            except RuntimeError as e:  # The system gives no more threads.
+                logger.warning(f"A worker with unread output can take long to stop: {e}")
+
+        try:
+            stop_executors(self.executors, after_signal=discard_unread)
+        finally:
+            done.set()
+        self._running = self._start_failed = False
         logger.info("All executors stopped")
+
+    @staticmethod
+    def _discard_unread(queue: Any, done: threading.Event) -> None:
+        """Read what the stopped consumers left: a worker cannot exit with a full pipe.
+
+        This is get_nowait() without unpickling, which could run user code in this process.
+        The queue has no public call for that, so this uses its private members.
+        """
+        while not done.wait(0.01):
+            while not done.is_set() and queue._rlock.acquire(False):
+                try:
+                    if not queue._poll():
+                        break
+                    queue._recv_bytes()
+                    queue._sem.release()
+                finally:
+                    queue._rlock.release()
 
     def wait(self, timeout: Optional[float] = None) -> None:
         """
