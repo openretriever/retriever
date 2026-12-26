@@ -427,6 +427,8 @@ def select_value(control: Any, a: Any, b: Any) -> Any:
 
     np = np_module()
     a, b = norm(a), norm(b)
+    if a is None and b is None:
+        return None
     # A wholly missing branch contributes a mask without changing the other dtype.
     ad = np.ma.getdata(a if a is not None else b)
     bd = np.ma.getdata(b if b is not None else a)
