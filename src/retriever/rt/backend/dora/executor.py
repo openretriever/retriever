@@ -123,6 +123,8 @@ class DoraExecutor(multiprocessing.Process, Executor):
         # Generator state for async service calls
         self._gen: Optional[Generator] = None
         self._srv_uuid: Optional[str] = None
+        self._catch_up = False
+        self._held_by_pause = False
         self._srv_deadline: float = 0
 
     @property
@@ -138,8 +140,20 @@ class DoraExecutor(multiprocessing.Process, Executor):
         if not CONTROL_AVAILABLE:
             return True
         return poll_control_command(
-            self.node_id, self._control_channel, self._handle_control_command
+            self.node_id, self._control_channel, self._answer_control_command
         )
+
+    def _answer_control_command(self, message) -> ControlResponse:
+        """Handle a control command and report an error in the answer."""
+        try:
+            return self._handle_control_command(message)
+        except Exception as e:
+            return ControlResponse(
+                request_id=message.request_id,
+                node_id=self.node_id,
+                success=False,
+                error=str(e),
+            )
 
     def _handle_control_command(self, message) -> ControlResponse:
         """Handle a specific control command."""
@@ -170,7 +184,8 @@ class DoraExecutor(multiprocessing.Process, Executor):
                 if was_running:
                     self.flow.pause()
 
-                # Clear adapters before resetting flow state
+                # Clear inputs and adapters before resetting flow state
+                self._clear_inputs()
                 self._reset_adapters()
 
                 self.flow.reset()
@@ -178,12 +193,20 @@ class DoraExecutor(multiprocessing.Process, Executor):
                 if was_running:
                     self.flow.resume()
             else:
-                # Non-controllable flow: still reset adapters, then reset
+                # Non-controllable flow: still clear inputs/adapters, then reset
+                self._clear_inputs()
                 self._reset_adapters()
 
                 if hasattr(self.flow, 'reset'):
                     self.flow.reset()
 
+            return ControlResponse(
+                request_id=message.request_id,
+                node_id=self.node_id,
+                success=True,
+            )
+
+        elif message.command == ControlCommand.STOP:
             return ControlResponse(
                 request_id=message.request_id,
                 node_id=self.node_id,
@@ -215,11 +238,34 @@ class DoraExecutor(multiprocessing.Process, Executor):
                 error=f"Unknown command: {message.command}",
             )
 
-    def _should_execute_step(self) -> bool:
-        """Check if step should proceed (respecting pause state)."""
-        if self._is_controllable:
-            return self.flow.control_pre_step()
-        return True
+    @property
+    def _controlled(self) -> Optional[Any]:
+        """The flow if it is Controllable, else None."""
+        return self.flow if self._is_controllable else None
+
+    def _is_paused(self) -> bool:
+        """Check the pause state without the wait of control_pre_step()."""
+        # A flow can also pause itself in reset(), before its state is RUNNING.
+        flow = self._controlled
+        return flow is not None and (
+            flow.control_state != FlowState.RUNNING or not flow._pause_event.is_set()
+        )
+
+    def _finish_step(self) -> None:
+        """Count a step once its service calls have ended too."""
+        if self._controlled is not None and self._gen is None:
+            self._controlled.control_post_step()
+
+    def _clear_inputs(self) -> None:
+        """Drop input records, a waiting tick and a pending call from before a reset."""
+        if self._gen is not None:
+            gen, self._gen, self._srv_uuid = self._gen, None, None
+            gen.close()
+        if self.scheduler is not None:
+            self.scheduler.reset()
+        for subscriber in self.inputs.values():
+            subscriber.clear()
+            subscriber.new_arrival()
 
     def _reset_adapters(self) -> None:
         """Reset all adapters to clear their internal state."""
@@ -270,6 +316,8 @@ class DoraExecutor(multiprocessing.Process, Executor):
         try:
             # Instantiate flow in runtime context and run lazy/init lifecycle.
             self._ensure_runtime_flow_initialized()
+            if self._controlled is not None:
+                self._controlled.control_init()
             logger.info(f"[{self.node_id}] Flow initialized")
 
             # Create dora node
@@ -311,6 +359,13 @@ class DoraExecutor(multiprocessing.Process, Executor):
                 if not self._handle_control_messages():
                     logger.info(f"[{self.node_id}] Stopping due to control command")
                     break
+                if self._held_by_pause and not self._is_paused():
+                    # Inputs that arrived during the pause can start steps now.
+                    self._held_by_pause, self._catch_up = False, True
+                if self._catch_up:
+                    # One step for each pass, so that a stop or a pause is seen in time.
+                    self._catch_up = self._start_if_due()
+                    continue
 
                 event = self._next_event()
 
@@ -347,10 +402,14 @@ class DoraExecutor(multiprocessing.Process, Executor):
                 node_id=self.node_id,
                 payload={"state": "failed", "error": str(e)},
             )
+            if self._controlled is not None:
+                self._controlled.control_error(e)
 
         finally:
             if self._gen:
                 self._gen.close()
+            if self._controlled is not None:
+                self._controlled.control_finalize()
             if self.flow is not None:
                 self.flow.finalize()
             logger.info(f"[{self.node_id}] DoraExecutor terminated")
@@ -411,6 +470,8 @@ class DoraExecutor(multiprocessing.Process, Executor):
 
         # Route tick events to scheduler
         if input_name == 'tick':
+            if self._is_paused():
+                return
             self.scheduler.push_tick_event(event)
             target_port = None
 
@@ -442,11 +503,22 @@ class DoraExecutor(multiprocessing.Process, Executor):
             logger.warning(f"[{self.node_id}] Unknown input port: {input_name}")
             return
 
-        # Check if should execute
-        if self._gen is None: # Skip when waiting for service response
-            result = self.scheduler.next(self.inputs)
-            if result.should_execute:
-                self._start_flow(result.fields_to_sample, now=result.now)
+        self._start_if_due()
+
+    def _start_if_due(self) -> bool:
+        """Run the flow if its clock asks for it and it is not paused. Tell if it ran."""
+        if self._gen is not None:  # Skip when waiting for service response
+            return False
+        if self._is_paused():
+            self._held_by_pause = True
+            return False
+        result = self.scheduler.next(self.inputs)
+        if result.should_execute:
+            if self._controlled is not None:
+                self._controlled.control_pre_step()
+            self._start_flow(result.fields_to_sample, now=result.now)
+            self._finish_step()
+        return result.should_execute
 
     def _start_flow(self, fields_to_sample: Optional[List[str]], *, now: Optional[float]) -> None:
         """Start flow execution, handle generator or direct return."""
@@ -534,6 +606,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
         else:
             response = deserialize_arrow(event.get("value"), meta)
             self._drive_generator(response)
+        self._finish_step()
 
     def _handle_service_request(self, event: Dict[str, Any]) -> None:
         """Dispatch service request to handler method."""
@@ -567,6 +640,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
         """Check if pending service call has timed out."""
         if self._srv_uuid and time.time() > self._srv_deadline:
             self._throw_to_generator(FlowError(ErrCode.FLOW_SERVICE_TIMEOUT, "Service timeout"))
+            self._finish_step()
 
     def _send_output(self, port: str, arrow: Any, metadata: Dict[str, Any]) -> None:
         """Send output via dora node."""

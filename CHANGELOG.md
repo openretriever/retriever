@@ -16,6 +16,21 @@ under "Changed" or "Breaking changes".
   `rt`, `sim`, `storage`, `config`, `recording`) via `__getattr__` and
   `__dir__`.
 
+### Fixed
+
+- `pause()` on the Dora backend stops the steps of a `Controllable` flow until `resume()`.
+  It answered with success before, but the flow kept running. `reset()` also drops the
+  inputs that the flow has received and a service call that still waits for its answer.
+  `stop()` no longer answers with an error.
+- Ticks during a pause on the Dora backend are dropped. Inputs that arrive during a pause do
+  not each get a step: at `resume()` the flow samples them once, as its adapter does. With
+  `Latest`, a `Trigger` flow that gets 7, a pause, 8, 9, `resume()` and 10 runs with 7, 9 and 10.
+- An error in the `reset()` of a flow after a reset command on the Dora backend is now an
+  answer with `success=False`, and the node keeps running. A `Controllable` flow stays paused
+  until `resume()`. Before, the error ended the node without an answer.
+- `get_state()` on the Dora backend now reports the real state. A flow that runs is
+  `running`. Before, it was `uninitialized` until the first `pause()`.
+
 ### Deprecated
 
 - Top-level `retriever` imports for default-pipeline/REPL helpers (`connect`,
