@@ -659,6 +659,7 @@ class DoraExecutor(multiprocessing.Process, Executor):
 
         The answer can already wait behind other events, for example after a long service
         handler. So the node first reads what waits, but not longer than LATE_ANSWER_WAIT_S.
+        It does not know when an answer arrived, so one sent in that time counts too.
         """
         now = time.time()
         if not idle and now - self._work_since > LONG_WORK_S:

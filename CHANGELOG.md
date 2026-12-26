@@ -34,16 +34,17 @@ under "Changed" or "Breaking changes".
   arrive. A flow that catches a service error can make another call. An input that
   arrives during a call starts its step when the call ends, so a `Trigger` or `Hybrid` flow
   with service calls can run more often than before.
-- A service call on the Dora backend now ends at its timeout. Before, a node without other
-  inputs could wait up to 1 s longer and still take the answer. Use a longer timeout if your
-  service needs that time. `timeout=0` takes only an answer that is already there. The time to
-  send the request does not count. Sending the first request after a start is slow, so the first
-  call can take about 0.5 s although its timeout is shorter. A very short timeout can sometimes
-  end this call. The default timeout of 5 s is not affected.
-- An answer that arrived while the node was busy still counts. So if the node was busy until
-  the timeout, for example in its own service handler, the error comes about 0.1 s later. On a node
-  that always has a next input, it can come 1 s later. Requests to the node's own service
-  handlers wait during that time.
+- A service call on the Dora backend now ends at its timeout or a short time later: about
+  0.1 s if the node was busy until then, for example in its own service handler, and about 1 s
+  if it always has a next input. An answer that the node reads in that time is still taken,
+  also if it was sent after the timeout. Requests to the node's own service handlers wait
+  during that time. `timeout=0` follows the same rule: a node without other work ends the
+  call at once. Before, a node without other inputs could wait up to 1 s longer and still
+  take the answer. Use a longer timeout if your service needs that time.
+- The time to send a service request on the Dora backend does not count. Sending the first
+  request after a start is slow, so the first call can take about 0.5 s although its timeout is
+  shorter. A very short timeout can sometimes end this call. The default timeout of 5 s is
+  not affected.
 
 ### Deprecated
 

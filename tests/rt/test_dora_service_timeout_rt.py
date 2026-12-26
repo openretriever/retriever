@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Service calls on the Dora executor, with a scripted node in place of dora.Node."""
 
+import math
 import time
 
 import pytest
@@ -242,6 +243,29 @@ def test_a_call_times_out_also_if_the_node_never_waits(monkeypatch, work):
     client = Client()
     run(monkeypatch, client, "ticks", {}, seconds=LIMIT + 1.5, node=Busy)
     assert client.seen == ["FlowError"]
+
+
+@pytest.mark.parametrize("limit", [0.0, 0.05])
+def test_a_busy_node_takes_an_answer_that_was_sent_shortly_after_the_timeout(monkeypatch, limit):
+    class Late(Node):
+        due = None
+
+        def send_output(self, port, value, metadata=None):
+            if port == "_request_out" and self.due is None:
+                self.due, self.uuid = time.time() + limit + 0.1, metadata["_srv_uuid"]
+
+        def next(self, timeout=None):
+            self.tick = 0.0  # The next event is always there.
+            if self.due is not None and time.time() > self.due:
+                self.due = math.inf
+                return self.event("_response_in/x", Value(value=8), _srv_uuid=self.uuid)
+            time.sleep(0.001)
+            return super().next(timeout)
+
+    monkeypatch.setitem(globals(), "LIMIT", limit)
+    client = Client()
+    run(monkeypatch, client, "ticks", {}, seconds=0.5, node=Late)
+    assert client.seen == [8]
 
 
 @pytest.mark.parametrize("answers, seen", [({"ask": Value(value=5)}, 5), ({}, "FlowError")])
