@@ -58,8 +58,11 @@ class MPEngine(ExecutionEngine):
         """
         Build runtime from IR.
 
-        Creates MPChannel for each edge and MPExecutor for each node.
+        Creates MPChannel for each edge and MPExecutor for each node. A running engine
+        keeps the ones it has, for example in a with block after run(blocking=False).
         """
+        if self._running:
+            return
         logger.info(f"Building multiprocessing runtime for '{self.ir.metadata.name}'")
 
         # Step 1: Create channels for each edge

@@ -130,10 +130,11 @@ def test_a_with_block_on_a_running_engine_keeps_its_workers():
     engine = MPEngine(graph(), {})
     engine.build()
     engine.start()
-    first = engine.executors[0]
-    with engine:  # It builds and starts again.
-        assert first.is_alive()
-    assert not engine.is_alive() and first.exitcode == 0
+    workers, channels = list(engine.executors), dict(engine.channels)
+    with engine:  # It calls build() and start() again.
+        assert engine.executors == workers and engine.channels == channels
+        assert all(worker.is_alive() for worker in workers)
+    assert [worker.exitcode for worker in workers] == [0, 0]
 
 
 def test_an_interrupted_multiprocessing_stop_can_be_finished(monkeypatch):
