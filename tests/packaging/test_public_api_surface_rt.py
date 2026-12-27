@@ -66,7 +66,7 @@ def test_unknown_top_level_attribute_raises():
 
 @pytest.mark.parametrize(
     "submodule_name",
-    ["registry", "storage", "sim", "temporal", "rt", "config", "recording"],
+    ["registry", "storage", "sim", "temporal", "verify", "rt", "config", "recording"],
 )
 def test_lazy_submodule_namespaces_resolve_without_warning(submodule_name: str, recwarn):
     resolved = getattr(retriever, submodule_name)

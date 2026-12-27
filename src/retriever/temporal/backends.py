@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bind a resident array type to the same temporal programs."""
+"""Bind a resident array type to the same temporal and stage programs."""
 
 from __future__ import annotations
 

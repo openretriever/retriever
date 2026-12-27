@@ -22,7 +22,7 @@ If you only read one operational page, read `docs/handbook.md`.
 
 ## Structured Entrance
 
-`import retriever` exposes 25 core authoring primitives at the top level (`Flow`, `TemporalFlow`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`, `Prev`, `Hold`, `Window`, `Events`, `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, `event_stream`, `Pipeline`, `PipelineBuilder`, `io`, `compose`, `select`, `RecordConfig`, `VizConfig`) and lazy namespace access to every package layer (`flow`, `rt`, `sim`, `temporal`, `storage`, `recording`, `registry`, `types`, `config`, `hub`), plus optional extras (`demo`, `recording`, `arrow`, `dora`, `vision`, `jax`, `otel`, `web`, `mcp`, `docs`, `dev`, `temporal`).
+`import retriever` exposes 25 core authoring primitives at the top level (`Flow`, `TemporalFlow`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`, `Prev`, `Hold`, `Window`, `Events`, `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, `event_stream`, `Pipeline`, `PipelineBuilder`, `io`, `compose`, `select`, `RecordConfig`, `VizConfig`) and lazy namespace access to every package layer (`flow`, `rt`, `sim`, `temporal`, `verify`, `storage`, `recording`, `registry`, `types`, `config`, `hub`), plus optional extras (`demo`, `recording`, `arrow`, `dora`, `vision`, `jax`, `otel`, `web`, `mcp`, `docs`, `dev`, `temporal`, `verify`, `verify-torch`, `verify-jax`).
 
 ## Main Guides
 
@@ -31,6 +31,8 @@ If you only read one operational page, read `docs/handbook.md`.
 - `docs/guide_streams.md` — `Stream`, `Behavior`, `EventStream`, missing/NaN rules, `step_program`, and `retriever.storage`.
 - `docs/guide_temporal.md` — Flow scheduling clocks, sync policies, and sampling adapters.
 - `docs/guide_rules.md` — `retriever.temporal`: rules over time, live and on recordings, with missing readings.
+- `docs/guide_verify.md` — `retriever.verify`: named checks, `StageAutomaton`, `packs`, and trace adapters.
+- `docs/design_temporal_verify.md` — why a verdict has three values, and why a batch computes with sets.
 - `docs/guide_sim.md` — connecting Retriever to simulators via `retriever.sim.Binding` and `StepProgram`.
 - `docs/guide_runtime.md` — validation, IR, execution graph, and backend execution.
 - `docs/architecture.md` — supported runtime architecture and boundary decisions.

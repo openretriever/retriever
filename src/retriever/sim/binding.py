@@ -968,6 +968,13 @@ class Binding:
     def observer(self, name: str) -> Group:
         return self.group("observer", name)
 
+    def signal(self, path: str) -> Behavior:
+        """Read a recorded series by its full path using this binding's path rules."""
+        kind, name, key = self._split(path)
+        if key:
+            return self.group(kind, name)[key]
+        return self.value(kind, name)
+
     def value(self, kind: str, name: str) -> Behavior:
         """Read the value at a two-component path."""
         self._access(kind, name)

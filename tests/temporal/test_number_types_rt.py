@@ -137,6 +137,7 @@ OPERATORS = {
         "start": lambda x, p, v: rt.until(p, x >= 1, (v, 2.0**60)),
         "stop": lambda x, p, v: rt.until(p, x >= 1, v),
     },
+    "stage_protocol": {},
     "input": {},
     "time": {},
     "constant": {"value": lambda x, p, v: Behavior.constant(v) <= x},
@@ -178,6 +179,7 @@ LIMITS = {
 HOLDS = {"constant", "sampled", "prev"}
 # Not a number.
 OTHER = {"has_lo", "has_hi", "schedule", "source", "times"}
+OTHER |= {"table", "binary", "mixed", "fused"}
 STREAMS = {"self", "expr", "p", "q", "guard", "goal", "reset", "schedule", "times"}
 
 

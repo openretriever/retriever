@@ -42,6 +42,9 @@ dependencies = ["packaging>=23"]
 
 [project.optional-dependencies]
 temporal = ["numpy>=1.24"]
+verify = ["numpy>=1.24"]
+verify-torch = ["numpy>=1.24", "torch>=2.4"]
+verify-jax = ["numpy>=1.24", "jax>=0.10.2"]
 
 # Lightweight deps for local demos/examples in this repo.
 demo = [

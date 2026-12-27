@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""temporal imports flow and types, and flow never imports temporal."""
+"""verify imports temporal, temporal imports flow, and never the other way round."""
 
 import ast
 import re
@@ -13,7 +13,7 @@ import retriever.flow
 FLOW = Path(retriever.flow.__file__).parent
 TEMPORAL = FLOW.parent / "temporal"
 ABOVE_TEMPORAL = re.compile(r"retriever\.(?!(flow|types|temporal)\b)\w+(\.\w+)*")
-ABOVE_FLOW = re.compile(r"retriever\.temporal(\.\w+)*")
+ABOVE_FLOW = re.compile(r"retriever\.(temporal|verify)(\.\w+)*")
 
 
 def imported(source, package="retriever.temporal"):
@@ -58,13 +58,13 @@ def test_a_package_never_imports_a_higher_one(root, modules, refused):
 @pytest.mark.parametrize(
     "source",
     [
-        "import retriever.rt",
-        "import retriever.rt.step as s",
-        "from retriever import rt",
-        "from .. import rt",
-        "from ..rt.step import step_program",
-        "def f():\n    from retriever.rt.step import StepProgram",
-        "import_module('retriever.rt.step')",
+        "import retriever.verify",
+        "import retriever.verify.table as t",
+        "from retriever import verify",
+        "from .. import verify",
+        "from ..verify._protocol import scan",
+        "def f():\n    from retriever.verify.table import StageResult",
+        "import_module('retriever.verify.table')",
     ],
 )
 def test_the_check_sees_every_import_form(source):

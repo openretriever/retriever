@@ -97,6 +97,8 @@ def gate(raw, label):
     """Read samples or times. ``label`` names them in an error."""
     from ._array import array_kind
 
+    if isinstance(raw, Readings):
+        return raw
     if array_kind(raw) == "numpy":
         return _host(raw, label)
     # Only the device knows these numbers, so look at their type.

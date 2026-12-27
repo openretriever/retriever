@@ -6,7 +6,7 @@ title: "Temporal Model: Clocks, Adapters & Sync Policies"
 
 This guide explains the **time + event model** used by the Retriever runtime. It covers **Sync Policies** (how to align data), **Adapters** (sampling strategies), and **Clocks** (execution triggers).
 
-> For rules over time, live and on recordings, see [Rules over Time](guide_rules.md).
+> For rules over time, live and on recordings, see [Rules over Time](guide_rules.md). For named checks on recorded traces, see [Trace Verification](guide_verify.md).
 
 ## Overview
 

@@ -15,6 +15,9 @@ under "Changed" or "Breaking changes".
 - `retriever.temporal.evaluate_batch`: check rules on recorded traces with NumPy, PyTorch
   or JAX. It calculates in 64-bit floats, so JAX needs `jax_enable_x64`. The times are
   timestamps, or an unchanged result of `prepare_clock()`.
+- `retriever.verify`: named checks, ordered stages and trace adapters. A limit of a stage
+  or a pack must be one `int` or `float`. An adapter refuses a PyTorch or JAX array in a
+  step record.
 - Margins on `Behavior`: `margin_above`, `margin_below`, `band_margin`, `window_min`,
   `window_max` and `sustained_for`.
   Except for a window of flags, the result is missing if a reading in it is missing.
@@ -49,6 +52,7 @@ under "Changed" or "Breaking changes".
   `until`, passing any `active` mask raises `ValueError`, because `until` would look past
   the end of that recording. Omit the mask, and check recordings of each length in their
   own call.
+- `Binding.signal` in `retriever.sim`: one recorded series as a `Behavior`.
 - `always` takes `within=` and `eps=` for a trailing window.
 - A live rule counts each nonzero number as true in `&`, `|`, `~`, `latch`, `held_for`,
   `sequence` and `always`. The batch evaluator raises `TypeError` for a number there.
