@@ -1,0 +1,290 @@
+---
+// Interactive SVG StageAutomaton visualizer with slip/retry, force fault, and unknown guard scenarios.
+const uid = `st-aut-${Math.random().toString(36).slice(2, 8)}`;
+---
+<div class="sa-vis" data-visual="stage-automaton" id={uid}>
+  <div class="sa-head">
+    <div>
+      <p class="sa-kicker">Interactive State Graph · Fluent StageAutomaton</p>
+      <h4 class="sa-title">Inspect stage transitions, retry loops, safety shields, and exact blame attribution</h4>
+    </div>
+    <div class="sa-tabs" role="tablist" aria-label="Automaton scenario">
+      <button type="button" class="sa-tab is-active" data-sc="nominal" role="tab" aria-selected="true">Nominal</button>
+      <button type="button" class="sa-tab" data-sc="retry" role="tab" aria-selected="false">Slip + Retry</button>
+      <button type="button" class="sa-tab" data-sc="fault" role="tab" aria-selected="false">Force Fault</button>
+      <button type="button" class="sa-tab" data-sc="dropout" role="tab" aria-selected="false">Sensor Dropout</button>
+    </div>
+  </div>
+
+  <div class="sa-controls">
+    <button type="button" class="sa-btn" data-step="-1">&larr; Prev tick</button>
+    <button type="button" class="sa-btn" data-action="play">&#9654; Step play</button>
+    <button type="button" class="sa-btn" data-step="1">Next tick &rarr;</button>
+    <span class="sa-step-info">Tick <strong data-readout="step-idx">0</strong> &middot; <strong data-readout="step-note">Starting at init</strong></span>
+  </div>
+
+  <div class="sa-svg-wrap">
+    <svg viewBox="0 0 680 215" class="sa-svg" role="img" aria-label="Interactive StageAutomaton state diagram" data-svg="graph"></svg>
+  </div>
+
+  <div class="sa-report">
+    <div class="sa-rep-cell"><span>Stage after this tick</span><strong data-readout="stage">init</strong></div>
+    <div class="sa-rep-cell"><span>Safety Guards</span><strong data-readout="safety">temp_in_range &amp; safe_force</strong></div>
+    <div class="sa-rep-cell"><span>Verdict of the whole episode</span><strong data-readout="verdict">TriBool.TRUE</strong></div>
+    <div class="sa-rep-cell"><span>First violation of the episode</span><strong data-readout="blame">None</strong></div>
+  </div>
+</div>
+
+<script>
+  import pictures from '../../data/rule-pictures.json';
+
+  (() => {
+    const SCENARIOS = pictures.stages;
+    const VERDICTS = new Map([
+      [true, ['TriBool.TRUE (Pass)', 'ok']],
+      [false, ['TriBool.FALSE (Fail)', 'bad']],
+      [null, ['TriBool.UNKNOWN (None)', 'unk']],
+    ]);
+
+    const NODES = {
+      init: { x: 85, y: 80, label: 'init', sub: 'start' },
+      heated: { x: 245, y: 80, label: 'heated', sub: 'watch warm' },
+      transferred: { x: 420, y: 80, label: 'transferred', sub: 'safety <= 15 N' },
+      docked: { x: 595, y: 80, label: 'docked', sub: 'accept=True' },
+      retry: { x: 420, y: 175, label: 'retry', sub: 'slip recovery' },
+    };
+
+    const roots = document.querySelectorAll('[data-visual="stage-automaton"]');
+    roots.forEach((root) => {
+      if (root.dataset.bound === '1') return;
+      root.dataset.bound = '1';
+
+      let scKey = 'nominal';
+      let stepIdx = 0;
+      let timer = null;
+
+      const tabs = root.querySelectorAll('[data-sc]');
+      const svg = root.querySelector('[data-svg="graph"]');
+      const playBtn = root.querySelector('[data-action="play"]');
+      const stepBtns = root.querySelectorAll('[data-step]');
+      const outIdx = root.querySelector('[data-readout="step-idx"]');
+      const outNote = root.querySelector('[data-readout="step-note"]');
+      const outStage = root.querySelector('[data-readout="stage"]');
+      const outSafety = root.querySelector('[data-readout="safety"]');
+      const outVerdict = root.querySelector('[data-readout="verdict"]');
+      const outBlame = root.querySelector('[data-readout="blame"]');
+
+      const renderGraph = (step, vkind) => {
+        const arrowId = `${root.id}-arr`;
+        const edges = [
+          { id: 'init->heated', d: 'M 140 80 L 185 80', lx: 162, ly: 66, lbl: 'warm' },
+          { id: 'heated->transferred', d: 'M 300 80 L 352 80', lx: 326, ly: 66, lbl: 'overlap' },
+          { id: 'transferred->docked', d: 'M 488 80 L 538 80', lx: 513, ly: 66, lbl: 'latched' },
+          { id: 'transferred->retry', d: 'M 400 106 C 378 135, 378 150, 398 154', lx: 342, ly: 135, lbl: 'slip' },
+          { id: 'retry->transferred', d: 'M 442 154 C 462 145, 462 125, 442 106', lx: 492, ly: 135, lbl: 'regrasp' },
+        ];
+        let out = `
+          <defs>
+            <marker id="${arrowId}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
+            </marker>
+          </defs>
+          <rect x="215" y="14" width="275" height="24" rx="12" class="sa-shield ${step.edge === 'fault' ? 'is-bad' : ''}" />
+          <text x="352" y="30" text-anchor="middle" class="sa-shield-txt">Global safety: temp in [18, 65] C &middot; force &le; 15 N</text>
+        `;
+        edges.forEach((e) => {
+          const active = step.edge === e.id;
+          const unk = step.edge === 'unk' && e.id === 'heated->transferred';
+          out += `<path d="${e.d}" fill="none" marker-end="url(#${arrowId})" class="sa-edge ${active ? 'is-active' : ''} ${unk ? 'is-unk' : ''}" />`;
+          out += `<text x="${e.lx}" y="${e.ly}" text-anchor="middle" class="sa-elbl ${active ? 'is-active' : ''}">${e.lbl}</text>`;
+        });
+
+        Object.entries(NODES).forEach(([k, n]) => {
+          const isCur = step.stage === k;
+          const isFault = isCur && step.edge === 'fault';
+          const isUnk = isCur && step.edge === 'unk';
+          const isAcc = k === 'docked' && isCur;
+          const cls = `sa-node ${isCur ? 'is-cur' : ''} ${isFault ? 'is-fault' : ''} ${isUnk ? 'is-unk' : ''} ${isAcc ? 'is-acc' : ''}`;
+          out += `
+            <g class="${cls}" transform="translate(${n.x},${n.y})">
+              <rect x="-56" y="-24" width="112" height="48" rx="12" />
+              <text y="-3" text-anchor="middle" class="sa-nlbl">${n.label}</text>
+              <text y="13" text-anchor="middle" class="sa-nsub">${n.sub}</text>
+            </g>
+          `;
+        });
+        svg.innerHTML = out;
+      };
+
+      const render = () => {
+        const sc = SCENARIOS[scKey];
+        if (stepIdx >= sc.steps.length) stepIdx = 0;
+        if (stepIdx < 0) stepIdx = sc.steps.length - 1;
+        const step = sc.steps[stepIdx];
+        outIdx.textContent = `${step.tick}`;
+        outNote.textContent = step.note;
+        outStage.textContent = step.label ?? step.stage;
+        outSafety.textContent = step.guard;
+        const [verdict, kind] = VERDICTS.get(sc.verdict);
+        outVerdict.textContent = verdict;
+        outVerdict.className = `sa-v-${kind}`;
+        const bad = sc.violation;
+        outBlame.textContent = bad ? `tick=${bad.tick}, rule="${bad.rule}", stage="${bad.stage}"` : sc.no_violation;
+        renderGraph(step, kind);
+      };
+
+      tabs.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          scKey = btn.dataset.sc;
+          stepIdx = 0;
+          tabs.forEach((b) => {
+            const act = b === btn;
+            b.classList.toggle('is-active', act);
+            b.setAttribute('aria-selected', String(act));
+          });
+          render();
+        });
+      });
+
+      stepBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          stepIdx += Number(btn.dataset.step);
+          render();
+        });
+      });
+
+      playBtn.addEventListener('click', () => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+          playBtn.textContent = '▶ Step play';
+          return;
+        }
+        playBtn.textContent = '❚❚ Pause';
+        timer = setInterval(() => {
+          stepIdx += 1;
+          render();
+        }, 900);
+      });
+
+      render();
+    });
+  })();
+</script>
+
+<style>
+  .sa-vis {
+    margin: 1.5rem 0;
+    padding: 1.15rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 16px;
+    background: var(--sl-color-bg-nav);
+  }
+  .sa-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+  .sa-kicker {
+    margin: 0 0 0.2rem;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--sl-color-text-accent);
+  }
+  .sa-title { margin: 0; font-size: 1rem; color: var(--sl-color-white); }
+  .sa-tabs, .sa-controls { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+  .sa-controls { margin-bottom: 0.85rem; }
+  .sa-tab, .sa-btn {
+    min-height: 2.75rem;
+    padding: 0.45rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    color: var(--sl-color-gray-2);
+    font-size: 0.83rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .sa-tab.is-active {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent-low);
+    color: var(--sl-color-accent-high);
+  }
+  .sa-step-info { font-size: 0.84rem; color: var(--sl-color-gray-2); }
+  .sa-svg-wrap {
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 12px;
+    background: var(--sl-color-bg);
+    padding: 0.4rem;
+    overflow-x: auto;
+  }
+  .sa-svg { width: 100%; min-width: 520px; height: auto; display: block; color: var(--sl-color-gray-3); }
+  .sa-svg :global(.sa-shield) {
+    fill: color-mix(in srgb, #10b981 14%, var(--sl-color-bg));
+    stroke: #10b981;
+    stroke-width: 1.2;
+  }
+  .sa-svg :global(.sa-shield.is-bad) {
+    fill: color-mix(in srgb, #e11d48 18%, var(--sl-color-bg));
+    stroke: #e11d48;
+  }
+  .sa-svg :global(.sa-shield-txt) { font-size: 10.5px; font-weight: 700; fill: var(--sl-color-white); }
+  .sa-svg :global(.sa-edge) { stroke: var(--sl-color-gray-4); stroke-width: 2; color: var(--sl-color-gray-4); }
+  .sa-svg :global(.sa-edge.is-active) { stroke: var(--sl-color-accent); stroke-width: 3; color: var(--sl-color-accent); }
+  .sa-svg :global(.sa-edge.is-unk) { stroke: #d97706; stroke-dasharray: 5 4; stroke-width: 2.5; color: #d97706; }
+  .sa-svg :global(.sa-elbl) { font-size: 10.5px; fill: var(--sl-color-gray-3); font-family: var(--sl-font-mono); }
+  .sa-svg :global(.sa-elbl.is-active) { fill: var(--sl-color-text-accent); font-weight: 700; }
+  .sa-svg :global(.sa-node rect) {
+    fill: var(--sl-color-bg-nav);
+    stroke: var(--sl-color-gray-4);
+    stroke-width: 1.6;
+  }
+  .sa-svg :global(.sa-node.is-cur rect) {
+    stroke: var(--sl-color-accent);
+    stroke-width: 2.8;
+    fill: color-mix(in srgb, var(--sl-color-accent-low) 45%, var(--sl-color-bg));
+  }
+  .sa-svg :global(.sa-node.is-acc rect) {
+    stroke: #10b981;
+    fill: color-mix(in srgb, #10b981 18%, var(--sl-color-bg));
+  }
+  .sa-svg :global(.sa-node.is-fault rect) {
+    stroke: #e11d48;
+    fill: color-mix(in srgb, #e11d48 20%, var(--sl-color-bg));
+  }
+  .sa-svg :global(.sa-node.is-unk rect) {
+    stroke: #d97706;
+    stroke-dasharray: 5 4;
+    fill: color-mix(in srgb, #f59e0b 16%, var(--sl-color-bg));
+  }
+  .sa-svg :global(.sa-nlbl) { font-size: 12.5px; font-weight: 700; fill: var(--sl-color-white); }
+  .sa-svg :global(.sa-nsub) { font-size: 10px; fill: var(--sl-color-gray-3); font-family: var(--sl-font-mono); }
+  .sa-report {
+    margin-top: 0.85rem;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 0.6rem;
+  }
+  .sa-rep-cell {
+    padding: 0.6rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    font-size: 0.84rem;
+  }
+  .sa-rep-cell span { font-size: 0.74rem; color: var(--sl-color-gray-3); }
+  .sa-vis :global(.sa-v-ok) { color: #059669; }
+  :root[data-theme='dark'] .sa-vis :global(.sa-v-ok) { color: #34d399; }
+  .sa-vis :global(.sa-v-bad) { color: #e11d48; }
+  :root[data-theme='dark'] .sa-vis :global(.sa-v-bad) { color: #fb7185; }
+  .sa-vis :global(.sa-v-unk) { color: #d97706; }
+  :root[data-theme='dark'] .sa-vis :global(.sa-v-unk) { color: #fbbf24; }
+</style>

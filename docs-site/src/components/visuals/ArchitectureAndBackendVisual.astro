@@ -1,0 +1,228 @@
+---
+// Clean responsive architecture flow & optional backend tradeoff explorer.
+const uid = `arch-bk-${Math.random().toString(36).slice(2, 8)}`;
+---
+<div class="ab-vis" data-visual="arch-backend" id={uid}>
+  <div class="ab-head">
+    <div>
+      <p class="ab-kicker">Architecture &amp; Backends · One Spec, Multiple Runtimes</p>
+      <h4 class="ab-title">Select an execution target to highlight dataflow, dependencies, and workload fit</h4>
+    </div>
+    <div class="ab-tabs" role="tablist" aria-label="Execution backend">
+      <button type="button" class="ab-tab is-active" data-bk="numpy" role="tab" aria-selected="true">NumPy (CPU Ref)</button>
+      <button type="button" class="ab-tab" data-bk="torch" role="tab" aria-selected="false">PyTorch (CPU / CUDA)</button>
+      <button type="button" class="ab-tab" data-bk="jax" role="tab" aria-selected="false">JAX (XLA JIT)</button>
+    </div>
+  </div>
+
+  <div class="ab-svg-wrap">
+    <svg viewBox="0 0 720 185" class="ab-svg" role="img" aria-label="Retriever temporal and verification architecture diagram" data-svg="arch"></svg>
+  </div>
+
+  <div class="ab-detail" data-readout="detail"></div>
+</div>
+
+<script>
+  (() => {
+    const BACKENDS = {
+      numpy: {
+        extra: 'pip install "retriever-core[verify]"',
+        deps: 'Python >= 3.11 + packaging>=23 + numpy>=1.24 (optional)',
+        fit: 'Authoritative float64 host reference, development tests, small/medium batches, CI verification without ML frameworks.',
+        transfer: 'Zero device transfer; emits full CheckReport attribution directly.',
+      },
+      torch: {
+        extra: 'pip install "retriever-core[verify-torch]"',
+        deps: 'Adds PyTorch CPU/CUDA + CompiledSpecTable stage scanning (fused kernel path on CUDA).',
+        fit: 'Heterogeneous multi-task StageAutomaton batches where many episodes run different task machines in parallel.',
+        transfer: 'Validated host arrays stage once; evaluate_counts() returns only pass/fail/unknown totals.',
+      },
+      jax: {
+        extra: 'pip install "retriever-core[verify-jax]"',
+        deps: 'Adds JAX >= 0.10.2 (XLA associative prefix scans, jax.vmap, CompiledSpecTable scanning).',
+        fit: 'Long traces with heavy temporal windows (window_min/max, sustained_for, since, until) compiled under @jax.jit.',
+        transfer: 'Zero implicit host transfers inside @jax.jit; JAX needs jax_enable_x64. Prepare the clock on the host.',
+      },
+    };
+
+    const roots = document.querySelectorAll('[data-visual="arch-backend"]');
+    roots.forEach((root) => {
+      if (root.dataset.bound === '1') return;
+      root.dataset.bound = '1';
+
+      let bk = 'numpy';
+      const tabs = root.querySelectorAll('[data-bk]');
+      const svg = root.querySelector('[data-svg="arch"]');
+      const detailEl = root.querySelector('[data-readout="detail"]');
+
+      const renderSvg = () => {
+        svg.innerHTML = `
+          <defs>
+            <marker id="${root.id}-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
+            </marker>
+          </defs>
+          <g class="ab-box" transform="translate(15,48)">
+            <rect width="140" height="84" rx="12" />
+            <text x="70" y="27" text-anchor="middle" class="ab-bt">Inputs &amp; Adapters</text>
+            <text x="70" y="45" text-anchor="middle" class="ab-bs">Binding / SimSample</text>
+            <text x="70" y="61" text-anchor="middle" class="ab-bs">JSONL / NPZ / Steps</text>
+            <text x="70" y="75" text-anchor="middle" class="ab-ba">adapters.TraceBatch</text>
+          </g>
+          <path d="M 155 90 L 188 90" fill="none" marker-end="url(#${root.id}-arr)" class="ab-arrow is-on" />
+          <g class="ab-box ab-core" transform="translate(192,38)">
+            <rect width="175" height="104" rx="12" />
+            <text x="87" y="26" text-anchor="middle" class="ab-bt">Shared Expression AST</text>
+            <text x="87" y="45" text-anchor="middle" class="ab-bs">TriBool (is_true, is_false)</text>
+            <text x="87" y="62" text-anchor="middle" class="ab-bs">retriever.temporal ops</text>
+            <text x="87" y="79" text-anchor="middle" class="ab-bs">Checks / CheckPack</text>
+            <text x="87" y="94" text-anchor="middle" class="ab-ba">StageAutomaton</text>
+          </g>
+          <path d="M 367 70 L 408 38" fill="none" marker-end="url(#${root.id}-arr)" class="ab-arrow ${bk === 'numpy' ? 'is-on' : ''}" />
+          <path d="M 367 90 L 408 90" fill="none" marker-end="url(#${root.id}-arr)" class="ab-arrow ${bk === 'torch' ? 'is-on' : ''}" />
+          <path d="M 367 110 L 408 142" fill="none" marker-end="url(#${root.id}-arr)" class="ab-arrow ${bk === 'jax' ? 'is-on' : ''}" />
+
+          <g class="ab-box ${bk === 'numpy' ? 'is-sel' : ''}" transform="translate(412,14)">
+            <rect width="150" height="44" rx="10" />
+            <text x="75" y="20" text-anchor="middle" class="ab-bt">NumPy + Live Step</text>
+            <text x="75" y="35" text-anchor="middle" class="ab-bs">CPU float64 reference</text>
+          </g>
+          <g class="ab-box ${bk === 'torch' ? 'is-sel' : ''}" transform="translate(412,68)">
+            <rect width="150" height="44" rx="10" />
+            <text x="75" y="20" text-anchor="middle" class="ab-bt">PyTorch / CUDA</text>
+            <text x="75" y="35" text-anchor="middle" class="ab-bs">CompiledSpecTable</text>
+          </g>
+          <g class="ab-box ${bk === 'jax' ? 'is-sel' : ''}" transform="translate(412,122)">
+            <rect width="150" height="44" rx="10" />
+            <text x="75" y="20" text-anchor="middle" class="ab-bt">JAX XLA JIT</text>
+            <text x="75" y="35" text-anchor="middle" class="ab-bs">lax.associative_scan</text>
+          </g>
+
+          <path d="M 562 36 L 594 74" fill="none" marker-end="url(#${root.id}-arr)" class="ab-arrow ${bk === 'numpy' ? 'is-on' : ''}" />
+          <path d="M 562 90 L 594 90" fill="none" marker-end="url(#${root.id}-arr)" class="ab-arrow ${bk === 'torch' ? 'is-on' : ''}" />
+          <path d="M 562 144 L 594 106" fill="none" marker-end="url(#${root.id}-arr)" class="ab-arrow ${bk === 'jax' ? 'is-on' : ''}" />
+
+          <g class="ab-box" transform="translate(598,48)">
+            <rect width="108" height="84" rx="12" />
+            <text x="54" y="28" text-anchor="middle" class="ab-bt">CheckReport</text>
+            <text x="54" y="46" text-anchor="middle" class="ab-bs">verdicts</text>
+            <text x="54" y="61" text-anchor="middle" class="ab-bs">Violation()</text>
+            <text x="54" y="75" text-anchor="middle" class="ab-bs">counts</text>
+          </g>
+        `;
+      };
+
+      const renderDetail = () => {
+        const b = BACKENDS[bk];
+        detailEl.innerHTML = `
+          <div class="ab-card"><span>Install extra</span><code>${b.extra}</code></div>
+          <div class="ab-card"><span>Runtime path</span><p>${b.deps}</p></div>
+          <div class="ab-card"><span>Workload fit</span><p>${b.fit}</p></div>
+          <div class="ab-card"><span>Host / device boundary</span><p>${b.transfer}</p></div>
+        `;
+      };
+
+      const render = () => {
+        renderSvg();
+        renderDetail();
+      };
+
+      tabs.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          bk = btn.dataset.bk;
+          tabs.forEach((b) => {
+            const act = b === btn;
+            b.classList.toggle('is-active', act);
+            b.setAttribute('aria-selected', String(act));
+          });
+          render();
+        });
+      });
+
+      render();
+    });
+  })();
+</script>
+
+<style>
+  .ab-vis {
+    margin: 1.5rem 0;
+    padding: 1.15rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 16px;
+    background: var(--sl-color-bg-nav);
+  }
+  .ab-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+  .ab-kicker {
+    margin: 0 0 0.2rem;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--sl-color-text-accent);
+  }
+  .ab-title { margin: 0; font-size: 1rem; color: var(--sl-color-white); }
+  .ab-tabs { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+  .ab-tab {
+    min-height: 2.75rem;
+    padding: 0.45rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    color: var(--sl-color-gray-2);
+    font-size: 0.83rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ab-tab.is-active {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent-low);
+    color: var(--sl-color-accent-high);
+  }
+  .ab-svg-wrap {
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 12px;
+    background: var(--sl-color-bg);
+    padding: 0.45rem;
+    overflow-x: auto;
+  }
+  .ab-svg { width: 100%; min-width: 560px; height: auto; display: block; color: var(--sl-color-gray-3); }
+  .ab-svg :global(.ab-box rect) {
+    fill: var(--sl-color-bg-nav);
+    stroke: var(--sl-color-gray-4);
+    stroke-width: 1.5;
+  }
+  .ab-svg :global(.ab-box.ab-core rect) { stroke: #0d9488; stroke-width: 2; }
+  .ab-svg :global(.ab-box.is-sel rect) {
+    stroke: var(--sl-color-accent);
+    stroke-width: 2.6;
+    fill: color-mix(in srgb, var(--sl-color-accent-low) 45%, var(--sl-color-bg));
+  }
+  .ab-svg :global(.ab-bt) { font-size: 11.5px; font-weight: 700; fill: var(--sl-color-white); }
+  .ab-svg :global(.ab-bs) { font-size: 9.8px; fill: var(--sl-color-gray-3); }
+  .ab-svg :global(.ab-ba) { font-size: 9.8px; fill: var(--sl-color-text-accent); font-family: var(--sl-font-mono); font-weight: 700; }
+  .ab-svg :global(.ab-arrow) { stroke: var(--sl-color-gray-5); stroke-width: 1.6; color: var(--sl-color-gray-5); }
+  .ab-svg :global(.ab-arrow.is-on) { stroke: var(--sl-color-accent); stroke-width: 2.4; color: var(--sl-color-accent); }
+  .ab-detail {
+    margin-top: 0.85rem;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 0.6rem;
+  }
+  .ab-vis :global(.ab-card) {
+    padding: 0.6rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    font-size: 0.82rem;
+  }
+  .ab-vis :global(.ab-card span) { display: block; font-size: 0.72rem; color: var(--sl-color-gray-3); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.2rem; }
+  .ab-vis :global(.ab-card p) { margin: 0; color: var(--sl-color-gray-2); line-height: 1.45; }
+</style>

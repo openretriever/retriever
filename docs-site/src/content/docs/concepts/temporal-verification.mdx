@@ -3,7 +3,13 @@ title: Temporal Verification
 description: Named checks, check packs, stage automata and trace adapters with retriever.verify.
 ---
 
+import InteractiveTraceScrubber from '../../../components/visuals/InteractiveTraceScrubber.astro';
+import StageAutomatonVisualizer from '../../../components/visuals/StageAutomatonVisualizer.astro';
+import CheckGalleryTabs from '../../../components/visuals/CheckGalleryTabs.astro';
+
 Use `retriever.verify` for named checks, check packs, stage automata and reports on recorded traces, with NumPy, PyTorch or JAX. Write the rules with `retriever.temporal`, as in [Rules over Time](/concepts/temporal-rules/).
+
+<InteractiveTraceScrubber />
 
 ```sh
 python -m pip install 'retriever-core[verify]'
@@ -48,9 +54,13 @@ assert suite.evaluate_counts(signals, times) == {"pass": 1, "fail": 1, "unknown"
 - A suite takes no `active`, so give it traces of another length in a separate call.
 - A limit of a stage or a pack is one `int` or `float`, like [a duration](/concepts/temporal-rules/#limits-and-durations). Another type raises `TypeError`.
 
+<CheckGalleryTabs />
+
 ## 2. Combining Temporal Rules with a `StageAutomaton`
 
 Author continuous thresholds (`between`, `sustained_for`), bounded intervals (`until`), event ordering (`first`), and guarded discrete transitions (`StageAutomaton`) inside one `CheckSuite`:
+
+<StageAutomatonVisualizer />
 
 ```python
 import retriever.temporal as rt
