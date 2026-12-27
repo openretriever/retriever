@@ -12,12 +12,16 @@ _HOMOGENEOUS = frozenset({
 _POINTWISE = _HOMOGENEOUS | {
     "neg", "abs", "not", "between", "is_set", "is_missing", "sum", "max", "min", "mean",
     "norm", "all", "any", "clip", "default", "select", "single", "getitem", "apply", "on",
+    "margin_above", "margin_below",
 }
 # These memory methods initialize state to the gate's shape.
 _GATE_FOLDS = frozenset({"latch", "accumulated_when", "held_time", "held_for"})
 _FOLDS = _GATE_FOLDS | {
     "prev", "captured_at", "last_when", "running_max", "running_min", "scan", "rising", "hold",
 }
+_TEMPORAL_FOLDS = frozenset({
+    "window_min", "window_max", "eventually", "always", "since", "sustained_for",
+})
 _FROZEN = "frozen_after"
 
 
@@ -46,7 +50,7 @@ def _op_kind(op: str) -> _OpKind:
         return "constant"
     if op in _POINTWISE:
         return "pointwise"
-    if op in _FOLDS or op in ("fold", "fold_timed"):
+    if op in _FOLDS or op in _TEMPORAL_FOLDS or op in ("fold", "fold_timed"):
         return "memory"
     if op == _FROZEN:
         return "frozen"

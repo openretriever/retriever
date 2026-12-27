@@ -5,6 +5,72 @@ under "Changed" or "Breaking changes".
 
 ## [Unreleased]
 
+### Added
+
+- `TriBool` in `retriever.types`: true, false or unknown.
+- `retriever.temporal`: the home of rules over time. `always` and `sequence` also stay in
+  `retriever.flow`. New are `eventually`, `implies` (also `p >> q`), `since`, `in_order`,
+  `once_within` and `sustained_until`, and for finished recordings `until`, `first` and
+  `first_before`. The new rules take flags and raise `TypeError` for a number.
+- `retriever.temporal.evaluate_batch`: check rules on recorded traces with NumPy, PyTorch
+  or JAX. It calculates in 64-bit floats, so JAX needs `jax_enable_x64`. The times are
+  timestamps, or an unchanged result of `prepare_clock()`.
+- Margins on `Behavior`: `margin_above`, `margin_below`, `band_margin`, `window_min`,
+  `window_max` and `sustained_for`.
+  Except for a window of flags, the result is missing if a reading in it is missing.
+- In a batch, a signal holds numbers, or flags if it is declared with `dtype=bool`.
+  Flags in a number signal, numbers in a flag signal, and arrays and lists of `int8`,
+  `int16` or unsigned integers in a number signal raise `TypeError`. For flags that are
+  stored as 0 and 1, declare a number signal `x` and write `x != 0`. A number of another
+  type than `bool`, `int`, `float` or a NumPy type of at most 64 bits, such as
+  `longdouble`, `bfloat16` or `Fraction`, raises `TypeError` too. So does a PyTorch or
+  JAX array inside a list.
+- A limit, a constant and the initial value of `prev` in a batch are one `bool`, `int`,
+  `float`, `np.bool_`, `np.int64` or `np.float64`. An array, a list or another type
+  raises `TypeError`. A live rule can take an array as a limit, but a batch cannot. Pass
+  a signal if the limit differs by lane or time. In a batch, `Behavior.sampled` takes
+  one number for each time and refuses rows.
+- In a batch, the duration and the `eps` of `held_for`, the tolerance of `between` and an
+  endpoint of `until` must be one `int` or `float`. A flag, an array, a list and
+  `np.int64` raise `TypeError` there. A window, such as `sustained_for`, converts its
+  duration and `eps` with `float()`, as a live rule does.
+- In a batch, an integer with a size of `2**53` or more raises `ValueError`, except as
+  the duration or `eps` of a window. An infinite limit raises it too, and so does a
+  duration, a tolerance or a time that is not finite or is nearer to zero than `1e-200`.
+  Such an integer or time in a PyTorch or JAX array can give an unknown verdict instead.
+- In a batch, an integer result of `2**53` or more, as in `x * x + 1 > x * x`, is unknown,
+  because a float may round it. On JAX, a nonzero number nearer to zero than `2.2e-308`
+  can be unknown, because JAX replaces it by zero.
+- With missing readings, a batch verdict is unknown if a possible reading in place of a
+  gap could reverse it, or if the live rule gives another verdict on the same row.
+  `is_set()` and `is_missing()` test a signal in a batch, and raise `TypeError` on a
+  calculated value.
+- In a batch, `active=False` marks the padding of a shorter recording. If a rule contains
+  `until`, passing any `active` mask raises `ValueError`, because `until` would look past
+  the end of that recording. Omit the mask, and check recordings of each length in their
+  own call.
+- `always` takes `within=` and `eps=` for a trailing window.
+- A live rule counts each nonzero number as true in `&`, `|`, `~`, `latch`, `held_for`,
+  `sequence` and `always`. The batch evaluator raises `TypeError` for a number there.
+
+### Breaking changes
+
+- `Behavior.sampled` and `stream(values, times=...)` raise `ValueError` if `times`
+  holds a masked element. They used the hidden number as the sample time before.
+- The recorded expression of `always(x)` is one `always` node with the operand `x`.
+  It was a tree of `&`, `|`, `~`, `latch` and `is_missing`. The values and the compiled
+  steps are the same. Code that reads `expr.op` or `expr.operands` of it must change,
+  also if it names a part of the tree in `step_program(..., inputs=...)`. `graph()`
+  shows the one node.
+- `behavior >> other` is `implies(behavior, other)`. It called `other.__rrshift__`
+  before, or raised `TypeError` if `other` has no such method.
+
+### Fixed
+
+- `running_max` and `running_min` compare a scalar 64-bit int with a scalar float by
+  exact value. An int that a float cannot hold, such as `2**53 + 1`, stays an int.
+  Step programs compare in the same way.
+
 ## [0.2.0] — Unreleased
 
 ### Added

@@ -56,6 +56,7 @@ nav:
   - Concepts:
       - Flow: guide_flow.md
       - Temporal Model: guide_temporal.md
+      - Temporal Rules: guide_rules.md
       - Streams as Values: guide_streams.md
       - Connecting to Simulators: guide_sim.md
       - Runtime: guide_runtime.md

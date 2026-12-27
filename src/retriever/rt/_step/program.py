@@ -91,7 +91,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, 
 
 from retriever.flow import _behavior_values as _bv
 from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE, _built_events, _is_source_leaf
-from retriever.flow.types import Behavior, EventStream, Stream, _RecordedEvents, _meta
+from retriever.flow.types import (
+    Behavior, EventStream, Stream, _all_so_far, _meta, _RecordedEvents, _recording_only)
 from retriever.rt._step import _numpy
 from retriever.rt._step._inputs import admit_input, checks_dtype
 from retriever.rt._step._numpy import (
@@ -260,6 +261,7 @@ class StepProgram:
         self._input_ids = {id(b): name for name, b in self.inputs.items()}
         self._nodes: List[_Node] = []
         self._ids: Dict[int, int] = {}
+        self._lowered: Dict[int, Any] = {}
         self._keep: List[Any] = []
         self._consts: Dict[int, _V] = {}
         self._torch_clock_meta: dict[int, _bv.Meta] = {}
@@ -447,6 +449,15 @@ class StepProgram:
             shapes.append(shape)
         return shapes
 
+    def _lower(self, s: Any) -> Any:
+        """``always`` without a window is compiled from the operators that define it."""
+        e = getattr(s, "expr", None)
+        if e is None or e.op != "always" or e.params or id(s) in self._input_ids:
+            return s
+        if id(s) not in self._lowered:
+            self._lowered[id(s)] = _all_so_far(e.operands[0])
+        return self._lowered[id(s)]
+
     def _compile(self, root: Any, name: str, output_keys: Mapping[int, str]) -> int:
         """Add ``root`` and everything under it; return its node index.
 
@@ -460,20 +471,22 @@ class StepProgram:
             if id(s) in self._ids:
                 continue
             path = output_keys.get(id(s), route)
+            rule = self._lower(s)
             if not ready:
                 if id(s) in open_ids:
                     raise StepCompileError(
                         f"step_program: the expression graph has a cycle: {path} reads itself")
                 open_ids.add(id(s))
-                deps = self._deps(s, path)
+                deps = self._deps(rule, path)
                 stack.append((s, route, True))
                 for i in range(len(deps) - 1, -1, -1):
                     d = deps[i]
                     if id(d) not in self._ids:
-                        stack.append((d, f"{route}/{_op_name(s)}.{i}", False))
+                        stack.append((d, f"{route}/{_op_name(rule)}.{i}", False))
                 continue
             open_ids.discard(id(s))
-            self._add(s, path)
+            self._add(rule, path)
+            self._ids[id(s)] = self._ids[id(rule)]
         return self._ids[id(root)]
 
     def _deps(self, s: Any, path: str) -> List[Any]:
@@ -484,6 +497,9 @@ class StepProgram:
         if e is None:
             raise StepCompileError(f"step_program: cannot compile {_describe(s)} at {path}. "
                                    "List it in inputs= if it is a data source.")
+        if getattr(s, "sample", None) is _recording_only:
+            raise StepCompileError(f"step_program: {_describe(s)} at {path} needs the finished recording. "
+                                   "Check it with retriever.temporal.evaluate_batch")
         if self._torch is not None and e.op == "getitem" and len(e.operands) != 1:
             raise StepCompileError(f'step_program: getitem at {path} requires a constant key on backend="torch"; '
                                    'the NumPy backend supports Behavior-valued keys')

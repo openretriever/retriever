@@ -5,6 +5,7 @@ scripts and notebooks stay terse, while providing lazy namespace access to all
 package layers from one unified front door:
 
 - `retriever.flow` for authoring `Flow`, `Pipeline`, and stream compositions
+- `retriever.temporal` for rules over time, live and on recordings
 - `retriever.rt` for runtime and backend execution
 - `retriever.sim` for closed-loop simulator workflows
 - `retriever.storage` for tabular/tensor dataset storage
@@ -26,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 import warnings
 
 if TYPE_CHECKING:
-    from retriever import config, hub, recording, registry, rt, sim, storage
+    from retriever import config, hub, recording, registry, rt, sim, storage, temporal
 
 
 def _resolve_version() -> str:
@@ -73,7 +74,7 @@ from retriever.types import data as _data  # noqa: F401
 from retriever.types import spatial as _spatial  # noqa: F401
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"hub", "registry", "rt", "sim", "storage", "config", "recording"}
+    {"hub", "registry", "rt", "sim", "temporal", "storage", "config", "recording"}
 )
 
 _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {

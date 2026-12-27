@@ -2,6 +2,7 @@
 
 `retriever.types` intentionally keeps the import path light:
 - shared schema/stream identity primitives: `ClockDomain`, `SchemaRef`, `StreamId`
+- three-valued truth: `TriBool`
 - lightweight effect/module primitives: `Eff`, `pure`, `Module`
 - canonical domain packages loaded on first access:
   - `retriever.types.data`
@@ -21,6 +22,7 @@ from types import ModuleType
 
 from .core import Eff, Module, pure
 from .schema import ClockDomain, SchemaRef, StreamId
+from .tribool import TriBool
 
 _DOMAIN_PACKAGES = {"data", "language", "perception", "spatial", "symbolic"}
 
@@ -41,6 +43,7 @@ __all__ = [
     "Module",
     "SchemaRef",
     "StreamId",
+    "TriBool",
     "data",
     "language",
     "perception",

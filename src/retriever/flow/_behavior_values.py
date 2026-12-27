@@ -24,10 +24,12 @@ import itertools
 import math
 import operator
 import threading
+from collections import deque
 from collections.abc import Sequence
 from typing import Any, Callable, Dict, Iterable, Mapping, NamedTuple, NoReturn, Optional, Tuple, Union
 
 from retriever._internal.optional import np_module, np_or_none
+from retriever.types import TriBool
 from retriever._internal.sample_values import (
     NO_VALUE,
     _KIND_PY_TYPE,
@@ -146,6 +148,8 @@ def norm(value: Any) -> Any:
             if not isinstance(arr, np.ndarray):
                 return norm(arr)
         return _mask_nan(arr)
+    if isinstance(value, TriBool):
+        return value.to_optional()
     if _is_nan_scalar(value) or (
         isinstance(value, np.generic) and value.dtype.kind in "fc" and bool(np.isnan(value))
     ):
@@ -865,6 +869,27 @@ def is_wholly_missing(value: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def scalar_extreme(kind: str, a: Any, b: Any) -> Any:
+    """Exact max or min of two Python numbers, or ``None`` when numpy must combine them.
+
+    Two ints compare as Python ints: a value outside the int64 range would
+    turn into uint64 or object in numpy, and ``np.minimum`` of uint64 and
+    int64 is float64. An int and a float also compare in Python, because
+    numpy rounds the int to float64 and loses it above 2**53. The result is
+    then a float, as in numpy, unless a float cannot hold the int. An int that
+    fits no 64-bit type is an object in numpy, which already compares exactly.
+    """
+    pick = max if kind == "max" else min
+    if _int_pair(a, b):
+        return int(pick(a, b))
+    if {type(a), type(b)} != {int, float} or a != a or b != b:
+        return None
+    if not -(2**63) <= (a if type(a) is int else b) < 2**64:
+        return None
+    result = pick(a, b)
+    return float(result) if holds(result, np_module().dtype(float)) else result
+
+
 def running_extreme(kind: str, acc: Any, value: Any) -> Any:
     """Elementwise running max or min; missing samples (and elements) are ignored."""
     np = np_module()
@@ -875,12 +900,10 @@ def running_extreme(kind: str, acc: Any, value: Any) -> Any:
     if acc is None:
         return out(v) if not isinstance(v, np.ma.MaskedArray) else v
     acc = py_scalar(acc)
-    if _int_pair(v, acc):
-        # Scalar samples are Python numbers (numpy scalars become Python
-        # numbers above). Two ints compare as Python ints: a value outside
-        # the int64 range would turn into uint64 or object in numpy, and
-        # np.minimum of uint64 and int64 is float64.
-        return int(max(acc, v)) if kind == "max" else int(min(acc, v))
+    # Scalar samples are Python numbers (numpy scalars become Python numbers above).
+    exact = scalar_extreme(kind, acc, v)
+    if exact is not None:
+        return exact
     dv, mv = data_and_mask(v)  # type: ignore[misc]
     da, ma = data_and_mask(acc)  # type: ignore[misc]
     # A scalar combined with an array is weak (as in the operators): when it
@@ -1641,4 +1664,220 @@ def pointwise_meta(op: str, metas: Sequence[Meta], params: Mapping[str, Any]) ->
         if len(metas) == 2:
             return getitem_dynamic_meta(metas[0], metas[1])
         return getitem_meta(metas[0], params.get("key"))
+    if op in ("margin_above", "margin_below"):
+        return _probe(margin_above_value, metas), broadcast_shape(*(m.shape for m in metas))
     return None, None
+
+
+# ---------------------------------------------------------------------------
+# Signed margins and causal bounded window folds
+# ---------------------------------------------------------------------------
+
+
+def is_flag(value: Any) -> bool:
+    """True if ``value`` is a boolean scalar or boolean array."""
+    np = np_module()
+    return isinstance(value, (bool, np.bool_)) or (
+        isinstance(value, np.ndarray) and value.dtype.kind == "b"
+    )
+
+
+def _margin(x: Any, limit: Any, upper: bool) -> Any:
+    """``limit - x`` if ``upper``, else ``x - limit``. The sign is exact for integers.
+
+    A NumPy integer can wrap around, and a float can round it. A flag is the number 1 or 0.
+    """
+    np = np_module()
+    values = [py_scalar(norm(v)) for v in (x, limit)]
+    if any(v is None for v in values):
+        return None
+    kinds = [np.asarray(v).dtype.kind for v in values]
+    if any(k in "biu" for k in kinds) and all(k in "biuf" for k in kinds):
+        arrays = [v.dtype for v in values if isinstance(v, np.ndarray)]
+        dtype = np.result_type(*arrays) if arrays else np.dtype(np.float64)
+        dtype = dtype if dtype.kind == "f" else np.dtype(np.float64)
+        whole = [np.ma.getdata(v) for v, k in zip(values, kinds) if k in "iu"]
+        if any((np.abs(np.asarray(v, np.float64)) > 2.0 ** np.finfo(dtype).nmant).any() for v in whole):
+            return _exact_margin(values, upper)
+        values = [
+            v if k == "f" else v.astype(dtype) if isinstance(v, np.ndarray) else float(v)
+            for v, k in zip(values, kinds)
+        ]
+    x, limit = values
+    return binop(operator.sub, limit, x) if upper else binop(operator.sub, x, limit)
+
+
+def _exact_margin(values: Sequence[Any], upper: bool) -> Any:
+    from fractions import Fraction
+
+    np = np_module()
+
+    def margin(x: Any, limit: Any) -> float:
+        try:
+            x, limit = Fraction(x), Fraction(limit)
+        except (OverflowError, ValueError):
+            x, limit = float(x), float(limit)
+        return float(limit - x if upper else x - limit)
+
+    data = [np.asarray(np.ma.getdata(v)).astype(object) for v in values]
+    result = np.asarray(np.frompyfunc(margin, 2, 1)(*data)).astype(np.float64)
+    mask = functools.reduce(operator.or_, (np.ma.getmaskarray(v) for v in values))
+    return out(np.ma.array(result, mask=np.broadcast_to(mask, result.shape)))
+
+
+def margin_above_value(x: Any, bound: Any) -> Any:
+    """Signed margin ``x - bound``; missing/NaN stays missing/masked."""
+    return _margin(x, bound, False)
+
+
+def margin_below_value(x: Any, bound: Any) -> Any:
+    """Signed margin ``bound - x``; missing/NaN stays missing/masked."""
+    return _margin(x, bound, True)
+
+
+# Allow for rounding each stamp and subtracting the duration. Keep the
+# allowance on the scale of float64 precision, including for epoch stamps.
+TIME_ROUNDING_FACTOR = 8 * math.ulp(1.0)
+
+
+def time_rounding_tolerance(t: float, duration: float, width: float) -> float:
+    """The allowance at one edge of a window of ``width``, at most half of it.
+
+    A larger one could move the edge past the current sample.
+    """
+    allowance = TIME_ROUNDING_FACTOR * max(abs(t), abs(duration))
+    return min(allowance, max(width, 0.0) / 2)
+
+
+def validate_window(duration: float, eps: float) -> None:
+    if not math.isfinite(duration) or duration < 0:
+        raise ValueError(f"duration must be finite and >= 0 (got {duration!r})")
+    if not math.isfinite(eps) or eps < 0:
+        raise ValueError(f"eps must be finite and >= 0 (got {eps!r})")
+
+
+class _ScalarWindowExtreme:
+    """O(1)-amortized causal monotonic deque for trailing window ``[t - width, t]``."""
+
+    __slots__ = ("kind", "dq", "last_missing_t", "flags")
+
+    def __init__(self, kind: str):
+        self.kind = kind  # "min" or "max"
+        self.dq: deque[Tuple[float, float]] = deque()
+        self.last_missing_t: Optional[float] = None
+        self.flags: Optional[bool] = None  # not known before the first reading
+
+    def push_and_query(self, t: float, value: Any, cutoff: float) -> Any:
+        if cutoff >= t:
+            self.dq.clear()
+            self.last_missing_t = None
+        v = py_scalar(norm(value))
+        if v is None:
+            self.last_missing_t = t
+        else:
+            if self.flags is None:
+                self.flags = isinstance(v, bool)
+            elif self.flags != isinstance(v, bool):
+                raise TypeError("a window needs only flags or only numbers. Write m >= 0 for a margin")
+            fv = float(v)
+            dq = self.dq
+            if self.kind == "min":
+                while dq and dq[-1][1] >= fv:
+                    dq.pop()
+            else:
+                while dq and dq[-1][1] <= fv:
+                    dq.pop()
+            dq.append((t, fv))
+
+        dq = self.dq
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+
+        has_missing = self.last_missing_t is not None and self.last_missing_t >= cutoff
+        if not dq:
+            return None
+        ext = dq[0][1]
+        if not self.flags:
+            return None if has_missing else ext
+        truth = ext == 1.0
+        decisive = not truth if self.kind == "min" else truth
+        return truth if decisive or not has_missing else None
+
+
+class WindowExtremeState:
+    """Causal trailing-window min/max state supporting scalars and elementwise arrays."""
+
+    __slots__ = ("kind", "scalar", "shape", "elements")
+
+    def __init__(self, kind: str):
+        self.kind = kind
+        self.scalar: Optional[_ScalarWindowExtreme] = None
+        self.shape: Optional[Tuple[int, ...]] = None
+        self.elements: Optional[list[_ScalarWindowExtreme]] = None
+
+    @property
+    def flags(self) -> bool:
+        """Whether a flag came before, which gives a missing sample its type."""
+        parts = self.elements or [self.scalar]
+        return any(part is not None and part.flags for part in parts)
+
+    def step(self, t: float, value: Any, duration: float, eps: float) -> Any:
+        width = duration - eps
+        if width <= 0.0:
+            cutoff = t
+        else:
+            tol = time_rounding_tolerance(t, duration, width)
+            cutoff = t - width - tol
+            if eps > 0.0:
+                # A deliberate shortening excludes the nominal edge even
+                # when eps is smaller than the clock's precision.
+                cutoff = min(t, max(cutoff, t - duration + tol))
+        return self.step_since(t, value, cutoff)
+
+    def step_since(self, t: float, value: Any, cutoff: float) -> Any:
+        """Reduce the closed interval from the supplied left boundary to this sample."""
+        np = np_module()
+        v = py_scalar(norm(value))
+        if self.elements is None:
+            if not isinstance(v, np.ndarray) or v.ndim == 0:
+                if self.scalar is None:
+                    self.scalar = _ScalarWindowExtreme(self.kind)
+                return self.scalar.push_and_query(t, v, cutoff)
+
+            self.shape = tuple(v.shape)
+            self.elements = [_ScalarWindowExtreme(self.kind) for _ in range(v.size)]
+            if self.scalar is not None:
+                # A whole-sample gap can precede the first known array shape.
+                for el in self.elements:
+                    el.last_missing_t = self.scalar.last_missing_t
+                    el.dq = self.scalar.dq.copy()
+                    el.flags = self.scalar.flags
+                self.scalar = None
+
+        assert self.shape is not None
+        dm = data_and_mask(v)
+        if dm is None:
+            res = [el.push_and_query(t, None, cutoff) for el in self.elements]
+        else:
+            data, mask = (np.broadcast_to(x, self.shape).ravel() for x in dm)
+            res = [
+                el.push_and_query(t, None if missing else item, cutoff)
+                for el, item, missing in zip(self.elements, data, mask, strict=True)
+            ]
+        return _pack_window_array(res, self.shape, np)
+
+
+def _pack_window_array(res: list[Any], shape: Tuple[int, ...], np: Any) -> Any:
+    """Pack per-element scalar window outputs back into an ndarray / MaskedArray."""
+    mask = np.asarray([r is None for r in res], dtype=bool).reshape(shape)
+    if mask.all():
+        return masked_all(shape, dtype=float)
+    present = [r for r in res if r is not None]
+    all_bool = all(isinstance(r, bool) for r in present)
+    if all_bool:
+        data = np.asarray([False if r is None else r for r in res], dtype=bool).reshape(shape)
+    else:
+        data = np.asarray([0.0 if r is None else float(r) for r in res], dtype=np.float64).reshape(shape)
+    if not mask.any():
+        return out(data)
+    return out(np.ma.array(data, mask=mask))

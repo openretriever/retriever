@@ -419,10 +419,11 @@ Conjunction of all scheduled observations so far (missing before the first).
 
 A false observation latches failure. A missing observation leaves the
 verdict unknown until a failure proves it false.
+`within=d` limits it to the last `d` seconds.
 
 ```python
 from retriever import Behavior
-from retriever.flow import always
+from retriever.temporal import always
 
 times = [0, 1, 2, 3]
 positive = Behavior.sampled(times, [1.0, float("nan"), 0.0, 1.0]) > 0
@@ -439,7 +440,7 @@ never advance a stage; a completed stage remains complete.
 
 ```python
 from retriever import Behavior
-from retriever.flow import sequence
+from retriever.temporal import sequence
 
 times = [0, 1, 2, 3]
 ready = Behavior.sampled(times, [True, False, False, False])
@@ -560,7 +561,7 @@ u64 = Behavior.sampled(t, np.array([2**64 - 1, 7, 1], dtype=np.uint64))
 (u64 * 1.0 + 1).at(0.0)                   # 1.8446744073709552e+19
 ```
 
-`maximum`, `minimum`, `clip`, `running_max` and `running_min` compare two scalar int samples as Python ints (numpy scalar samples included), so a uint64 sample above the int64 range never makes an in-range result a float. A Python int outside the int64 range has unknown metadata (`Behavior.constant(2**70).dtype` is `None`), so arithmetic with it is not checked. Combined with a float or complex array, an int outside the int64 and uint64 ranges is a weak scalar: it takes the array's dtype (it never makes an object array).
+`maximum`, `minimum`, `clip`, `running_max` and `running_min` compare two scalar int samples as Python ints (numpy scalar samples included), so a uint64 sample above the int64 range never makes an in-range result a float. `running_max` and `running_min` also compare a scalar int with a scalar float by exact value. The result is a float, unless a float cannot hold the int. Then it stays an int, for example `2**53 + 1`. A Python int outside the int64 range has unknown metadata (`Behavior.constant(2**70).dtype` is `None`), so arithmetic with it is not checked. Combined with a float or complex array, an int outside the int64 and uint64 ranges is a weak scalar: it takes the array's dtype (it never makes an object array).
 
 ### Values that are cast, and values that are not
 
@@ -686,6 +687,9 @@ Strict input checks use the dtype and shape of the discovered source leaf or the
 With automatic discovery, let `h` be a source leaf.
 
 ```python
+from retriever import Behavior, behavior
+
+h = Behavior.sampled([0.0], [False])
 behavior(h, dtype=bool)         # Checks the leaf against bool
 behavior(h.on([]), dtype=bool)  # Input checks ignore the view declaration
 ```

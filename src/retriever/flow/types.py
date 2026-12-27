@@ -16,6 +16,7 @@ import numbers
 import operator
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping as _MappingABC
 from collections.abc import Sequence as _SequenceABC
 from dataclasses import dataclass, field, replace
@@ -29,6 +30,7 @@ from typing import (
     List,
     Literal,
     Mapping,
+    NoReturn,
     Optional,
     Sequence,
     Tuple,
@@ -43,6 +45,7 @@ from retriever._internal.optional import np_module
 from retriever.flow import _behavior_values as _bv
 from retriever.flow._behavior_values import StreamExpr  # noqa: F401
 from retriever.flow._op_kinds import _GATE_FOLDS
+from retriever.types import TriBool
 
 if TYPE_CHECKING:
     import numpy as _np_typing
@@ -950,6 +953,10 @@ _START = object()
 
 def _validate_sampled_times_values(times: Any, values: Any, what: str) -> Tuple[Any, bool]:
     np = np_module()
+    if np.ma.is_masked(times) or (
+        isinstance(times, (list, tuple)) and any(map(np.ma.is_masked, times))
+    ):
+        raise ValueError(f"{what}: times must not hold masked values")
     arr = np.asarray(times, dtype=float)
     if arr.ndim != 1:
         raise ValueError(f"{what}: times must be 1-D (got shape {arr.shape})")
@@ -1066,6 +1073,8 @@ class Behavior(Stream[T]):
         Example:
             gravity = Behavior.constant(9.81)
         """
+        if isinstance(value, TriBool):
+            value = value.to_optional()
         dtype, shape = _samples.value_meta(value)
         return Behavior(
             lambda t: value,
@@ -1231,6 +1240,10 @@ class Behavior(Stream[T]):
             moving = Behavior.sampled(t, [False, True, True])
             speed.at(0.7)   # 0.2
         """
+        if isinstance(values, (list, tuple)) and any(isinstance(v, TriBool) for v in values):
+            values = [v.to_optional() if isinstance(v, TriBool) else v for v in values]
+        if isinstance(initial, TriBool):
+            initial = initial.to_optional()
         arr, is_array = _validate_sampled_times_values(times, values, "Behavior.sampled")
         search = arr.searchsorted
 
@@ -1288,7 +1301,10 @@ class Behavior(Stream[T]):
         )
 
     def until(self, event_stream: EventStream[Any], default_value: T) -> "Behavior[T]":
-        """Behavior that switches to default value when event occurs."""
+        """Behavior that switches to default value when event occurs.
+
+        The rule "``p`` holds until ``q``" is ``retriever.temporal.until``.
+        """
         def until_sample(t: float) -> T:
             if event_stream.within(duration=0.001, now=t):
                 return default_value
@@ -1665,6 +1681,13 @@ class Behavior(Stream[T]):
         return object.__hash__(self)
 
     # Three-valued boolean logic --------------------------------------
+
+    def __rshift__(self, other: Any) -> "Behavior[Any]":
+        """``~self | other`` for two flags. The same as ``retriever.temporal.implies``."""
+        return ~_flag("implies", self) | _flag("implies", other)
+
+    def __rrshift__(self, other: Any) -> "Behavior[Any]":
+        return Behavior._lift_value(other) >> self
 
     def __invert__(self) -> "Behavior[Any]":
         """Elementwise not; missing stays missing."""
@@ -2338,6 +2361,158 @@ class Behavior(Stream[T]):
             self.shape,
         )
 
+    def margin_above(self, bound: Any) -> "Behavior[Any]":
+        """Signed margin ``self - bound``; missing/NaN stays missing/masked.
+
+        The result is numeric, and float64 for integers. Compare it with zero using ``>=`` to obtain
+        a Boolean predicate that includes the boundary.
+        """
+        return Behavior._pointwise(
+            "margin_above",
+            _bv.margin_above_value,
+            (self, bound),
+        )
+
+    def margin_below(self, bound: Any) -> "Behavior[Any]":
+        """Signed margin ``bound - self``; missing/NaN stays missing/masked.
+
+        The result is numeric, and float64 for integers. Compare it with zero using ``>=`` to obtain
+        a Boolean predicate that includes the boundary.
+        """
+        return Behavior._pointwise(
+            "margin_below",
+            _bv.margin_below_value,
+            (self, bound),
+        )
+
+    def band_margin(
+        self,
+        lo: Any = None,
+        hi: Any = None,
+        tol: Any = 0.0,
+    ) -> "Behavior[Any]":
+        """Signed margin to the band ``[lo - tol, hi + tol]``.
+
+        With both bounds this is the smaller of the two margins, which is
+        missing if a reading or a bound is missing. A bound with a tolerance is
+        calculated in floats.
+        """
+        if lo is None and hi is None:
+            raise ValueError("Behavior.band_margin requires at least one of lo or hi")
+        exact = tol is None or isinstance(tol, numbers.Real) and tol == 0
+        parts = []
+        if lo is not None:
+            parts.append(self.margin_above(lo if exact else Behavior._lift_value(lo) * 1.0 - tol))
+        if hi is not None:
+            parts.append(self.margin_below(hi if exact else Behavior._lift_value(hi) * 1.0 + tol))
+        return functools.reduce(Behavior.minimum, parts)
+
+    def window_min(self, duration: float, eps: float = 0.0) -> "Behavior[Any]":
+        """Causal trailing-window minimum over ``[t - duration + eps, t]``.
+
+        A monotonic deque takes O(1) amortized time per sample.
+        A missing reading makes the live numeric result missing for that
+        channel. A Boolean ``False`` decides the result even with a gap.
+        Missing before the first scheduled sample.
+        """
+        _bv.validate_window(duration, eps)
+        out_dtype = self.dtype
+        if out_dtype is not None and out_dtype.kind != "b":
+            out_dtype = _bv.named_dtype("float64")
+
+        def step(acc: Any, t: float, dt: float, v: Any) -> Any:
+            state, _ = acc
+            res = state.step(t, v, float(duration), float(eps))
+            return state, res
+
+        return self._scheduled_fold(
+            "window_min",
+            lambda: (_bv.WindowExtremeState("min"), None),
+            step,
+            lambda a: a[1],
+            (self,),
+            {"duration": float(duration), "eps": float(eps)},
+            out_dtype,
+            self.shape,
+        )
+
+    def window_max(self, duration: float, eps: float = 0.0) -> "Behavior[Any]":
+        """Causal trailing-window maximum over ``[t - duration + eps, t]``.
+
+        A monotonic deque takes O(1) amortized time per sample.
+        A missing reading makes the live numeric result missing for that
+        channel. A Boolean ``True`` decides the result even with a gap.
+        Missing before the first scheduled sample.
+        """
+        _bv.validate_window(duration, eps)
+        out_dtype = self.dtype
+        if out_dtype is not None and out_dtype.kind != "b":
+            out_dtype = _bv.named_dtype("float64")
+
+        def step(acc: Any, t: float, dt: float, v: Any) -> Any:
+            state, _ = acc
+            res = state.step(t, v, float(duration), float(eps))
+            return state, res
+
+        return self._scheduled_fold(
+            "window_max",
+            lambda: (_bv.WindowExtremeState("max"), None),
+            step,
+            lambda a: a[1],
+            (self,),
+            {"duration": float(duration), "eps": float(eps)},
+            out_dtype,
+            self.shape,
+        )
+
+    def sustained_for(self, d: float, eps: float = 0.0) -> "Behavior[Any]":
+        """Three-valued quantitative dwell over ``[j0 .. t]``.
+
+        At each scheduled tick ``t``, let ``j0`` be the last scheduled tick
+        ``<= t`` with ``times[j0] <= times[t] - d + eps``. If no such tick
+        exists, the dwell is incomplete (``False`` or a margin of ``-inf``).
+        Any missing reading masks the live numeric minimum. For Boolean
+        inputs, a confirmed ``False`` decides the result even with a gap.
+        Positive ``eps`` shortens the dwell. A non-positive effective duration
+        uses only the current sample. Comparisons allow for timestamp rounding.
+        """
+        _bv.validate_window(d, eps)
+        out_dtype = self.dtype
+        if out_dtype is not None and out_dtype.kind != "b":
+            out_dtype = _bv.named_dtype("float64")
+        width = float(d) - float(eps)
+
+        def step(acc: Any, t: float, dt: float, v: Any) -> Any:
+            stamps, window, _ = acc
+            stamps.append(t)
+            # Dwell includes the last observation at or before the left edge.
+            # Each timestamp enters and leaves the deque at most once.
+            edge = t - width + _bv.time_rounding_tolerance(t, width, width)
+            if width > 0.0:
+                # The clock can be too coarse for the width. Time must still pass.
+                edge = min(edge, math.nextafter(t, -math.inf))
+            while len(stamps) > 1 and stamps[1] <= edge:
+                stamps.popleft()
+            result = window.step_since(t, v, stamps[0])
+            if stamps[0] > edge:
+                # An incomplete dwell is false. Preserve gaps in numeric channels.
+                if window.flags or _holds_flags(self):
+                    result = _bv.fill_shape(False, self.shape) if self.shape else False
+                else:
+                    result = _bv.binop(_bv.minimum, -math.inf, result)
+            return stamps, window, result
+
+        return self._scheduled_fold(
+            "sustained_for",
+            lambda: (deque(), _bv.WindowExtremeState("min"), None),
+            step,
+            lambda a: a[2],
+            (self,),
+            {"d": float(d), "eps": float(eps)},
+            out_dtype,
+            self.shape,
+        )
+
     def latch(self, reset: Optional["Behavior[Any]"] = None) -> "Behavior[Any]":
         """
         For a bool behavior: True from the first scheduled time where it is True.
@@ -2348,6 +2523,11 @@ class Behavior(Stream[T]):
         A missing value does not set the latch and a missing reset does not
         clear it. Elementwise for arrays. Missing before the first scheduled
         time.
+
+        Note: ``latch`` is a two-valued operator — it treats ``Unknown`` /
+        missing values as non-setting (effectively ``False``) and must not be
+        used under negation to certify a pass. Use
+        ``retriever.temporal.eventually`` for three-valued latching.
         """
         has_reset = reset is not None
         source = self._with_reset("latch", reset)
@@ -2441,6 +2621,11 @@ class Behavior(Stream[T]):
         result is False until a full ``d`` has passed from the start of a run.
         Elementwise for arrays (the shape must not change). Missing before
         the first scheduled time.
+
+        Note: ``held_for`` is a two-valued operator — it treats ``Unknown`` /
+        missing values as breaking the dwell run (effectively ``False``) and
+        must not be used under negation to certify a pass. Use
+        :meth:`sustained_for` for three-valued quantitative dwell monitoring.
         """
 
         def step(acc: Any, t: float, dt: float, v: Any) -> Any:
@@ -2496,15 +2681,85 @@ class Behavior(Stream[T]):
         )
 
 
-def always(expr: Behavior) -> Behavior:
-    """Conjunction of all scheduled observations so far (missing before the first).
+def _refuse_number(op: str, rule: Behavior, note: str = "") -> NoReturn:
+    what, declare = "one operand", ""
+    if rule.expr is not None and rule.expr.op == "input":
+        what = f"signal {rule.expr.params['source']!r}"
+        declare = "Declare a signal of flags with dtype=bool. "
+    raise TypeError(
+        f"{op} needs flags, but {what} is a number. {note}{declare}Write m >= 0 for a "
+        "margin or x.ne(0) for a 0/1 signal"
+    )
 
-    A false observation latches failure. A missing observation leaves the
-    verdict unknown until a failure proves it false.
-    """
+
+_COMPARISONS = frozenset({"lt", "le", "gt", "ge", "eq", "ne"})
+_SELECTIONS = frozenset({
+    "on", "prev", "minimum", "maximum", "running_min", "running_max", "window_min", "window_max", "sustained_for",
+})
+
+
+def _holds_flags(rule: Behavior) -> bool:
+    """Whether a stream holds flags. A comparison does, also on operands without a known type."""
+    if rule.dtype is not None:
+        return rule.dtype.kind == "b"
+    expr = rule.expr
+    if expr is None:
+        return False
+    return expr.op in _COMPARISONS or (expr.op in _SELECTIONS and _holds_flags(expr.operands[0]))
+
+
+def _flag(op: str, rule: Any) -> Behavior:
+    """Give an operand of flags. A stream without a known type is checked at each sample."""
+    rule = Behavior._lift_value(rule)
+    if rule.dtype is not None:
+        return rule if rule.dtype.kind == "b" else _refuse_number(op, rule)
+
+    def check(value: Any, _: Any) -> Any:
+        value = _bv.norm(value)
+        if not _bv.is_flag(value) and not _bv.is_wholly_missing(value):
+            _refuse_number(op, rule)
+        return value
+
+    return Behavior._pointwise("and", check, (rule, True))
+
+
+def _all_so_far(expr: Behavior) -> Behavior:
+    """The unbounded ``always``, in the operators that ``step_program`` compiles."""
     no_failure = ~(~expr).latch()
     all_known = ~expr.is_missing().latch()
     return no_failure & (all_known | Behavior.constant(None))
+
+
+def _recording_only(t: float) -> NoReturn:
+    """The sample function of a rule that cannot run live."""
+    raise RuntimeError(
+        "this rule needs the finished recording, as each rule with until, first or "
+        "first_before does. Check it with retriever.temporal.evaluate_batch(rule, signals, times)"
+    )
+
+
+def _record(rule: Behavior, op: str, expr: Behavior, **params: float) -> Behavior:
+    """Give ``rule`` the name that a batch evaluator reads."""
+    return replace(rule, expr=StreamExpr(op, (expr,), _params(**params)))
+
+
+def always(expr: Behavior, within: Optional[float] = None, eps: float = 0.0) -> Behavior:
+    """True if ``expr`` held at every sample so far (missing before the first).
+
+    A false observation latches failure. A missing observation leaves the
+    verdict unknown until a failure proves it false.
+
+    With ``within``, only the observations in ``[t - within + eps, t]`` count.
+    A non-positive ``within - eps`` leaves only the current one.
+
+    The result is Boolean. A nonzero number counts as true, as in ``&``, also
+    when it is negative. Write ``always(m >= 0)`` for a margin. A batch refuses
+    numbers. ``step_program`` compiles only the form without ``within``.
+    """
+    if within is None:
+        return _record(_all_so_far(expr), "always", expr)
+    rule = (expr & True).window_min(within, eps)
+    return _record(rule, "always", expr, within=float(within), eps=float(eps))
 
 
 def sequence(*stages: Behavior) -> Behavior:
@@ -2512,6 +2767,11 @@ def sequence(*stages: Behavior) -> Behavior:
 
     Stages are level predicates on the same schedule. Missing observations
     never advance a stage; a completed stage remains complete.
+
+    Note: ``sequence`` uses two-valued :meth:`Behavior.latch` internally — it
+    treats ``Unknown`` / missing observations as non-advancing (effectively
+    ``False``) and must not be used under negation to certify a pass. Use
+    ``retriever.temporal.in_order`` for a three-valued sequence.
     """
     if not stages:
         raise ValueError("sequence requires at least one stage")
@@ -2775,4 +3035,3 @@ def _stream_from(
 def behavior_from_events(stream: EventStream[T], adapter: "Adapter[T]") -> Behavior[T]:
     """Create a behavior by sampling an event stream with an adapter."""
     return Behavior(lambda t: stream.sample(adapter, now=t))
-

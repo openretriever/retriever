@@ -22,13 +22,15 @@ If you only read one operational page, read `docs/handbook.md`.
 
 ## Structured Entrance
 
-`import retriever` exposes 25 core authoring primitives at the top level (`Flow`, `TemporalFlow`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`, `Prev`, `Hold`, `Window`, `Events`, `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, `event_stream`, `Pipeline`, `PipelineBuilder`, `io`, `compose`, `select`, `RecordConfig`, `VizConfig`) and lazy namespace access to every package layer (`flow`, `rt`, `sim`, `storage`, `recording`, `registry`, `types`, `config`, `hub`), plus optional extras (`demo`, `recording`, `arrow`, `dora`, `vision`, `jax`, `otel`, `web`, `mcp`, `docs`, `dev`).
+`import retriever` exposes 25 core authoring primitives at the top level (`Flow`, `TemporalFlow`, `Rate`, `Clock`, `Trigger`, `Hybrid`, `Tick`, `Latest`, `Prev`, `Hold`, `Window`, `Events`, `Stream`, `Behavior`, `EventStream`, `stream`, `behavior`, `event_stream`, `Pipeline`, `PipelineBuilder`, `io`, `compose`, `select`, `RecordConfig`, `VizConfig`) and lazy namespace access to every package layer (`flow`, `rt`, `sim`, `temporal`, `storage`, `recording`, `registry`, `types`, `config`, `hub`), plus optional extras (`demo`, `recording`, `arrow`, `dora`, `vision`, `jax`, `otel`, `web`, `mcp`, `docs`, `dev`, `temporal`).
 
 ## Main Guides
 
 - `docs/getting_started/install.md` — Pixi, pip/uv, dora CLI notes, and troubleshooting.
 - `docs/guide_flow.md` — `@io`, `Flow`, clocks, sync policies, and `Pipeline` wiring.
 - `docs/guide_streams.md` — `Stream`, `Behavior`, `EventStream`, missing/NaN rules, `step_program`, and `retriever.storage`.
+- `docs/guide_temporal.md` — Flow scheduling clocks, sync policies, and sampling adapters.
+- `docs/guide_rules.md` — `retriever.temporal`: rules over time, live and on recordings, with missing readings.
 - `docs/guide_sim.md` — connecting Retriever to simulators via `retriever.sim.Binding` and `StepProgram`.
 - `docs/guide_runtime.md` — validation, IR, execution graph, and backend execution.
 - `docs/architecture.md` — supported runtime architecture and boundary decisions.
