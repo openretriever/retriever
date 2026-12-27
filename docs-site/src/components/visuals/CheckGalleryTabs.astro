@@ -1,0 +1,228 @@
+---
+// Tabbed 'One Check Language' explorer across 4 generic robotics tasks.
+const uid = `chk-gal-${Math.random().toString(36).slice(2, 8)}`;
+---
+<div class="cg-vis" data-visual="check-gallery" id={uid}>
+  <div class="cg-head">
+    <div>
+      <p class="cg-kicker">One Check Language · Four Generic Patterns</p>
+      <h4 class="cg-title">Switch tasks to inspect check composition, temporal guards, and CheckReport outputs</h4>
+    </div>
+    <div class="cg-tabs" role="tablist" aria-label="Task pattern">
+      <button type="button" class="cg-tab is-active" data-task="gripper" role="tab" aria-selected="true">Gripper Force &amp; Slip</button>
+      <button type="button" class="cg-tab" data-task="handoff" role="tab" aria-selected="false">Two-Arm Thermal Handoff</button>
+      <button type="button" class="cg-tab" data-task="pickplace" role="tab" aria-selected="false">Pick-and-Place Settle</button>
+      <button type="button" class="cg-tab" data-task="audit" role="tab" aria-selected="false">Recorded Trace Audit</button>
+    </div>
+  </div>
+
+  <div class="cg-grid">
+    <div class="cg-code-wrap">
+      <pre class="cg-code"><code data-readout="code"></code></pre>
+    </div>
+    <div class="cg-meta-wrap" data-readout="meta"></div>
+  </div>
+</div>
+
+<script>
+  (() => {
+    const TASKS = {
+      gripper: {
+        code: `import retriever.verify as rv
+from retriever.verify.packs import force_limit, no_unwanted_events
+
+v = rv.Checks("gripper_monitor")
+force = v.signal("contact_n")
+slip = v.events("slip_pulse").pulse
+v.require("safe_force", force_limit(force, 12.0), robot_id="arm_a", stage="carry")
+v.require("no_slip", no_unwanted_events(slip), robot_id="arm_a", stage="carry")
+suite = v.suite()`,
+        summary: 'Combines physical pack bounds with event suppression across every tick.',
+        cards: [
+          { k: 'lane_verdicts', v: '(True, False, None)' },
+          { k: 'lane_first_violated_rule', v: '(None, "safe_force", None)' },
+          { k: 'evaluate_counts', v: '{"pass": 1, "fail": 1, "unknown": 1}' },
+        ],
+      },
+      handoff: {
+        code: `import retriever.temporal as rt
+import retriever.verify as rv
+
+v = rv.Checks("thermal_handoff")
+temp, grip_a, grip_b = v.signal("temp_c"), v.signal("grip_a", dtype=bool), v.signal("grip_b", dtype=bool)
+warm = temp.between(58.0, 62.0).sustained_for(0.5)
+overlap = grip_a & grip_b
+released = (~grip_a) & grip_b
+v.goal("warm_first", rt.first(warm) < rt.first(overlap))
+v.require("handoff_win", rt.implies(overlap & ~overlap.prev(False), rt.until(grip_a | grip_b, released, within=(0.1, 0.5))))`,
+        summary: 'Verifies sustained thermal readiness, bounded handoff transfer, and ordering.',
+        cards: [
+          { k: 'Temporal ops', v: 'sustained_for + until + first + implies' },
+          { k: 'Missing safety', v: 'dropped overlap guard preserves UNKNOWN' },
+          { k: 'Backends', v: 'runs on NumPy, PyTorch and JAX' },
+        ],
+      },
+      pickplace: {
+        code: `import retriever.temporal as rt
+import retriever.verify as rv
+from retriever.verify.packs import dwell_in_zone, pose_band
+
+v = rv.Checks("pick_place_settle")
+grasp = v.events("grasp_ok").pulse
+place = v.events("place_ok").pulse
+xy_err, z_err, yaw_err = v.signal("xy_m"), v.signal("z_m"), v.signal("yaw_rad")
+in_goal = pose_band(xy_err, z_err, yaw_err, xy_m=0.02, z_m=0.01, yaw_rad=0.1)
+v.goal("ordered", rt.sequence(grasp, place))
+v.goal("settled", dwell_in_zone(in_goal, 0.5))`,
+        summary: 'Orders grasp-before-place with explicit Boolean sequence() and goal dwell.',
+        cards: [
+          { k: 'Stage ordering', v: 'rt.sequence(grasp, place) -> Bool stream' },
+          { k: 'Pose envelope', v: 'xy <= 20 mm, |z| <= 10 mm, |yaw| <= 0.1 rad' },
+          { k: 'Settle dwell', v: 'sampled dwell: 0.5 s at the end' },
+        ],
+      },
+      audit: {
+        code: `from retriever.verify import Checks, adapters
+
+# Your inputs: the file episode_01.jsonl
+# and binding, a retriever.sim.Binding.
+batch_a = adapters.from_jsonl("episode_01.jsonl", ["contact_n"])
+batch_b = adapters.from_sim(binding, {"contact_n": "joint/arm/contact_n"})
+merged = adapters.stack([batch_a, batch_b])
+
+c = Checks("trace_audit")
+c.require("safe_contact", c.signal("contact_n").between(0.0, 12.0))
+report = merged.evaluate(c.suite())`,
+        summary: 'Normalizes heterogeneous recordings while blocking reserved outcome names and preserving NaN.',
+        cards: [
+          { k: 'Input integrity', v: 'rejects duplicate JSON keys, pickle, a jump in explicit tick numbers' },
+          { k: 'Reserved aliases', v: 'rejects reward, verdict, success, score, etc.' },
+          { k: 'Arrays', v: 'read-only float64 matrices on strictly increasing clocks' },
+        ],
+      },
+    };
+
+    const roots = document.querySelectorAll('[data-visual="check-gallery"]');
+    roots.forEach((root) => {
+      if (root.dataset.bound === '1') return;
+      root.dataset.bound = '1';
+
+      let key = 'gripper';
+      const tabs = root.querySelectorAll('[data-task]');
+      const codeEl = root.querySelector('[data-readout="code"]');
+      const metaEl = root.querySelector('[data-readout="meta"]');
+
+      const render = () => {
+        const t = TASKS[key];
+        codeEl.textContent = t.code;
+        metaEl.innerHTML = `
+          <p class="cg-desc">${t.summary}</p>
+          <div class="cg-cards">
+            ${t.cards.map((c) => `<div class="cg-card"><span>${c.k}</span><code>${c.v}</code></div>`).join('')}
+          </div>
+        `;
+      };
+
+      tabs.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          key = btn.dataset.task;
+          tabs.forEach((b) => {
+            const act = b === btn;
+            b.classList.toggle('is-active', act);
+            b.setAttribute('aria-selected', String(act));
+          });
+          render();
+        });
+      });
+
+      render();
+    });
+  })();
+</script>
+
+<style>
+  .cg-vis {
+    margin: 1.5rem 0;
+    padding: 1.15rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 16px;
+    background: var(--sl-color-bg-nav);
+  }
+  .cg-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-bottom: 0.9rem;
+  }
+  .cg-kicker {
+    margin: 0 0 0.2rem;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--sl-color-text-accent);
+  }
+  .cg-title { margin: 0; font-size: 1rem; color: var(--sl-color-white); }
+  .cg-tabs { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+  .cg-tab {
+    min-height: 2.75rem;
+    padding: 0.45rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    color: var(--sl-color-gray-2);
+    font-size: 0.83rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .cg-tab.is-active {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent-low);
+    color: var(--sl-color-accent-high);
+  }
+  .cg-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 0.85rem;
+    align-items: stretch;
+  }
+  @media (max-width: 780px) {
+    .cg-grid { grid-template-columns: 1fr; }
+  }
+  .cg-code-wrap { min-width: 0; }
+  .cg-code {
+    margin: 0;
+    height: 100%;
+    padding: 0.8rem;
+    border-radius: 12px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    font-size: 0.78rem;
+    line-height: 1.5;
+    overflow-x: auto;
+  }
+  .cg-meta-wrap {
+    padding: 0.8rem;
+    border-radius: 12px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+  .cg-vis :global(.cg-desc) { margin: 0; font-size: 0.86rem; color: var(--sl-color-gray-2); }
+  .cg-vis :global(.cg-cards) { display: flex; flex-direction: column; gap: 0.5rem; }
+  .cg-vis :global(.cg-card) {
+    padding: 0.55rem 0.65rem;
+    border-radius: 8px;
+    background: var(--sl-color-bg-nav);
+    border: 1px solid var(--sl-color-gray-5);
+    display: flex;
+    flex-direction: column;
+    gap: 0.18rem;
+  }
+  .cg-vis :global(.cg-card span) { font-size: 0.72rem; color: var(--sl-color-gray-3); text-transform: uppercase; letter-spacing: 0.04em; }
+  .cg-vis :global(.cg-card code) { font-size: 0.8rem; word-break: break-word; }
+</style>

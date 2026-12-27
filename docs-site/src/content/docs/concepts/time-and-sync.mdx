@@ -3,6 +3,8 @@ title: Time and Sync
 description: How Retriever handles multi-rate robot systems without pretending there is one global timestep.
 ---
 
+import InteractiveTraceScrubber from '../../../components/visuals/InteractiveTraceScrubber.astro';
+
 **What you'll learn:** how a graph decides *when* each Flow runs (clocks) and *which upstream record* it consumes (sync policies) — the two knobs that let cameras, controllers, and slow policies coexist without a shared timestep.
 
 > For rules over time, live and on recordings, see [Temporal Rules](/concepts/temporal-rules/). For named checks on recorded traces, see [Temporal Verification](/concepts/temporal-verification/).
@@ -125,6 +127,12 @@ retriever run multirate
 ```
 
 The 30 Hz sensor, 10 Hz smoother, and 1 Hz printer never share a step. The `Window` on the edge is what turns a fast stream into a value the slow printer can consume — and it does so from the *buffered records*, not from global state.
+
+## Interactive preview: checking timed telemetry across sensors
+
+Once records arrive on a clock, Retriever's temporal verification layer checks invariants across every sample and preserves sensor dropouts explicitly:
+
+<InteractiveTraceScrubber />
 
 ## Why this is the determinism boundary
 

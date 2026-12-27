@@ -1,0 +1,183 @@
+{
+  "stages": {
+    "nominal": {
+      "readings": {"warm": [0, 0, 1, 0, 0, 0, 0], "overlap": [0, 0, 0, 0, 1, 0, 0], "latched": [0, 0, 0, 0, 0, 0, 1], "force": [4, 4, 5, 5, 7, 6, 5]},
+      "verdict": true,
+      "violation": null,
+      "no_violation": "None",
+      "steps": [
+        {"tick": 0, "stage": "init", "edge": null, "guard": "temp=59 C, force=4 N", "note": "Start at init; monitoring warm threshold"},
+        {"tick": 2, "stage": "heated", "edge": "init->heated", "guard": "warm=True", "note": "Guard warm fires: init -> heated"},
+        {
+          "tick": 4,
+          "stage": "transferred",
+          "edge": "heated->transferred",
+          "guard": "overlap=True, force=7 N",
+          "note": "Dual grip overlap: heated -> transferred"
+        },
+        {
+          "tick": 6,
+          "stage": "docked",
+          "edge": "transferred->docked",
+          "guard": "latched=True (accept)",
+          "note": "Dock latch confirmed: accept stage reached"
+        }
+      ]
+    },
+    "retry": {
+      "readings": {
+        "warm": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "overlap": [0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+        "slip": [0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+        "regrasp": [0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+        "latched": [0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "force": [4, 4, 5, 8, 8, 7, 5, 6, 6, 5]
+      },
+      "verdict": true,
+      "violation": null,
+      "no_violation": "None (recovered before release)",
+      "steps": [
+        {"tick": 0, "stage": "heated", "edge": "init->heated", "guard": "warm=True", "note": "Target band held; ready for grasp transfer"},
+        {"tick": 3, "stage": "transferred", "edge": "heated->transferred", "guard": "overlap=True, force=8 N", "note": "Hand-off grip engaged"},
+        {"tick": 5, "stage": "retry", "edge": "transferred->retry", "guard": "slip=True", "note": "Slip pulse triggers recovery transition to retry"},
+        {
+          "tick": 7,
+          "stage": "transferred",
+          "edge": "retry->transferred",
+          "guard": "regrasp=True, force=6 N",
+          "note": "Fresh grasp restores transferred stage"
+        },
+        {"tick": 9, "stage": "docked", "edge": "transferred->docked", "guard": "latched=True (accept)", "note": "Completed cleanly in accept stage"}
+      ]
+    },
+    "fault": {
+      "readings": {"warm": [0, 0, 1, 0, 0, 0], "overlap": [0, 0, 0, 0, 1, 0], "force": [4, 4, 5, 6, 11, 18.2]},
+      "verdict": false,
+      "violation": {"tick": 5, "rule": "safe_force", "stage": "transferred"},
+      "no_violation": "",
+      "steps": [
+        {"tick": 0, "stage": "init", "edge": null, "guard": "temp=59 C, force=4 N", "note": "Nominal start at init"},
+        {"tick": 2, "stage": "heated", "edge": "init->heated", "guard": "warm=True", "note": "Entered heated stage cleanly"},
+        {"tick": 4, "stage": "transferred", "edge": "heated->transferred", "guard": "overlap=True, force=11 N", "note": "Active in transferred stage"},
+        {
+          "tick": 5,
+          "stage": "transferred",
+          "edge": "fault",
+          "guard": "force=18.2 N > 15 N!",
+          "note": "Safety shield trips: exact Violation recorded at tick 5"
+        }
+      ]
+    },
+    "dropout": {
+      "readings": {"warm": [0, 0, 1, 0, 0], "overlap": [0, 0, 0, 0, null], "force": [4, 4, 4, 4, 4]},
+      "verdict": null,
+      "violation": null,
+      "no_violation": "None (guard missing; stage unresolved)",
+      "steps": [
+        {"tick": 0, "stage": "init", "edge": null, "guard": "temp=59 C", "note": "Start at init"},
+        {"tick": 2, "stage": "heated", "edge": "init->heated", "guard": "warm=True", "note": "Entered heated stage cleanly"},
+        {
+          "tick": 4,
+          "stage": "heated",
+          "edge": "unk",
+          "guard": "overlap=NaN (sensor gap)",
+          "note": "Ambiguous transition guard keeps stage unresolved -> UNKNOWN",
+          "label": "heated or transferred"
+        }
+      ]
+    }
+  },
+  "traces": {
+    "pass": {
+      "force": [3.2, 4.5, 6.0, 7.8, 9.4, 10.6, 10.9, 9.8, 8.2, 6.5, 4.1, 2.8, 2.2],
+      "temp": [55.0, 57.5, 58.6, 59.4, 59.8, 60.2, 60.5, 60.3, 60.0, 59.7, 59.5, 59.3, 59.2],
+      "stages": ["init", "init", "heated", "heated", "heated", "transfer", "transfer", "transfer", "transfer", "docked", "docked", "docked", "docked"],
+      "verdict": true,
+      "violation": null,
+      "no_violation": "None"
+    },
+    "fail": {
+      "force": [3.2, 4.5, 6.2, 8.8, 11.4, 15.4, 14.1, 10.2, 7.6, 5.2, 4.0, 3.1, 2.6],
+      "temp": [55.0, 57.6, 58.8, 59.5, 59.9, 60.2, 60.4, 60.1, 59.8, 59.5, 59.3, 59.2, 59.1],
+      "stages": ["init", "init", "heated", "heated", "heated", "transfer", "transfer", "transfer", "transfer", "transfer", "transfer", "transfer", "transfer"],
+      "verdict": false,
+      "violation": {"tick": 5, "rule": "force_limit", "robot": "arm_a"},
+      "no_violation": ""
+    },
+    "unknown": {
+      "force": [3.5, 4.9, 6.4, 7.9, null, null, null, 8.4, 7.1, 5.8, 4.4, 3.2, 2.7],
+      "temp": [55.0, 57.5, 58.6, 59.4, 59.8, 60.1, 60.3, 60.1, 59.8, 59.6, 59.4, 59.2, 59.1],
+      "stages": ["init", "init", "heated", "heated", "heated", "transfer", "transfer", "transfer", "transfer", "docked", "docked", "docked", "docked"],
+      "verdict": null,
+      "violation": null,
+      "no_violation": "None (gap has no violation)"
+    },
+    "fault_gap": {
+      "force": [3.4, 5.2, 8.9, 14.2, 11.0, 9.5, null, null, null, 6.8, 4.9, 3.4, 2.9],
+      "temp": [55.0, 57.4, 58.7, 59.4, 59.9, 60.1, 60.3, 60.0, 59.7, 59.5, 59.3, 59.1, 59.0],
+      "stages": [
+        "init",
+        "init",
+        "heated",
+        "transfer",
+        "transfer",
+        "transfer",
+        "transfer",
+        "transfer",
+        "transfer",
+        "transfer",
+        "transfer",
+        "transfer",
+        "transfer"
+      ],
+      "verdict": false,
+      "violation": {"tick": 3, "rule": "force_limit", "robot": "arm_a"},
+      "no_violation": ""
+    }
+  },
+  "gaps": {
+    "gap_first": {
+      "force": [null, 3.0],
+      "rows": [
+        {"expr": "force.window_max(1) <= 5", "live": "None (UNKNOWN)", "batch": "UNKNOWN (-1)", "status": "Match · the missing reading can exceed 5."},
+        {"expr": "rt.always(force <= 5)", "live": "None (UNKNOWN)", "batch": "UNKNOWN (-1)", "status": "Match · no observed violation in [NaN, 3.0]."},
+        {"expr": "(force <= 5).window_min(1)", "live": "None (UNKNOWN)", "batch": "UNKNOWN (-1)", "status": "Match · compares each reading first."},
+        {
+          "expr": "force.running_max() <= 5",
+          "live": "True (skips gap)",
+          "batch": "UNKNOWN (-1)",
+          "status": "The live maximum skips the gap. The batch knows only that it is at least 3."
+        }
+      ]
+    },
+    "gap_fault": {
+      "force": [3.0, null, 8.0, 2.0, 3.0],
+      "rows": [
+        {
+          "expr": "rt.always(force <= 5)",
+          "live": "[T, ?, F, F, F]",
+          "batch": "[1, -1, 0, 0, 0]",
+          "status": "Match · catches 8.0 > 5 at t=2 immediately despite t=1 gap!"
+        },
+        {
+          "expr": "(force <= 5).window_min(1)",
+          "live": "[T, ?, F, F, T]",
+          "batch": "[1, -1, 0, 0, 1]",
+          "status": "Match · fault expires after t=3..4 clear readings."
+        },
+        {
+          "expr": "force.window_max(1) <= 5",
+          "live": "[T, None, None, F, T]",
+          "batch": "[1, -1, -1, 0, 1]",
+          "status": "A window of numbers with a gap is missing. Compare each reading first to see the fault at t=2."
+        },
+        {
+          "expr": "force.running_max() <= 5",
+          "live": "[T, T, F, F, F]",
+          "batch": "[1, -1, 0, 0, 0]",
+          "status": "The live maximum skips the gap. The batch is certain again from the fault at t=2."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,363 @@
+---
+// Clickable 3x3 TriBool Kleene truth table + dual-channel bit algebra + IEEE-754 trap demo.
+const uid = `tb-play-${Math.random().toString(36).slice(2, 8)}`;
+---
+<div class="tb-vis" data-visual="tribool-playground" id={uid}>
+  <div class="tb-head">
+    <div>
+      <p class="tb-kicker">Interactive Three-Valued Logic · Dual Channels (is_true, is_false)</p>
+      <h4 class="tb-title">Click any pair in the 3&times;3 matrix or compare IEEE-754 NaN behavior against fail-closed TriBool</h4>
+    </div>
+    <div class="tb-ops" role="tablist" aria-label="TriBool operator">
+      <button type="button" class="tb-op is-active" data-op="and" role="tab" aria-selected="true"><code>A &amp; B</code></button>
+      <button type="button" class="tb-op" data-op="or" role="tab" aria-selected="false"><code>A | B</code></button>
+      <button type="button" class="tb-op" data-op="imp" role="tab" aria-selected="false"><code>A &gt;&gt; B</code></button>
+      <button type="button" class="tb-op" data-op="not" role="tab" aria-selected="false"><code>~A</code></button>
+    </div>
+  </div>
+
+  <div class="tb-layout">
+    <div class="tb-matrix-card">
+      <div class="tb-matrix" data-container="matrix"></div>
+      <div class="tb-legend">
+        <span><code>TRUE = (1, 0)</code></span>
+        <span><code>FALSE = (0, 1)</code></span>
+        <span><code>UNKNOWN = (0, 0)</code></span>
+        <span class="tb-forbid"><code>(1, 1)</code> raises ValueError</span>
+      </div>
+    </div>
+
+    <div class="tb-algebra-card">
+      <h5>Branchless channel evaluation</h5>
+      <div class="tb-eq" data-readout="equation"></div>
+      <div class="tb-bool-box" data-readout="boolguard"></div>
+    </div>
+  </div>
+
+  <div class="tb-trap-card">
+    <div class="tb-trap-head">
+      <span><strong>Sensor comparison trap:</strong> evaluate negation under <code>force &lt;= 12.0</code></span>
+      <div class="tb-sample-btns" role="group" aria-label="Sample contact force reading">
+        <button type="button" class="tb-smp is-active" data-sample="8">8.0 N (normal)</button>
+        <button type="button" class="tb-smp" data-sample="15">15.0 N (overload)</button>
+        <button type="button" class="tb-smp" data-sample="nan">NaN (dropped packet)</button>
+      </div>
+    </div>
+    <div class="tb-trap-grid">
+      <div class="tb-trap-col" data-readout="ieee"></div>
+      <div class="tb-trap-col" data-readout="tribool"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  (() => {
+    const VALS = ['TRUE', 'FALSE', 'UNKNOWN'];
+    const BITS = { TRUE: [1, 0], FALSE: [0, 1], UNKNOWN: [0, 0] };
+
+    const compute = (op, a, b) => {
+      if (op === 'not') {
+        return a === 'TRUE' ? 'FALSE' : a === 'FALSE' ? 'TRUE' : 'UNKNOWN';
+      }
+      if (op === 'and') {
+        if (a === 'FALSE' || b === 'FALSE') return 'FALSE';
+        if (a === 'TRUE' && b === 'TRUE') return 'TRUE';
+        return 'UNKNOWN';
+      }
+      if (op === 'or') {
+        if (a === 'TRUE' || b === 'TRUE') return 'TRUE';
+        if (a === 'FALSE' && b === 'FALSE') return 'FALSE';
+        return 'UNKNOWN';
+      }
+      // imp: (~a) | b
+      return compute('or', compute('not', a, b), b);
+    };
+
+    const opSymbol = { and: '&', or: '|', imp: '>>', not: '~' };
+
+    const roots = document.querySelectorAll('[data-visual="tribool-playground"]');
+    roots.forEach((root) => {
+      if (root.dataset.bound === '1') return;
+      root.dataset.bound = '1';
+
+      let op = 'and';
+      let selA = 'FALSE';
+      let selB = 'UNKNOWN';
+      let sample = 'nan';
+
+      const opBtns = root.querySelectorAll('[data-op]');
+      const smpBtns = root.querySelectorAll('[data-sample]');
+      const matrixEl = root.querySelector('[data-container="matrix"]');
+      const eqEl = root.querySelector('[data-readout="equation"]');
+      const guardEl = root.querySelector('[data-readout="boolguard"]');
+      const ieeeEl = root.querySelector('[data-readout="ieee"]');
+      const tbEl = root.querySelector('[data-readout="tribool"]');
+
+      const renderMatrix = () => {
+        const resLabel = op === 'not' ? 'Output ~A' : `A ${opSymbol[op]} B`;
+        let html = '<table class="tb-tbl"><thead><tr><th>A \\ B</th>';
+        if (op === 'not') {
+          html += `<th>${resLabel}</th><th>(is_true, is_false)</th></tr></thead><tbody>`;
+          VALS.forEach((a) => {
+            const out = compute('not', a, a);
+            const active = a === selA ? ' is-selected' : '';
+            const bits = BITS[out];
+            html += `<tr class="${active}"><th scope="row"><code>${a}</code></th><td><button type="button" class="tb-cell tb-${out.toLowerCase()}${active}" data-pick-a="${a}" data-pick-b="${a}">${out}</button></td><td><code>(${bits[0]}, ${bits[1]})</code></td></tr>`;
+          });
+          html += '</tbody></table>';
+        } else {
+          VALS.forEach((b) => {
+            html += `<th><code>${b}</code></th>`;
+          });
+          html += '</tr></thead><tbody>';
+          VALS.forEach((a) => {
+            html += `<tr><th scope="row"><code>${a}</code></th>`;
+            VALS.forEach((b) => {
+              const out = compute(op, a, b);
+              const active = a === selA && b === selB ? ' is-selected' : '';
+              html += `<td><button type="button" class="tb-cell tb-${out.toLowerCase()}${active}" data-pick-a="${a}" data-pick-b="${b}">${out}</button></td>`;
+            });
+            html += '</tr>';
+          });
+          html += '</tbody></table>';
+        }
+        matrixEl.innerHTML = html;
+      };
+
+      const renderAlgebra = () => {
+        const out = compute(op, selA, selB);
+        const [at, af] = BITS[selA];
+        const [bt, bf] = BITS[selB];
+        const [ot, of] = BITS[out];
+        let formula = '';
+        if (op === 'not') {
+          formula = `<code>(~A).is_true = A.is_false = ${af}</code><br/><code>(~A).is_false = A.is_true = ${at}</code>`;
+        } else if (op === 'and') {
+          formula = `<code>out.is_true = ${at} &amp; ${bt} = ${ot}</code><br/><code>out.is_false = ${af} | ${bf} = ${of}</code>`;
+        } else if (op === 'or') {
+          formula = `<code>out.is_true = ${at} | ${bt} = ${ot}</code><br/><code>out.is_false = ${af} &amp; ${bf} = ${of}</code>`;
+        } else {
+          formula = `<code>out.is_true = (~A).is_true | B.is_true = ${af} | ${bt} = ${ot}</code><br/><code>out.is_false = A.is_true &amp; B.is_false = ${at} &amp; ${bf} = ${of}</code>`;
+        }
+        eqEl.innerHTML = `
+          <div class="tb-res-row">
+            <span class="tb-pill tb-${out.toLowerCase()}">${op === 'not' ? `~${selA} = ${out}` : `${selA} ${opSymbol[op]} ${selB} = ${out}`}</span>
+            <code>(${ot}, ${of})</code>
+          </div>
+          <div class="tb-formula">${formula}</div>
+        `;
+        guardEl.innerHTML =
+          out === 'UNKNOWN'
+            ? `<strong>bool(TriBool.UNKNOWN):</strong> raises <code>TypeError</code> (fails closed before <code>if</code> branches). Use <code>.is_true</code> or <code>.to_optional()</code> explicitly.`
+            : `<strong>bool(TriBool.${out}):</strong> returns <code>${out === 'TRUE' ? 'True' : 'False'}</code> safely (evidence is ${out === 'TRUE' ? 'confirmed' : 'refuted'}).`;
+      };
+
+      const renderTrap = () => {
+        if (sample === '8') {
+          ieeeEl.innerHTML = `<strong>Plain float (2-valued)</strong><br/><code>8.0 &lt;= 12.0</code> &rarr; <code>True</code><br/><code>not (8.0 &lt;= 12.0)</code> &rarr; <code>False</code> (no fault)`;
+          tbEl.innerHTML = `<strong>Retriever rule as a TriBool</strong><br/><code>safe = TriBool.from_optional((force &lt;= 12.0).at(t))</code> &rarr; <code>TriBool.TRUE (1, 0)</code><br/><code>~safe</code> &rarr; <code>TriBool.FALSE (0, 1)</code>`;
+        } else if (sample === '15') {
+          ieeeEl.innerHTML = `<strong>Plain float (2-valued)</strong><br/><code>15.0 &lt;= 12.0</code> &rarr; <code>False</code><br/><code>not (15.0 &lt;= 12.0)</code> &rarr; <code>True</code> (fault detected)`;
+          tbEl.innerHTML = `<strong>Retriever rule as a TriBool</strong><br/><code>safe = TriBool.from_optional((force &lt;= 12.0).at(t))</code> &rarr; <code>TriBool.FALSE (0, 1)</code><br/><code>~safe</code> &rarr; <code>TriBool.TRUE (1, 0)</code>`;
+        } else {
+          ieeeEl.innerHTML = `<strong class="tb-danger">Plain float IEEE-754 trap!</strong><br/><code>NaN &lt;= 12.0</code> &rarr; <code>False</code><br/><code>not (NaN &lt;= 12.0)</code> &rarr; <span class="tb-danger">True (false pass/fault flip!)</span>`;
+          tbEl.innerHTML = `<strong class="tb-safe">Retriever rule as a TriBool</strong><br/><code>safe = TriBool.from_optional((force &lt;= 12.0).at(t))</code> &rarr; <code>TriBool.UNKNOWN (0, 0)</code><br/><code>~safe</code> &rarr; <code>TriBool.UNKNOWN (0, 0)</code> &middot; <code>bool(safe)</code> raises <code>TypeError</code>`;
+        }
+      };
+
+      const render = () => {
+        renderMatrix();
+        renderAlgebra();
+        renderTrap();
+      };
+
+      opBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          op = btn.dataset.op;
+          opBtns.forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle('is-active', active);
+            b.setAttribute('aria-selected', String(active));
+          });
+          render();
+        });
+      });
+
+      matrixEl.addEventListener('click', (e) => {
+        const cell = e.target.closest('[data-pick-a]');
+        if (!cell) return;
+        selA = cell.dataset.pickA;
+        selB = cell.dataset.pickB;
+        render();
+      });
+
+      smpBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          sample = btn.dataset.sample;
+          smpBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+          renderTrap();
+        });
+      });
+
+      render();
+    });
+  })();
+</script>
+
+<style>
+  .tb-vis {
+    margin: 1.5rem 0;
+    padding: 1.15rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 16px;
+    background: var(--sl-color-bg-nav);
+  }
+  .tb-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-bottom: 0.9rem;
+  }
+  .tb-kicker {
+    margin: 0 0 0.2rem;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--sl-color-text-accent);
+  }
+  .tb-title { margin: 0; font-size: 1rem; color: var(--sl-color-white); }
+  .tb-ops, .tb-sample-btns { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+  .tb-op, .tb-smp {
+    min-height: 2.75rem;
+    padding: 0.4rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    color: var(--sl-color-gray-2);
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .tb-op.is-active, .tb-smp.is-active {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent-low);
+    color: var(--sl-color-accent-high);
+  }
+  .tb-layout {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 0.85rem;
+  }
+  .tb-matrix-card, .tb-algebra-card, .tb-trap-card {
+    padding: 0.85rem;
+    border-radius: 12px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+  }
+  .tb-algebra-card h5 { margin: 0 0 0.6rem; font-size: 0.92rem; color: var(--sl-color-white); }
+  .tb-matrix-card :global(.tb-tbl) {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0;
+  }
+  .tb-matrix-card :global(.tb-tbl th), .tb-matrix-card :global(.tb-tbl td) {
+    padding: 0.25rem;
+    text-align: center;
+    border: none;
+    font-size: 0.78rem;
+  }
+  .tb-matrix-card :global(.tb-cell) {
+    width: 100%;
+    min-height: 2.75rem;
+    border-radius: 8px;
+    border: 1px solid var(--sl-color-gray-5);
+    font-size: 0.76rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .tb-matrix-card :global(.tb-cell.is-selected) {
+    outline: 2px solid var(--sl-color-accent);
+    outline-offset: 1px;
+  }
+  .tb-vis :global(.tb-true) {
+    background: color-mix(in srgb, #10b981 18%, var(--sl-color-bg));
+    color: #059669;
+  }
+  :root[data-theme='dark'] .tb-vis :global(.tb-true) { color: #34d399; }
+  .tb-vis :global(.tb-false) {
+    background: color-mix(in srgb, #e11d48 18%, var(--sl-color-bg));
+    color: #e11d48;
+  }
+  :root[data-theme='dark'] .tb-vis :global(.tb-false) { color: #fb7185; }
+  .tb-vis :global(.tb-unknown) {
+    background: color-mix(in srgb, #64748b 20%, var(--sl-color-bg));
+    color: var(--sl-color-gray-2);
+  }
+  .tb-legend {
+    margin-top: 0.6rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    font-size: 0.76rem;
+    color: var(--sl-color-gray-3);
+  }
+  .tb-forbid { color: #e11d48; font-weight: 600; }
+  :root[data-theme='dark'] .tb-forbid { color: #fb7185; }
+  .tb-vis :global(.tb-res-row) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.6rem;
+  }
+  .tb-vis :global(.tb-pill) {
+    padding: 0.25rem 0.65rem;
+    border-radius: 999px;
+    font-weight: 700;
+    font-size: 0.82rem;
+    border: 1px solid var(--sl-color-gray-5);
+  }
+  .tb-vis :global(.tb-formula) {
+    padding: 0.6rem;
+    border-radius: 8px;
+    background: var(--sl-color-bg-nav);
+    font-size: 0.82rem;
+    line-height: 1.55;
+  }
+  .tb-bool-box {
+    margin-top: 0.65rem;
+    font-size: 0.83rem;
+    color: var(--sl-color-gray-2);
+    line-height: 1.45;
+  }
+  .tb-trap-card { margin-top: 0.85rem; }
+  .tb-trap-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 0.7rem;
+    font-size: 0.86rem;
+  }
+  .tb-trap-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 0.7rem;
+  }
+  .tb-trap-col {
+    padding: 0.65rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg-nav);
+    font-size: 0.82rem;
+    line-height: 1.55;
+  }
+  .tb-vis :global(.tb-danger) { color: #e11d48; font-weight: 700; }
+  :root[data-theme='dark'] .tb-vis :global(.tb-danger) { color: #fb7185; }
+  .tb-vis :global(.tb-safe) { color: #059669; font-weight: 700; }
+  :root[data-theme='dark'] .tb-vis :global(.tb-safe) { color: #34d399; }
+</style>

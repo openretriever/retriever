@@ -3,11 +3,16 @@ title: Verification Design
 description: Why Retriever uses three-valued TriBool truth, disjoint (is_true, is_false) masks, explicit Boolean discipline, and optional NumPy/PyTorch/JAX backends.
 ---
 
+import ArchitectureAndBackendVisual from '../../../components/visuals/ArchitectureAndBackendVisual.astro';
+import InteractiveTriBoolPlayground from '../../../components/visuals/InteractiveTriBoolPlayground.astro';
+
 **What you'll learn:** why IEEE-754 `NaN` comparisons break negated robot safety rules, how the pair `(is_true, is_false)` keeps CPU, CUDA, and XLA scans branchless, and why live rules and batch checks share one language.
 
 ## 1. Two layers, one expression language
 
 Live monitors and checks of recorded traces ask the same questions, for example whether the contact force stayed within limits until release. Two languages for them would differ at clock boundaries and missing readings. So there is one language in two packages. `retriever.temporal` holds the [rules over time](/concepts/temporal-rules/), and most of them run live and in a batch. `retriever.verify` builds [named checks, stages and reports](/concepts/temporal-verification/) on them.
+
+<ArchitectureAndBackendVisual />
 
 The batch evaluator refuses some methods of `Behavior`, such as `clip`, `select`, `default`, `scan` and `rising`.
 `step_program` compiles only some of them for live use, and raises `StepCompileError` for the rest.
@@ -32,6 +37,8 @@ Standard floating-point comparisons misclassify missing readings (`NaN`) and `No
 
 - `FALSE & UNKNOWN -> FALSE`, `TRUE | UNKNOWN -> TRUE`, `~UNKNOWN -> UNKNOWN`, and `FALSE >> UNKNOWN -> TRUE`.
 - `bool(value)` raises `TypeError` on `TriBool.UNKNOWN` and on `TruthArray`, forcing explicit `.is_true`, `.is_false`, or `.to_optional()` inspection at host control boundaries.
+
+<InteractiveTriBoolPlayground />
 
 ### Why `(is_true, is_false)` and not `(value, is_known)`
 

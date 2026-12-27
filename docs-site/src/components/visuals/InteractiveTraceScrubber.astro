@@ -1,0 +1,495 @@
+---
+// Self-contained interactive timeline scrubber for three-valued verification traces.
+const uid = `tr-scrub-${Math.random().toString(36).slice(2, 8)}`;
+---
+<div class="rv-vis" data-visual="trace-scrubber" id={uid}>
+  <div class="rv-head">
+    <div>
+      <p class="rv-kicker">Interactive Timeline · Three-Valued Trace Scrubber</p>
+      <h4 class="rv-title">Step through synchronized telemetry, missing-data gaps, and fault attribution</h4>
+    </div>
+    <div class="rv-tabs" role="tablist" aria-label="Trace scenario">
+      <button type="button" class="rv-tab is-active" data-scenario="pass" role="tab" aria-selected="true">Pass nominal</button>
+      <button type="button" class="rv-tab" data-scenario="fail" role="tab" aria-selected="false">Fail force spike</button>
+      <button type="button" class="rv-tab" data-scenario="unknown" role="tab" aria-selected="false">Sensor drop (NaN)</button>
+      <button type="button" class="rv-tab" data-scenario="fault_gap" role="tab" aria-selected="false">Fault + gap</button>
+    </div>
+  </div>
+
+  <div class="rv-controls">
+    <button type="button" class="rv-btn" data-action="play" aria-label="Play or pause trace">▶ Play</button>
+    <button type="button" class="rv-btn" data-action="reset" aria-label="Reset scrubber to start">↺ Reset</button>
+    <label class="rv-scrub-wrap">
+      <span class="rv-scrub-label">t = <strong data-readout="time">0.00 s</strong> (tick <strong data-readout="tick">0</strong>/12)</span>
+      <input type="range" min="0" max="12" step="1" value="4" class="rv-range" data-action="range" aria-label="Trace tick slider" />
+    </label>
+  </div>
+
+  <div class="rv-grid-charts">
+    <div class="rv-chart-card">
+      <div class="rv-chart-meta">
+        <span><code>contact_n</code> (safe limit &le; 12.0 N)</span>
+        <strong data-readout="force">6.0 N</strong>
+      </div>
+      <svg viewBox="0 0 600 110" class="rv-svg" role="img" aria-label="Contact force sparkline" data-svg="force"></svg>
+    </div>
+    <div class="rv-chart-card">
+      <div class="rv-chart-meta">
+        <span><code>temperature_c</code> (target band 58–62 &deg;C)</span>
+        <strong data-readout="temp">59.8 &deg;C</strong>
+      </div>
+      <svg viewBox="0 0 600 100" class="rv-svg" role="img" aria-label="Temperature sparkline" data-svg="temp"></svg>
+    </div>
+  </div>
+
+  <div class="rv-strip-block">
+    <div class="rv-strip-head">
+      <span>Three-valued verdict strip across ticks 0–12 of <code>force_limit</code> (<code>contact_n &lt;= 12.0</code>)</span>
+      <span class="rv-stage-pill" data-readout="stage">stage: heated</span>
+    </div>
+    <div class="rv-tick-strip" data-container="ticks"></div>
+  </div>
+
+  <div class="rv-summary">
+    <div class="rv-stat">
+      <span class="rv-stat-k">Episode verdict</span>
+      <strong class="rv-badge" data-readout="verdict">TriBool.TRUE (Pass)</strong>
+    </div>
+    <div class="rv-stat">
+      <span class="rv-stat-k">first_violation_tick</span>
+      <strong data-readout="vtick">None</strong>
+    </div>
+    <div class="rv-stat">
+      <span class="rv-stat-k">rule / robot</span>
+      <strong data-readout="vrule">None</strong>
+    </div>
+    <div class="rv-stat">
+      <span class="rv-stat-k">Cumulative state at cursor</span>
+      <strong data-readout="cum">TRUE at t = 1.00 s</strong>
+    </div>
+  </div>
+</div>
+
+<script>
+  import pictures from '../../data/rule-pictures.json';
+
+  (() => {
+    const scenarios = pictures.traces;
+    const VERDICTS = new Map([
+      [true, ['TriBool.TRUE (Pass)', 'true']],
+      [false, ['TriBool.FALSE (Fail)', 'false']],
+      [null, ['TriBool.UNKNOWN (None)', 'unknown']],
+    ]);
+
+    const roots = document.querySelectorAll('[data-visual="trace-scrubber"]');
+    roots.forEach((root) => {
+      if (root.dataset.bound === '1') return;
+      root.dataset.bound = '1';
+
+      let key = 'pass';
+      let tick = 4;
+      let timer = null;
+
+      const tabs = root.querySelectorAll('[data-scenario]');
+      const playBtn = root.querySelector('[data-action="play"]');
+      const resetBtn = root.querySelector('[data-action="reset"]');
+      const slider = root.querySelector('[data-action="range"]');
+      const svgForce = root.querySelector('[data-svg="force"]');
+      const svgTemp = root.querySelector('[data-svg="temp"]');
+      const ticksEl = root.querySelector('[data-container="ticks"]');
+
+      const outTime = root.querySelector('[data-readout="time"]');
+      const outTick = root.querySelector('[data-readout="tick"]');
+      const outForce = root.querySelector('[data-readout="force"]');
+      const outTemp = root.querySelector('[data-readout="temp"]');
+      const outStage = root.querySelector('[data-readout="stage"]');
+      const outVerdict = root.querySelector('[data-readout="verdict"]');
+      const outVtick = root.querySelector('[data-readout="vtick"]');
+      const outVrule = root.querySelector('[data-readout="vrule"]');
+      const outCum = root.querySelector('[data-readout="cum"]');
+
+      const tickTruth = (val) => (val === null ? 'unknown' : val <= 12.0 ? 'true' : 'false');
+
+      const cumTruthUpTo = (arr, idx) => {
+        let sawUnknown = false;
+        for (let i = 0; i <= idx; i += 1) {
+          if (arr[i] === null) sawUnknown = true;
+          else if (arr[i] > 12.0) return 'false';
+        }
+        return sawUnknown ? 'unknown' : 'true';
+      };
+
+      const renderChart = (svg, data, minV, maxV, threshold, height, isTemp) => {
+        const w = 600;
+        const padL = 34;
+        const padR = 14;
+        const padT = 12;
+        const padB = 18;
+        const cw = w - padL - padR;
+        const ch = height - padT - padB;
+        const xFor = (i) => padL + (i / 12) * cw;
+        const yFor = (v) => padT + (1 - (v - minV) / (maxV - minV)) * ch;
+
+        let out = `<defs><pattern id="${root.id}-hatch" width="6" height="6" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse"><line x1="0" y1="0" x2="0" y2="6" stroke="currentColor" stroke-opacity="0.32" stroke-width="2"/></pattern></defs>`;
+        // Missing gap columns
+        data.forEach((v, i) => {
+          if (v === null) {
+            const x = xFor(i) - cw / 24;
+            out += `<rect x="${x.toFixed(1)}" y="${padT}" width="${(cw / 12).toFixed(1)}" height="${ch}" fill="url(#${root.id}-hatch)" />`;
+          }
+        });
+
+        if (isTemp) {
+          const yHi = yFor(62);
+          const yLo = yFor(58);
+          out += `<rect x="${padL}" y="${yHi.toFixed(1)}" width="${cw}" height="${(yLo - yHi).toFixed(1)}" class="rv-band-ok" />`;
+          out += `<text x="${padL + 4}" y="${(yHi + 11).toFixed(1)}" class="rv-axis-lbl">58–62 °C</text>`;
+        } else {
+          const yLim = yFor(threshold);
+          out += `<line x1="${padL}" y1="${yLim.toFixed(1)}" x2="${w - padR}" y2="${yLim.toFixed(1)}" class="rv-thresh" />`;
+          out += `<text x="${padL + 4}" y="${(yLim - 4).toFixed(1)}" class="rv-axis-lbl rv-thresh-txt">12.0 N max</text>`;
+        }
+
+        // Line segments breaking across null
+        let seg = [];
+        const flush = () => {
+          if (seg.length >= 2) {
+            out += `<polyline fill="none" class="${isTemp ? 'rv-line-temp' : 'rv-line-force'}" points="${seg.join(' ')}" />`;
+          }
+          seg = [];
+        };
+        data.forEach((v, i) => {
+          if (v === null) flush();
+          else seg.push(`${xFor(i).toFixed(1)},${yFor(v).toFixed(1)}`);
+        });
+        flush();
+
+        // Points
+        data.forEach((v, i) => {
+          if (v === null) {
+            out += `<rect x="${(xFor(i) - 3).toFixed(1)}" y="${(padT + ch / 2 - 3).toFixed(1)}" width="6" height="6" class="rv-pt-unk" />`;
+          } else {
+            const bad = !isTemp && v > threshold;
+            out += `<circle cx="${xFor(i).toFixed(1)}" cy="${yFor(v).toFixed(1)}" r="${i === tick ? 5.2 : 3.2}" class="${bad ? 'rv-pt-bad' : isTemp ? 'rv-pt-temp' : 'rv-pt-ok'}" />`;
+          }
+        });
+
+        // Cursor line
+        const cx = xFor(tick).toFixed(1);
+        out += `<line x1="${cx}" y1="${padT - 4}" x2="${cx}" y2="${padT + ch + 4}" class="rv-cursor" />`;
+        svg.innerHTML = out;
+      };
+
+      const render = () => {
+        const sc = scenarios[key];
+        slider.value = String(tick);
+        outTime.textContent = `${(tick * 0.25).toFixed(2)} s`;
+        outTick.textContent = String(tick);
+        const fv = sc.force[tick];
+        outForce.textContent = fv === null ? 'NaN (dropped)' : `${fv.toFixed(1)} N`;
+        outTemp.textContent = `${sc.temp[tick].toFixed(1)} °C`;
+        outStage.textContent = `stage: ${sc.stages[tick]}`;
+
+        const [verdict, kind] = VERDICTS.get(sc.verdict);
+        outVerdict.textContent = verdict;
+        outVerdict.className = `rv-badge rv-${kind}`;
+        const bad = sc.violation;
+        outVtick.textContent = bad ? `${bad.tick} (${(bad.tick * 0.25).toFixed(2)} s)` : 'None';
+        outVrule.textContent = bad ? `${bad.rule} / ${bad.robot}` : sc.no_violation;
+
+        const cum = cumTruthUpTo(sc.force, tick);
+        const cumText = cum === 'true' ? 'TRUE' : cum === 'false' ? 'FALSE (fault latched)' : 'UNKNOWN (gap seen)';
+        outCum.textContent = `${cumText} at t = ${(tick * 0.25).toFixed(2)} s`;
+
+        renderChart(svgForce, sc.force, 0, 17, 12.0, 110, false);
+        renderChart(svgTemp, sc.temp, 54, 63, 62.0, 100, true);
+
+        ticksEl.innerHTML = sc.force
+          .map((v, i) => {
+            const tr = tickTruth(v);
+            const label = tr === 'true' ? 'T' : tr === 'false' ? 'F' : '?';
+            const cls = `rv-tcell rv-t-${tr}${i === tick ? ' is-cur' : ''}`;
+            return `<button type="button" class="${cls}" data-pick="${i}" title="Tick ${i} (${(i * 0.25).toFixed(2)} s)"><span>${label}</span><small>${i}</small></button>`;
+          })
+          .join('');
+      };
+
+      tabs.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          key = btn.dataset.scenario;
+          tabs.forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle('is-active', active);
+            b.setAttribute('aria-selected', String(active));
+          });
+          render();
+        });
+      });
+
+      slider.addEventListener('input', () => {
+        tick = Number(slider.value);
+        render();
+      });
+
+      ticksEl.addEventListener('click', (e) => {
+        const cell = e.target.closest('[data-pick]');
+        if (!cell) return;
+        tick = Number(cell.dataset.pick);
+        render();
+      });
+
+      resetBtn.addEventListener('click', () => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+          playBtn.textContent = '▶ Play';
+        }
+        tick = 0;
+        render();
+      });
+
+      playBtn.addEventListener('click', () => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+          playBtn.textContent = '▶ Play';
+          return;
+        }
+        playBtn.textContent = '❚❚ Pause';
+        timer = setInterval(() => {
+          tick = tick >= 12 ? 0 : tick + 1;
+          render();
+        }, 550);
+      });
+
+      render();
+    });
+  })();
+</script>
+
+<style>
+  .rv-vis {
+    margin: 1.5rem 0;
+    padding: 1.15rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 16px;
+    background: var(--sl-color-bg-nav);
+  }
+  .rv-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+  .rv-kicker {
+    margin: 0 0 0.2rem;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--sl-color-text-accent);
+  }
+  .rv-title {
+    margin: 0;
+    font-size: 1rem;
+    color: var(--sl-color-white);
+  }
+  .rv-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .rv-tab, .rv-btn {
+    min-height: 2.75rem;
+    padding: 0.45rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    color: var(--sl-color-gray-2);
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .rv-tab.is-active {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent-low);
+    color: var(--sl-color-accent-high);
+  }
+  .rv-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem;
+    margin-bottom: 0.9rem;
+  }
+  .rv-scrub-wrap {
+    flex: 1 1 220px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.84rem;
+    color: var(--sl-color-gray-2);
+  }
+  .rv-range {
+    width: 100%;
+    accent-color: var(--sl-color-accent);
+    min-height: 1.8rem;
+  }
+  .rv-grid-charts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 0.75rem;
+  }
+  .rv-chart-card {
+    padding: 0.7rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 12px;
+    background: var(--sl-color-bg);
+  }
+  .rv-chart-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.8rem;
+    color: var(--sl-color-gray-2);
+    margin-bottom: 0.35rem;
+  }
+  .rv-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    color: var(--sl-color-gray-3);
+  }
+  .rv-svg :global(.rv-band-ok) {
+    fill: #10b981;
+    fill-opacity: 0.14;
+  }
+  .rv-svg :global(.rv-thresh) {
+    stroke: #e11d48;
+    stroke-width: 1.5;
+    stroke-dasharray: 5 4;
+  }
+  .rv-svg :global(.rv-axis-lbl) {
+    font-size: 10px;
+    fill: var(--sl-color-gray-3);
+    font-family: var(--sl-font-mono);
+  }
+  .rv-svg :global(.rv-thresh-txt) {
+    fill: #e11d48;
+    font-weight: 700;
+  }
+  .rv-svg :global(.rv-line-force) {
+    stroke: var(--sl-color-accent);
+    stroke-width: 2.3;
+  }
+  .rv-svg :global(.rv-line-temp) {
+    stroke: #0d9488;
+    stroke-width: 2.3;
+  }
+  .rv-svg :global(.rv-pt-ok) { fill: var(--sl-color-accent); }
+  .rv-svg :global(.rv-pt-temp) { fill: #0d9488; }
+  .rv-svg :global(.rv-pt-bad) { fill: #e11d48; }
+  .rv-svg :global(.rv-pt-unk) { fill: #94a3b8; }
+  .rv-svg :global(.rv-cursor) {
+    stroke: var(--sl-color-white);
+    stroke-opacity: 0.7;
+    stroke-width: 1.6;
+  }
+  .rv-strip-block {
+    margin-top: 0.85rem;
+    padding: 0.7rem;
+    border-radius: 12px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+  }
+  .rv-strip-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.82rem;
+    color: var(--sl-color-gray-2);
+    margin-bottom: 0.5rem;
+  }
+  .rv-stage-pill {
+    padding: 0.2rem 0.6rem;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    border: 1px solid var(--sl-color-accent);
+    color: var(--sl-color-text-accent);
+  }
+  .rv-tick-strip {
+    display: grid;
+    grid-template-columns: repeat(13, minmax(0, 1fr));
+    gap: 0.25rem;
+  }
+  .rv-tick-strip :global(.rv-tcell) {
+    min-height: 2.75rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    border: 1px solid var(--sl-color-gray-5);
+    cursor: pointer;
+    font-weight: 700;
+    font-size: 0.82rem;
+  }
+  .rv-tick-strip :global(.rv-tcell small) {
+    font-size: 0.68rem;
+    opacity: 0.78;
+  }
+  .rv-tick-strip :global(.rv-t-true) {
+    background: color-mix(in srgb, #10b981 18%, var(--sl-color-bg));
+    color: #059669;
+  }
+  :root[data-theme='dark'] .rv-tick-strip :global(.rv-t-true) { color: #34d399; }
+  .rv-tick-strip :global(.rv-t-false) {
+    background: color-mix(in srgb, #e11d48 20%, var(--sl-color-bg));
+    color: #e11d48;
+  }
+  :root[data-theme='dark'] .rv-tick-strip :global(.rv-t-false) { color: #fb7185; }
+  .rv-tick-strip :global(.rv-t-unknown) {
+    background: color-mix(in srgb, #64748b 20%, var(--sl-color-bg));
+    color: var(--sl-color-gray-2);
+    border-style: dashed;
+  }
+  .rv-tick-strip :global(.rv-tcell.is-cur) {
+    outline: 2px solid var(--sl-color-accent);
+    outline-offset: 1px;
+  }
+  .rv-summary {
+    margin-top: 0.85rem;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 0.6rem;
+  }
+  .rv-stat {
+    padding: 0.6rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+  .rv-stat-k {
+    font-size: 0.74rem;
+    color: var(--sl-color-gray-3);
+  }
+  .rv-badge {
+    font-size: 0.9rem;
+  }
+  .rv-true { color: #059669; }
+  :root[data-theme='dark'] .rv-true { color: #34d399; }
+  .rv-false { color: #e11d48; }
+  :root[data-theme='dark'] .rv-false { color: #fb7185; }
+  .rv-unknown { color: #d97706; }
+  :root[data-theme='dark'] .rv-unknown { color: #fbbf24; }
+  @media (max-width: 600px) {
+    .rv-tick-strip { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+  }
+</style>

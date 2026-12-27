@@ -3,6 +3,8 @@ title: Standard Types
 description: The canonical payload types in retriever.types — one class per standard type across the runtime, hub modules, and GoldenRetriever.
 ---
 
+import InteractiveTriBoolPlayground from '../../../components/visuals/InteractiveTriBoolPlayground.astro';
+
 **What you'll learn:** where the shared robot payload types live (`retriever.types.*`), that each is already an `@io` type you can drop straight onto a Flow port, and why type *identity* — not just field shape — is the contract.
 
 There is one canonical home for standard payloads: **`retriever.types`**, shipped with the runtime. Anything that runs Retriever — examples, Hub modules, GoldenRetriever — imports these classes directly, so two components that both say `PoseStamped` mean the *same class*, not two look-alikes.
@@ -18,6 +20,12 @@ There is one canonical home for standard payloads: **`retriever.types`**, shippe
 | `retriever.types.tribool` | `TriBool` (`TRUE`, `FALSE`, `UNKNOWN`, Kleene `&`, `\|`, `~`, `>>`, fail-closed `bool()`) |
 | `retriever.types.data` | `Event`, `EventBuffer`, `MultiStreamBuffer`, `DataSpec`, `StreamSpec`, `JoinPolicy`, `WindowPolicy`, `DatasetManifest`, `EpisodeManifest`, `LineageRef` |
 | `retriever.types` (root) | `StreamId`, `SchemaRef`, `ClockDomain`, `TriBool` — stream identity, schema primitives, and three-valued truth |
+
+## Interactive three-valued logic (`TriBool`)
+
+`TriBool` represents `TRUE`, `FALSE`, and missing `UNKNOWN` without silently coercing missing evidence into `False`:
+
+<InteractiveTriBoolPlayground />
 
 ## Use them directly as Flow ports
 

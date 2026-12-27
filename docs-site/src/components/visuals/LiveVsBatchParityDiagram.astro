@@ -1,0 +1,245 @@
+---
+// Interactive 2-tab parity explainer: explicit Boolean operands & missing-sensor safety.
+const uid = `lb-parity-${Math.random().toString(36).slice(2, 8)}`;
+---
+<div class="lb-vis" data-visual="live-vs-batch" id={uid}>
+  <div class="lb-head">
+    <div>
+      <p class="lb-kicker">Interactive Semantic Safety · Live &amp; Step vs Batch Replay</p>
+      <h4 class="lb-title">How a live rule and a batch read numbers and gaps</h4>
+    </div>
+    <div class="lb-tabs" role="tablist" aria-label="Parity topic">
+      <button type="button" class="lb-tab is-active" data-tab="operands" role="tab" aria-selected="true">1. Explicit Boolean operands</button>
+      <button type="button" class="lb-tab" data-tab="missing" role="tab" aria-selected="false">2. Missing-sensor safety</button>
+    </div>
+  </div>
+
+  <div data-panel="operands">
+    <div class="lb-sub-bar" role="group" aria-label="Operand test pattern">
+      <button type="button" class="lb-pill-btn is-active" data-case="flag0">Numeric 0/1 flag (<code>x = [1, 0, 1]</code>)</button>
+      <button type="button" class="lb-pill-btn" data-case="negm">Negative margin (<code>speed = 3, limit = 1 &rArr; -2</code>)</button>
+      <button type="button" class="lb-pill-btn" data-case="zero">Signed zero margin (<code>m = 0.0</code>, <code>-m</code> vs <code>~</code>)</button>
+    </div>
+    <div class="lb-cards" data-readout="operands-cards"></div>
+  </div>
+
+  <div data-panel="missing" hidden>
+    <div class="lb-sub-bar" role="group" aria-label="Missing trace test pattern">
+      <button type="button" class="lb-pill-btn is-active" data-mcase="gap_first">Gap before reading (<code>force = [NaN, 3.0]</code>)</button>
+      <button type="button" class="lb-pill-btn" data-mcase="gap_fault">Gap then spike (<code>force = [3.0, NaN, 8.0, 2.0, 3.0]</code>)</button>
+    </div>
+    <div class="lb-table-wrap">
+      <table class="lb-tbl" data-readout="missing-table"></table>
+    </div>
+  </div>
+</div>
+
+<script>
+  import pictures from '../../data/rule-pictures.json';
+
+  (() => {
+    const OPERAND_CASES = {
+      flag0: {
+        badCode: 'flag & True  /  ~flag  /  flag.held_for(1)',
+        badNote: '<strong>Live and step count a nonzero number as true. Batch raises TypeError.</strong> Write the comparison to use one rule in all three.',
+        goodCode: 'flag.ne(0) & True  /  ~flag.ne(0)  /  flag.ne(0).held_for(1)',
+        live: '[True, False, True] / [False, True, False] / [False, False, False]',
+        step: '[True, False, True] / [False, True, False] / [False, False, False]',
+        batch: '[1, 0, 1] / [0, 1, 0] / [0, 0, 0]',
+      },
+      negm: {
+        badCode: 'speed.margin_below(1).latch()  /  sequence(m, speed >= 0)',
+        badNote: '<strong>Live counts the margin -2 as true. Batch raises TypeError.</strong> Compare the margin with 0 first. The step compiler cannot compile a margin yet.',
+        goodCode: '(speed.margin_below(1) >= 0).latch()  |  m.sustained_for(1)',
+        live: '[False, False, False]  |  [-inf, -2.0, -2.0]',
+        step: 'StepCompileError (no margins yet)',
+        batch: '[0, 0, 0]  |  lo=[-inf,-2,-2] truth=[0,0,0]',
+      },
+      zero: {
+        badCode: '(-m) & True   vs   ~(m >= 0)',
+        badNote: '<strong>Arithmetic vs logical negation stay distinct:</strong> <code>-m</code> flips numeric sign while preserving satisfied zero; <code>~(m &gt;= 0)</code> is logical negation.',
+        goodCode: '(-m) >= 0  (preserves zero)   |   ~(m >= 0)  (rejects zero)',
+        live: '[True, True, True]  |  [False, False, False]',
+        step: '[True, True, True]  |  [False, False, False]',
+        batch: '[1, 1, 1]  |  [0, 0, 0]',
+      },
+    };
+
+    const MISSING_CASES = pictures.gaps;
+
+    const roots = document.querySelectorAll('[data-visual="live-vs-batch"]');
+    roots.forEach((root) => {
+      if (root.dataset.bound === '1') return;
+      root.dataset.bound = '1';
+
+      let tab = 'operands';
+      let opCase = 'flag0';
+      let mCase = 'gap_first';
+
+      const tabBtns = root.querySelectorAll('[data-tab]');
+      const opBtns = root.querySelectorAll('[data-case]');
+      const mBtns = root.querySelectorAll('[data-mcase]');
+      const pOperands = root.querySelector('[data-panel="operands"]');
+      const pMissing = root.querySelector('[data-panel="missing"]');
+      const cardsEl = root.querySelector('[data-readout="operands-cards"]');
+      const tblEl = root.querySelector('[data-readout="missing-table"]');
+
+      const render = () => {
+        pOperands.hidden = tab !== 'operands';
+        pMissing.hidden = tab !== 'missing';
+
+        const c = OPERAND_CASES[opCase];
+        cardsEl.innerHTML = `
+          <div class="lb-card lb-warn">
+            <span class="lb-tag">Raw / ambiguous form</span>
+            <pre><code>${c.badCode}</code></pre>
+            <p>${c.badNote}</p>
+          </div>
+          <div class="lb-card lb-ok">
+            <span class="lb-tag">Explicit Boolean / safe form</span>
+            <pre><code>${c.goodCode}</code></pre>
+            <ul class="lb-agree">
+              <li><strong>Live <code>.at(t)</code>:</strong> <code>${c.live}</code></li>
+              <li><strong>Step runtime:</strong> <code>${c.step}</code></li>
+              <li><strong>Batch eval:</strong> <code>${c.batch}</code></li>
+            </ul>
+          </div>
+        `;
+
+        const { rows } = MISSING_CASES[mCase];
+        tblEl.innerHTML = `
+          <thead><tr><th>Expression</th><th>Live <code>.at(t)</code></th><th>Batch <code>evaluate_batch</code></th><th>Takeaway</th></tr></thead>
+          <tbody>
+            ${rows
+              .map(
+                (r) =>
+                  `<tr><td><code>${r.expr}</code></td><td><code>${r.live}</code></td><td><code>${r.batch}</code></td><td>${r.status}</td></tr>`
+              )
+              .join('')}
+          </tbody>
+        `;
+      };
+
+      tabBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          tab = btn.dataset.tab;
+          tabBtns.forEach((b) => {
+            const act = b === btn;
+            b.classList.toggle('is-active', act);
+            b.setAttribute('aria-selected', String(act));
+          });
+          render();
+        });
+      });
+
+      opBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          opCase = btn.dataset.case;
+          opBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+          render();
+        });
+      });
+
+      mBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          mCase = btn.dataset.mcase;
+          mBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+          render();
+        });
+      });
+
+      render();
+    });
+  })();
+</script>
+
+<style>
+  .lb-vis {
+    margin: 1.5rem 0;
+    padding: 1.15rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 16px;
+    background: var(--sl-color-bg-nav);
+  }
+  .lb-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-bottom: 0.9rem;
+  }
+  .lb-kicker {
+    margin: 0 0 0.2rem;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--sl-color-text-accent);
+  }
+  .lb-title { margin: 0; font-size: 1rem; color: var(--sl-color-white); }
+  .lb-tabs, .lb-sub-bar { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+  .lb-sub-bar { margin-bottom: 0.85rem; }
+  .lb-tab, .lb-pill-btn {
+    min-height: 2.75rem;
+    padding: 0.4rem 0.75rem;
+    border-radius: 10px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    color: var(--sl-color-gray-2);
+    font-size: 0.83rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .lb-tab.is-active, .lb-pill-btn.is-active {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent-low);
+    color: var(--sl-color-accent-high);
+  }
+  .lb-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 0.8rem;
+  }
+  .lb-vis :global(.lb-card) {
+    padding: 0.85rem;
+    border-radius: 12px;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-bg);
+    font-size: 0.84rem;
+  }
+  .lb-vis :global(.lb-warn) {
+    border-left: 3px solid #e11d48;
+  }
+  .lb-vis :global(.lb-ok) {
+    border-left: 3px solid #10b981;
+  }
+  .lb-vis :global(.lb-tag) {
+    display: inline-block;
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-bottom: 0.45rem;
+    color: var(--sl-color-gray-3);
+  }
+  .lb-vis :global(.lb-card pre) {
+    margin: 0 0 0.55rem;
+    padding: 0.5rem 0.65rem;
+    border-radius: 8px;
+    overflow-x: auto;
+  }
+  .lb-vis :global(.lb-agree) {
+    margin: 0;
+    padding-left: 1.1rem;
+    line-height: 1.55;
+  }
+  .lb-table-wrap { overflow-x: auto; }
+  .lb-tbl { width: 100%; border-collapse: collapse; margin: 0; font-size: 0.83rem; }
+  .lb-tbl :global(th), .lb-tbl :global(td) {
+    padding: 0.55rem 0.6rem;
+    border: 1px solid var(--sl-color-gray-5);
+    text-align: left;
+  }
+  .lb-tbl :global(thead th) { background: var(--sl-color-bg); }
+</style>

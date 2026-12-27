@@ -3,6 +3,8 @@ title: Temporal Rules
 description: Write a rule over time once with retriever.temporal, sample it live, and check it on finished recordings.
 ---
 
+import LiveVsBatchParityDiagram from '../../../components/visuals/LiveVsBatchParityDiagram.astro';
+
 Write a rule once with `retriever.temporal`. Sample it in a live program, or check it on finished recordings.
 
 The rules need NumPy:
@@ -107,6 +109,8 @@ For example, `always(force <= 5)` fails for the readings `[nan, 3, 8]`, and is u
 - If a violation must stay certain after a gap, compare first, as in `eventually((force >= 4).sustained_for(1.0))`.
 - `prev()` without an initial value starts with a gap. For a flag, give the initial value, as in `closed.prev(False)`. A rate has no neutral initial value. Write `(Behavior.time() <= t0) | (abs(x - x.prev()) <= limit)`, where `t0` is the first time. It is unknown if the first reading is lost.
 - In a batch, `is_set()` and `is_missing()` test a signal. On a calculated value they raise `TypeError`.
+
+<LiveVsBatchParityDiagram />
 
 ## 3. What a batch accepts
 
