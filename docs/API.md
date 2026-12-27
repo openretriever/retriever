@@ -443,10 +443,20 @@ match 2
 
 ---
 
-## 12) Three-valued truth and rules over time (`retriever.types`, `retriever.temporal`)
+## 12) Three-valued truth and rules over time (`retriever.types`, `retriever.temporal`, `retriever.verify`)
 
 - `retriever.types.TriBool`: `TRUE`, `FALSE` or `UNKNOWN`, with `&`, `|`, `~`, `>>`, `from_pair`, `to_pair`, `from_optional` and `to_optional`. `bool(UNKNOWN)` raises `TypeError`.
 - `retriever.temporal`, live and in a batch: `always`, `eventually`, `once_within`, `implies`, `since`, `sustained_until`, `held_for`, `sequence`, `in_order`.
 - `retriever.temporal`, for finished recordings: `until`, `first`, `first_before`, `input_signal`, `evaluate_batch`, `prepare_clock`, `TemporalBatchResult`, `TruthArray`. Array libraries: `retriever.temporal.backends`.
+- `retriever.verify`: `Checks`, `CheckSuite`, `CheckReport`, `Violation`, `StageAutomaton`, `Transition`, `compile_spec_table`, `packs`, `adapters`.
 
-Guide: `docs/guide_rules.md`.
+```py
+import retriever.verify as rv
+
+checks = rv.Checks("bounds")
+checks.require("ok", checks.signal("x").between(0.0, 2.0))
+report = checks.suite().evaluate({"x": [[1.0, 1.5], [1.0, 3.0]]}, [0.0, 0.5])
+assert report.lane_verdicts == (True, False)
+```
+
+Guides: `docs/guide_rules.md`, `docs/guide_verify.md` and `docs/design_temporal_verify.md`.

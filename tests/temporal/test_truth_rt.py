@@ -127,7 +127,7 @@ def test_scalar_type_does_not_import_array_libraries():
             """
 import sys
 from retriever.types import TriBool
-assert not {"numpy", "torch", "jax", "retriever.temporal"} & sys.modules.keys()
+assert not {"numpy", "torch", "jax", "retriever.temporal", "retriever.verify"} & sys.modules.keys()
 assert (TriBool.UNKNOWN & False) is TriBool.FALSE
 assert (True | TriBool.UNKNOWN) is TriBool.TRUE
 assert (False >> TriBool.UNKNOWN) is TriBool.TRUE

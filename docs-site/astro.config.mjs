@@ -80,6 +80,8 @@ addEventListener('DOMContentLoaded', () => {
             { label: 'Flow', slug: 'concepts/flow' },
             { label: 'Time and Sync', slug: 'concepts/time-and-sync' },
             { label: 'Temporal Rules', slug: 'concepts/temporal-rules' },
+            { label: 'Temporal Verification', slug: 'concepts/temporal-verification' },
+            { label: 'Verification Design', slug: 'concepts/verification-design' },
             { label: 'Streams as Values', slug: 'concepts/streams' },
             { label: 'Connecting to Simulators', slug: 'concepts/simulators' },
             { label: 'Runtime', slug: 'concepts/runtime' },

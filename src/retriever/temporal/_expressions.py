@@ -79,9 +79,10 @@ class _First:
 
 
 def _operand(op, value):
-    """Give a flag. A name denotes a Boolean signal."""
+    """Give a flag. A name denotes a Boolean signal, and an event its pulse."""
     if isinstance(value, str):
         value = input_signal(value, dtype=bool)
+    value = getattr(value, "pulse", value)
     if not isinstance(value, Behavior):
         raise TypeError(f"{op} needs a stream expression or a signal name")
     return _flag(op, value)

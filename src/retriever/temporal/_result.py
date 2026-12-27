@@ -51,6 +51,7 @@ class TemporalBatchResult:
     rule_first_violation_tick: dict = field(default_factory=dict)
     rule_first_violation_time: dict = field(default_factory=dict)
     backend: str = "numpy"
+    rule_causes: dict = field(default_factory=dict)
 
     def truth_for(self, name="rule"):
         """View a rule's sample codes as elementwise three-valued truth."""
@@ -81,7 +82,12 @@ class TemporalBatchResult:
         for f in fields(self):
             key = f.name
             x = getattr(self, key)
-            if not include_traces and key in {
+            if key == "rule_causes":
+                data[key] = {
+                    name: protocol.causes(data["verdicts"][name])
+                    for name, protocol in x.items()
+                }
+            elif not include_traces and key in {
                 "values",
                 "values_lo",
                 "values_hi",
@@ -111,7 +117,7 @@ def summarize(a, names, times, active, valid, reductions, evaluate, smooth):
     ``valid`` is a flag on the device for times that the host does not know, or None.
     With invalid times, each value is unknown.
     """
-    from ._interval import as_margin, widen
+    from ._interval import Signal, as_margin, widen
 
     xp = a.xp
     b, n = active.shape
@@ -138,24 +144,41 @@ def summarize(a, names, times, active, valid, reductions, evaluate, smooth):
         n - 1 - a.arg(a.flip(active)) if n and "final" in reductions.values() else None
     )
     for idx, name in enumerate(names):
-        # A number is a margin, so zero passes.
-        x = widen(a, as_margin(a, evaluate(name)), None if valid is None else ~valid)
-        holds, fails = x.lo >= 0, x.hi < 0
-        known = active & (holds | fails)
-        values = a.where(holds, x.lo, a.where(fails, x.hi, nan))
-        out.values_lo[name], out.values_hi[name] = x.lo, x.hi
-        out.truth[name] = a.codes(holds, fails)
-        out.values[name] = values
-        out.unknown_count[name] = a.sum(active & ~known)
-        if smooth is not None:
-            softened = as_margin(a, smooth(name))
-            v = a.where(holds, softened.lo, softened.hi)
-            out.values[name] = a.where(xp.isfinite(v) & xp.isfinite(values), v, values)
+        x = evaluate(name)
+        if not isinstance(x, Signal):
+            if reductions[name] != "all":
+                raise ValueError("a stage protocol must cover the whole trace")
+            # The fused kernel emits a lane summary. Never manufacture a
+            # per-tick trace or assign the worst margin to the first violation.
+            r = x.result
+            out.rule_causes[name] = x
+            sure = has if valid is None else has & valid
+            lo, hi = a.where(sure, r.margin_lo, -inf), a.where(sure, r.margin_hi, inf)
+            worst, observed = missing, high
+            yes, no = sure & (r.verdict == 1), sure & (r.verdict == 0)
+            first = a.where(sure, r.first_violation_tick, -1)
+            out.unknown_count[name] = a.where(sure, r.unknown_count, n)
+        else:
+            # A number is a margin, so zero passes.
+            x = widen(a, as_margin(a, x), None if valid is None else ~valid)
+            holds, fails = x.lo >= 0, x.hi < 0
+            known = active & (holds | fails)
+            values = a.where(holds, x.lo, a.where(fails, x.hi, nan))
+            out.values_lo[name], out.values_hi[name] = x.lo, x.hi
+            out.truth[name] = a.codes(holds, fails)
+            out.values[name] = values
+            out.unknown_count[name] = a.sum(active & ~known)
+            if smooth is not None:
+                softened = as_margin(a, smooth(name))
+                v = a.where(holds, softened.lo, softened.hi)
+                out.values[name] = a.where(
+                    xp.isfinite(v) & xp.isfinite(values), v, values
+                )
         if not n:
             lo = hi = observed = high
             worst = first = missing
             yes = no = has
-        else:
+        elif isinstance(x, Signal):
             if reductions[name] == "final":
                 lo = a.where(has, a.pick(x.lo, last), inf)
                 hi = a.where(has, a.pick(x.hi, last), inf)

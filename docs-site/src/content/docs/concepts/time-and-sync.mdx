@@ -5,7 +5,7 @@ description: How Retriever handles multi-rate robot systems without pretending t
 
 **What you'll learn:** how a graph decides *when* each Flow runs (clocks) and *which upstream record* it consumes (sync policies) — the two knobs that let cameras, controllers, and slow policies coexist without a shared timestep.
 
-> For rules over time, live and on recordings, see [Temporal Rules](/concepts/temporal-rules/).
+> For rules over time, live and on recordings, see [Temporal Rules](/concepts/temporal-rules/). For named checks on recorded traces, see [Temporal Verification](/concepts/temporal-verification/).
 
 Robots do not run on one global step. Cameras stream, controllers run fast, planners block, policies have variable latency, operators intervene at irregular times. Retriever makes that explicit with two independent decisions per Flow:
 

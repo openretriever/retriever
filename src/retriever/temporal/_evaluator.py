@@ -47,14 +47,15 @@ _SYMBOLS = _OP_SYMBOLS | {"not": "~", "neg": "-", "latch": "latch (or sequence)"
 # These use a flag as the number 1 or 0.
 _NUMERIC = _COMPARISONS | frozenset(
     ("add", "sub", "mul", "truediv", "neg", "abs", "between")
-    + ("margin_above", "margin_below")
+    + ("margin_above", "margin_below", "stage_protocol")
 )
 # These read each operand as true or false.
 _LOGIC = frozenset(
     ("and", "or", "not", "latch", "held_for", "always", "eventually", "since", "until")
 )
 _PRESENCE = frozenset(("is_set", "is_missing"))
-_TESTS = _COMPARISONS | _LOGIC | _PRESENCE | {"between"}
+_TESTS = _COMPARISONS | _LOGIC | _PRESENCE
+_TESTS |= {"between", "stage_protocol"}
 # A live result of these is a float, also for integers.
 _FLOATS = frozenset(
     ("truediv", "margin_above", "margin_below", "window_min", "window_max")
@@ -395,7 +396,12 @@ def _held(a, clock, nodes, readings, types):
     held = {}
     for key, node in nodes.items():
         op, params = node.expr.op, node.expr.params
-        if op == "on":
+        if op == "stage_protocol":
+            table = params["table"]
+            held[key] = (
+                table if is_jax(table.params) else table.to(a.device, backend="jax")
+            )
+        elif op == "on":
             _check_schedule(clock, params["schedule"])
         elif op == "sampled":
             flag = types[key] == "b"
@@ -474,6 +480,12 @@ class _Graph:
                 as_number(a, x) if k == "b" else x
                 for x, k in zip(args, kinds, strict=True)
             ]
+        if expr.op == "stage_protocol":
+            params = dict(expr.params)
+            table = params.pop("table")
+            # The table brings its own scan, so this package never imports it.
+            table = self.held.get(id(node), table)
+            return table._scan_protocol(a, args, **params)
         if expr.op == "prev":
             first, known = constant(a, expr.params["initial"], kind == "b")
             first = read(a, first, (len(args[0].lo), 1), kind == "b", known)
@@ -503,8 +515,8 @@ def _stage_signals(a, signals, readings, types):
 
 
 def storage(x):
-    """Give the array of a signal. A truth array holds codes."""
-    return getattr(x, "codes", x)
+    """Give the array of a signal."""
+    return x.values if isinstance(x, Readings) else getattr(x, "codes", x)
 
 
 def _active_flags(raw):
@@ -600,9 +612,17 @@ def evaluate_batch(
             "a rule with until() takes no active mask, because until() would look past the "
             "end of a shorter recording. Check recordings of each length in their own call"
         )
+    tables = [
+        node.expr.params["table"]
+        for node in nodes.values()
+        if node.expr.op == "stage_protocol"
+    ]
+    if tables and (active is not None or mode != "exact"):
+        raise ValueError("protocols require complete, unmasked traces in exact mode")
     reductions = _reductions(rules, aggregation)
     inputs = [
         *map(storage, signals.values()),
+        *(table.params for table in tables),
         active,
         times._times if isinstance(times, Clock) else times,
     ]

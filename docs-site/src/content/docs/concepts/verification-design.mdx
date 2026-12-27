@@ -1,0 +1,65 @@
+---
+title: Verification Design
+description: Why Retriever uses three-valued TriBool truth, disjoint (is_true, is_false) masks, explicit Boolean discipline, and optional NumPy/PyTorch/JAX backends.
+---
+
+**What you'll learn:** why IEEE-754 `NaN` comparisons break negated robot safety rules, how the pair `(is_true, is_false)` keeps CPU, CUDA, and XLA scans branchless, and why live rules and batch checks share one language.
+
+## 1. Two layers, one expression language
+
+Live monitors and checks of recorded traces ask the same questions, for example whether the contact force stayed within limits until release. Two languages for them would differ at clock boundaries and missing readings. So there is one language in two packages. `retriever.temporal` holds the [rules over time](/concepts/temporal-rules/), and most of them run live and in a batch. `retriever.verify` builds [named checks, stages and reports](/concepts/temporal-verification/) on them.
+
+The batch evaluator refuses some methods of `Behavior`, such as `clip`, `select`, `default`, `scan` and `rising`.
+`step_program` compiles only some of them for live use, and raises `StepCompileError` for the rest.
+[Running a rule live](/concepts/temporal-rules/#running-a-rule-live) lists both groups.
+
+### Missing readings
+
+A rule means the same in both, except that a batch verdict can be unknown, for example at a gap. A live rule reads what it has so far,
+and a batch must be right for each possible reading. The evaluator therefore computes with sets. Each value is an
+interval, or a pair of flags for "surely true" and "possibly true", that contains the live value and the value for each
+possible reading in place of a gap. [Gaps](/concepts/temporal-rules/#gaps) gives the rule and an example.
+
+## 2. Three-valued logic (`TriBool`) and the pair `(is_true, is_false)`
+
+### Why two-valued checks break on real telemetry
+
+Standard floating-point comparisons misclassify missing readings (`NaN`) and `None`:
+
+- In IEEE-754 arithmetic, `NaN <= 12.0` returns `False`. Negating an unguarded expression (`~(force <= 12.0)`) silently turns missing data into `True`, triggering spurious faults or — inside negated obligations — a **false pass**.
+
+`retriever.types.TriBool` models three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`) with fail-closed `bool()` conversion:
+
+- `FALSE & UNKNOWN -> FALSE`, `TRUE | UNKNOWN -> TRUE`, `~UNKNOWN -> UNKNOWN`, and `FALSE >> UNKNOWN -> TRUE`.
+- `bool(value)` raises `TypeError` on `TriBool.UNKNOWN` and on `TruthArray`, forcing explicit `.is_true`, `.is_false`, or `.to_optional()` inspection at host control boundaries.
+
+### Why `(is_true, is_false)` and not `(value, is_known)`
+
+`TruthArray` stores one `int8` code for each time, 1, 0 or -1. Its masks `is_true` and `is_false` are never both true:
+
+| Logical state | `(is_true, is_false)` | Meaning |
+| --- | --- | --- |
+| `TriBool.TRUE` | `(True, False)` | Measured evidence confirms the predicate holds |
+| `TriBool.FALSE` | `(False, True)` | Measured evidence refutes the predicate |
+| `TriBool.UNKNOWN` | `(False, False)` | Missing or masked reading; neither confirmed nor refuted |
+
+1. **No branches in a scan:** Negation swaps the two masks. `always` is a prefix minimum and `eventually` a prefix maximum, once for "surely true" and once for "possibly true".
+2. **Symmetric planning aside:** When compiled alongside discrete state models, separating positive knowledge `(known_true p)` and negative knowledge `(known_false p)` avoids negative preconditions while representing missing evidence uniformly when neither predicate holds.
+
+| Mechanism | Three-valued operators (`~`, `&`, `\|`, `>>`) | Fail-closed `bool()` | Vectorized NumPy / PyTorch / JAX | Symmetric dual state |
+| --- | --- | --- | --- | --- |
+| Python `bool` / `None` | Manual helpers | No (`bool(None)` is `False`) | No | Asymmetric |
+| `numpy.ma.MaskedArray` | Partial | Masked values can coerce | CPU NumPy only | Value + mask |
+| `torch.masked.MaskedTensor` | Mask propagation only | Raises outside masked ops | PyTorch only | Value + mask |
+| Raw `NaN` floats | Unsafe (`NaN` flips under `~`) | Silently `False` | Manual per operator | Breaks under negation |
+| **`TriBool` / `TruthArray`** | **Exact `&`, `\|`, `~`, `>>`** | **Yes (`TypeError` on `UNKNOWN`)** | **Yes (`numpy`, `torch`, `jax`)** | **Yes (`(is_true, is_false)`)** |
+
+## 3. Array backends and optional dependencies
+
+The `ArrayBackend` and `ArrayOps` interfaces live in `retriever.temporal.backends`.
+
+- **NumPy** is the default CPU evaluator. It validates clocks and reports each lane's verdict, violation tick, rule, robot and stage.
+- **`torch` (optional `cpu` / `cuda`):** Evaluates dense temporal rules on PyTorch tensors and compiles heterogeneous multi-task `StageAutomaton` state tables via `CompiledSpecTable` (with C++ and optional CUDA kernels when available).
+- **`jax` (optional `>= 0.10.2`, `jax:cpu` / `jax:gpu`):** Compiles temporal specs and `CompiledSpecTable` scans under `jax.jit` with associative scans and zero host transfers during device execution.
+
+All backends evaluate the same check definitions on validated `TraceBatch` inputs. An input that NumPy refuses can be unknown on a device, and JAX needs `jax_enable_x64`. [What a batch accepts](/concepts/temporal-rules/#3-what-a-batch-accepts) lists these cases.

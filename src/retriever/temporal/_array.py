@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device-bound operations for temporal scans."""
+"""Device-bound operations for temporal and stage scans."""
 
 from __future__ import annotations
 
@@ -153,7 +153,7 @@ class Arrays:
         return x.astype(dtype, copy=False)
 
     def stage(self, x, dtype=None):
-        """The explicit host-to-device boundary for inputs."""
+        """The explicit host-to-device boundary for inputs and static tables."""
         if np.ma.is_masked(x):
             raise TypeError("an array with masked values cannot move to a device")
         if not hasattr(x, "dtype"):
@@ -230,6 +230,19 @@ class Arrays:
                 x = x.to(self.xp.int32)
             return (self.xp.argmin if minimum else self.xp.argmax)(x, dim=-1)
         return (self.xp.argmin if minimum else self.xp.argmax)(x, axis=-1)
+
+    def fold_time(self, step, state, samples):
+        """Reduce a fixed-width record stream without saving state history."""
+        n = samples.shape[-2]
+        if self.jax:
+            from jax import lax
+
+            return lax.scan(
+                lambda s, item: (step(s, item), None), state, (self.ticks(n), samples)
+            )[0]
+        for t in range(n):
+            state = step(state, (t, samples[:, t]))
+        return state
 
     def pick(self, rows, index):
         if self.torch:
