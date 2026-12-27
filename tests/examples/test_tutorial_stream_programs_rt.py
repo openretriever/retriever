@@ -26,11 +26,14 @@ HAS_TORCH = find_spec("torch") is not None
             5, "torch_batch_rows",
             marks=pytest.mark.skipif(not HAS_TORCH, reason="PyTorch is not installed"),
         ),
+        (6, "rule_live_and_recorded"),
     ],
 )
 def test_stream_program_tutorial_matches_expected_output(number: int, slug: str) -> None:
     script = TUTORIAL_ROOT / "i_stream_programs" / f"{number:02d}_{slug}.py"
-    expected_file = TUTORIAL_ROOT / "expected_outputs" / f"{number + 40:03d}_{slug}.md"
+    # The simulator tutorial has number 046.
+    page = number + 40 if number < 6 else number + 41
+    expected_file = TUTORIAL_ROOT / "expected_outputs" / f"{page:03d}_{slug}.md"
     console_blocks = re.findall(
         r"^```text\n(.*?)^```$",
         expected_file.read_text(encoding="utf-8"),

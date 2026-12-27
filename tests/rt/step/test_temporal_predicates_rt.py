@@ -76,3 +76,44 @@ def test_selected_predicates_keep_three_valued_reduction():
     mask = Behavior.sampled(times, [[True, True]] * 3)
     expr = Behavior.sampled(times, [[False, math.nan], [True, math.nan], [True, True]])
     compare(mask.each(expr), times, [False, None, True])
+
+
+NUMBERS = {
+    "scalar": [-2., 0., 1., None, 0.5],
+    "zero one": [1, 0, 1, 1, 0],
+    "no zero": [1., -3., math.nan, 2., 1.],
+    "array": [[1., 0.], [-1., math.nan], None, [0., 2.], [1., 1.]],
+}
+
+
+@pytest.mark.parametrize("name", NUMBERS)
+def test_a_number_counts_as_true_unless_it_is_zero(name):
+    times = [0., 1., 2., 3., 4.]
+    x = Behavior.sampled(times, NUMBERS[name])
+    flag = x.ne(0)
+    rules = {
+        "and": lambda v: v & flag.prev(True),
+        "or": lambda v: v | flag.prev(False),
+        "not": lambda v: ~v,
+        "latch": lambda v: v.latch(),
+        "reset": lambda v: flag.prev(True).latch(reset=v),
+        "held_for": lambda v: v.held_for(1.),
+        "sequence": lambda v: sequence(v, v),
+        "always": always,
+    }
+    for name, rule in rules.items():
+        number, same = rule(x), rule(flag)
+        assert (number.dtype, number.shape) == (same.dtype, same.shape), name
+        want = [repr(same.at(t)) for t in times]
+        assert [repr(number.at(t)) for t in times] == want, name
+        for schedule in ("own", "tick"):
+            got = step_program(number, schedule=schedule).replay(times)[1]
+            assert [repr(v) for v in got] == want, name
+
+
+def test_always_on_numbers_is_a_boolean():
+    times = [0., 1., 2., 3.]
+    compare(always(Behavior.sampled(times, [-2., 1., None, 0.])), times, [True, True, None, False])
+    untyped = Behavior.sampled(times, [1, 0, 1, 1]).apply(float)
+    assert untyped.dtype is None
+    assert [always(untyped).at(t) for t in times] == [True, False, False, False]

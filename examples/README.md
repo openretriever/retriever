@@ -45,6 +45,7 @@ The tutorial tree is organized by topic:
 - `f_policy_backends`
 - `g_operations_interfaces`
 - `h_release_readiness`
+- `i_stream_programs` — start with `06_rule_live_and_recorded.py` for rules over time
 
 See also:
 

@@ -79,6 +79,7 @@ addEventListener('DOMContentLoaded', () => {
             { label: 'Why Retriever', slug: 'concepts/why-retriever' },
             { label: 'Flow', slug: 'concepts/flow' },
             { label: 'Time and Sync', slug: 'concepts/time-and-sync' },
+            { label: 'Temporal Rules', slug: 'concepts/temporal-rules' },
             { label: 'Streams as Values', slug: 'concepts/streams' },
             { label: 'Connecting to Simulators', slug: 'concepts/simulators' },
             { label: 'Runtime', slug: 'concepts/runtime' },

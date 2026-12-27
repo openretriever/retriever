@@ -189,10 +189,11 @@ Conjunction of all scheduled observations so far (missing before the first).
 
 A false observation latches failure. A missing observation leaves the
 verdict unknown until a failure proves it false.
+`within=d` limits it to the last `d` seconds.
 
 ```python
 from retriever import Behavior
-from retriever.flow import always
+from retriever.temporal import always
 
 times = [0, 1, 2, 3]
 positive = Behavior.sampled(times, [1.0, float("nan"), 0.0, 1.0]) > 0
@@ -209,7 +210,7 @@ never advance a stage; a completed stage remains complete.
 
 ```python
 from retriever import Behavior
-from retriever.flow import sequence
+from retriever.temporal import sequence
 
 times = [0, 1, 2, 3]
 ready = Behavior.sampled(times, [True, False, False, False])
@@ -439,3 +440,13 @@ print(result.status, result.compared)
 1.0 8
 match 2
 ```
+
+---
+
+## 12) Three-valued truth and rules over time (`retriever.types`, `retriever.temporal`)
+
+- `retriever.types.TriBool`: `TRUE`, `FALSE` or `UNKNOWN`, with `&`, `|`, `~`, `>>`, `from_pair`, `to_pair`, `from_optional` and `to_optional`. `bool(UNKNOWN)` raises `TypeError`.
+- `retriever.temporal`, live and in a batch: `always`, `eventually`, `once_within`, `implies`, `since`, `sustained_until`, `held_for`, `sequence`, `in_order`.
+- `retriever.temporal`, for finished recordings: `until`, `first`, `first_before`, `input_signal`, `evaluate_batch`, `prepare_clock`, `TemporalBatchResult`, `TruthArray`. Array libraries: `retriever.temporal.backends`.
+
+Guide: `docs/guide_rules.md`.

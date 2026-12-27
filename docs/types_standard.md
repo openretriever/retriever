@@ -13,6 +13,7 @@ two components that both say `PoseStamped` mean the *same class*.
 | `retriever.types.perception` | `Image2D`, `CompressedImage2D`, `CameraIntrinsics`, `PointCloud3D`, `BBox2D`, `Detection2D`, `DetectionBatch`, `SegmentationMask2D`, `PointTarget2D` |
 | `retriever.types.language` | `Caption`, `ReferringExpression`, `GroundedPhrase`, plan-text payloads |
 | `retriever.types.symbolic` | objects, skills, grounded-skill payloads |
+| `retriever.types.tribool` | `TriBool` (`TRUE`, `FALSE`, `UNKNOWN`, strong Kleene logic, fail-closed `bool()`) |
 | `retriever.types.data` | data-spec / event-stream contracts |
 | `retriever.types.schema` | `SchemaRef`, `StreamId`, `ClockDomain` |
 

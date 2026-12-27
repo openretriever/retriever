@@ -305,7 +305,9 @@ def test_graph_params_keep_a_fixed_schedule():
 def test_graph_kinds_cover_all_step_ops():
     import operator
 
-    from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE
+    from retriever.flow._op_kinds import _FOLDS, _FROZEN, _POINTWISE, _TEMPORAL_FOLDS
+    from retriever.rt.step import StepCompileError
+    from retriever.temporal import always, eventually, since
 
     x = Behavior.sampled([0], [1])
     b = x > 0
@@ -332,9 +334,18 @@ def test_graph_kinds_cover_all_step_ops():
     outputs = {stream.expr.op: stream for streams in by_kind.values() for stream in streams}
     program = step_program(outputs, schedule="tick")
     result = graph(outputs)
-    assert {node.op for node in program._nodes} == _POINTWISE | _FOLDS | {
+    rejected = (
+        x.margin_above(0), x.margin_below(0), x.window_min(1), x.window_max(1),
+        eventually(b), always(x, within=1), since(b, b), x.sustained_for(1),
+    )
+    for stream in rejected:
+        with pytest.raises(StepCompileError, match=stream.expr.op):
+            step_program(stream, schedule="tick")
+    rejected_ops = {stream.expr.op for stream in rejected}
+    assert _TEMPORAL_FOLDS <= rejected_ops
+    assert {node.op for node in program._nodes} | rejected_ops == (_POINTWISE | _FOLDS | _TEMPORAL_FOLDS | {
         "input", "time", "constant", "fold", _FROZEN,
-    }
+    })
     assert {
         name: result.nodes[i].kind for name, i in result.roots.items()
     } == {stream.expr.op: kind for kind, streams in by_kind.items() for stream in streams}

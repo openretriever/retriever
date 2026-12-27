@@ -1,5 +1,7 @@
 """Regression tests for the narrowed top-level `retriever` public API surface."""
 
+import subprocess
+import sys
 from importlib import import_module
 
 import pytest
@@ -51,6 +53,12 @@ def test_deprecated_top_level_exports_warn_and_resolve(name: str, target: tuple[
     assert resolved is canonical
 
 
+def test_a_star_import_of_flow_needs_no_numpy():
+    # NumPy is optional. None in sys.modules makes its import fail.
+    code = "import sys; sys.modules['numpy'] = None\nfrom retriever.flow import *\nFlow, always"
+    subprocess.run([sys.executable, "-B", "-c", code], check=True)
+
+
 def test_unknown_top_level_attribute_raises():
     with pytest.raises(AttributeError):
         _ = retriever.definitely_not_a_retriever_symbol
@@ -58,7 +66,7 @@ def test_unknown_top_level_attribute_raises():
 
 @pytest.mark.parametrize(
     "submodule_name",
-    ["registry", "storage", "sim", "rt", "config", "recording"],
+    ["registry", "storage", "sim", "temporal", "rt", "config", "recording"],
 )
 def test_lazy_submodule_namespaces_resolve_without_warning(submodule_name: str, recwarn):
     resolved = getattr(retriever, submodule_name)

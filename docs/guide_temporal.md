@@ -6,6 +6,8 @@ title: "Temporal Model: Clocks, Adapters & Sync Policies"
 
 This guide explains the **time + event model** used by the Retriever runtime. It covers **Sync Policies** (how to align data), **Adapters** (sampling strategies), and **Clocks** (execution triggers).
 
+> For rules over time, live and on recordings, see [Rules over Time](guide_rules.md).
+
 ## Overview
 
 In a multi-rate dataflow system, nodes run at different frequencies. A camera might produce images at 10Hz, while a robot controller expects commands at 200Hz.

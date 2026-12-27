@@ -836,9 +836,9 @@ def _k_running(node: _Node, t: float, args: List[_V], slot: Any, fire: bool, *,
     else:
         a, b = _scalar_operand(v), _scalar_operand(acc)
         kind = "max" if node.op == "running_max" else "min"
-        if _bv._int_pair(a, b):
-            r = np.asarray(int(max(a, b)) if kind == "max" else int(min(a, b)))
-            acc = _V(r, np.asarray(True), True)
+        exact = _bv.scalar_extreme(kind, b, a)
+        if exact is not None:
+            acc = _V(np.asarray(exact), np.asarray(True), True)
         else:
             fn = np.maximum if kind == "max" else np.minimum
             dv = _bv._weak_as(a, np.asarray(v.d), np.asarray(acc.d))

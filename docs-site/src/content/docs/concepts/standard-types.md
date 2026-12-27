@@ -15,8 +15,9 @@ There is one canonical home for standard payloads: **`retriever.types`**, shippe
 | `retriever.types.perception` | `Image2D`, `CompressedImage2D`, `EncodedVideo`, `CameraIntrinsics`, `PointCloud3D`, `BBox2D`, `Detection2D`, `DetectionBatch`, `SegmentationMask2D`, `PointTarget2D` (+ `validate_*`) |
 | `retriever.types.language` | `TextSpan`, `Caption`, `Prompt`, `ReferringExpression`, `GroundedPhrase`, `PlanStepText`, `PlanText` (+ `validate_*`) |
 | `retriever.types.symbolic` | `Object`, `ObjectType`, `Variable`, `Predicate`, `LiftedAtom`, `GroundAtom`, `State`, `Action`, `Option`, `ParameterizedOption`, `Task`, `SkillSignature`, `GroundedSkill` |
+| `retriever.types.tribool` | `TriBool` (`TRUE`, `FALSE`, `UNKNOWN`, Kleene `&`, `\|`, `~`, `>>`, fail-closed `bool()`) |
 | `retriever.types.data` | `Event`, `EventBuffer`, `MultiStreamBuffer`, `DataSpec`, `StreamSpec`, `JoinPolicy`, `WindowPolicy`, `DatasetManifest`, `EpisodeManifest`, `LineageRef` |
-| `retriever.types` (root) | `StreamId`, `SchemaRef`, `ClockDomain` — stream identity and schema primitives |
+| `retriever.types` (root) | `StreamId`, `SchemaRef`, `ClockDomain`, `TriBool` — stream identity, schema primitives, and three-valued truth |
 
 ## Use them directly as Flow ports
 
