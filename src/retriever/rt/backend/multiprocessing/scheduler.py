@@ -7,7 +7,7 @@ Sleep-based timing for Rate, connection.wait() for Trigger/Hybrid.
 import time
 from typing import Callable, Dict, Optional
 from multiprocessing.connection import wait as connection_wait
-from retriever.flow.clock import Clock, Rate, Trigger, Hybrid, Synchronized
+from retriever.flow.clock import Clock, Rate, Trigger, Hybrid, Synchronized, unsupported_clock_error
 from retriever.rt.backend._shared import check_arrival, check_synchronized
 from retriever.rt.backend.interface import Scheduler, ScheduleResult, Subscriber
 from retriever.error import RTError, ErrCode
@@ -86,7 +86,7 @@ class MPScheduler(Scheduler):
         elif isinstance(self.clock, Hybrid):
             return self._next_hybrid(inputs)
         else:
-            raise ValueError(f"Unknown clock type: {type(self.clock)}")
+            raise unsupported_clock_error(type(self.clock).__name__)
 
     def _next_rate(self, inputs: Dict[str, Subscriber]) -> ScheduleResult:
         """Sleep-based timing with drift correction."""

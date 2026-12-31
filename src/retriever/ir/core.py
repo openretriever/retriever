@@ -105,7 +105,7 @@ class IRNode:
     @staticmethod
     def instantiate_clock(config_dict: Dict[str, Any]) -> Clock:
         """Instantiate the runtime Clock object from config."""
-        from retriever.flow.clock import Rate, Trigger, Hybrid, Synchronized
+        from retriever.flow.clock import Rate, Trigger, Hybrid, Synchronized, unsupported_clock_error
         from retriever.error import FlowError, ErrCode
         
         try:
@@ -130,7 +130,7 @@ class IRNode:
                 if trig: params["trigger"] = trig
                 return Hybrid(**params)
             else:
-                raise FlowError(ErrCode.FLOW_CLOCK_INVALID, f"Unknown clock: {ctype}")
+                raise unsupported_clock_error(ctype)
         except Exception as e:
             raise FlowError(ErrCode.FLOW_CLOCK_INVALID, f"Clock load error: {e}")
 

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Union
 from retriever.flow.types import EventStream, TimedBuffer
 
 if TYPE_CHECKING:
+    from retriever.error import FlowError
     from retriever.flow.base import Flow
     from retriever.flow.temporal import TemporalFlow
 
@@ -34,6 +35,17 @@ class Clock(ABC):
         from retriever.flow.config import FlowConfig
         from retriever.flow.temporal import TemporalFlow
         return TemporalFlow(flow=flow, config=FlowConfig(clock=self))
+
+
+def unsupported_clock_error(clock_type: str) -> 'FlowError':
+    """FlowError for a clock no backend can schedule."""
+    from retriever.error import FlowError, ErrCode
+    return FlowError(
+        ErrCode.FLOW_CLOCK_INVALID,
+        f"{clock_type} is not supported by any execution backend; "
+        "use Rate, Tick, Trigger, Synchronized, or Hybrid",
+        clock=clock_type,
+    )
 
 
 @dataclass(init=False)
@@ -343,6 +355,8 @@ class AdaptiveRate(Clock):
     
     If step() takes longer than target period, slows down (respecting min_hz).
     If step() completes faster, speeds up (respecting max_hz).
+
+    Not implemented by any backend: rejected by Pipeline.validate().
     
     Range is validated at wiring time against Flow.rate_config.rate_range if:
     - rate_config.enforce_range is True, or
@@ -436,8 +450,7 @@ class EventClock(Clock):
     - Sensor thresholds (via `stream.filter(...)`)
     - Combined events (via `stream.merge(...)`)
     
-    Dora Support:
-    - Maps to standard Dora input triggers.
+    Not implemented by any backend: rejected by Pipeline.validate().
     """
     stream: EventStream
 
@@ -463,8 +476,7 @@ class TimelineClock(Clock):
     Attributes:
         timestamps: List of relative timestamps (seconds from start) when flow should run.
         
-    Dora Support:
-    - This would map to a series of one-shot timers or a complex timer schedule.
+    Not implemented by any backend: rejected by Pipeline.validate().
     """
     timestamps: List[float]
 
