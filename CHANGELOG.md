@@ -323,6 +323,9 @@ under "Changed" or "Breaking changes".
   empty list of missing names.
 - Real floating NaNs in stream graph parameters compare equal after pickle and
   deepcopy. Stream nodes support pickle and deep copy.
+- The `strict` execution policy compares `ResourceSpec.priority` and
+  `ResourceSpec.host_affinity`. It read removed `FlowConfig` fields before, so
+  resource mismatches never blocked grouping.
 - Preserve array shapes for empty values replayed from MCAP, and reject
   non-finite timestamps consistently across synchronization backends.
 
