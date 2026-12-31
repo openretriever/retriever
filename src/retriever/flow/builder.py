@@ -12,6 +12,7 @@ import warnings
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Type, Union
 
 from retriever.error import ErrCode, FlowError
+from retriever.flow.clock import Hybrid, Rate, Trigger, unsupported_clock_error
 from retriever.flow.graph import PipelineGraph
 
 if TYPE_CHECKING:
@@ -668,6 +669,13 @@ class PipelineBuilder:
         for node_id, node in flow_graph.nodes.items():
             handle = self.get_handle_for_node(node_id)
             flow_class = handle.flow.__class__
+
+            # composite wrappers ignore their own clock
+            clock = handle.config.clock
+            if not self._is_composite_flow_wrapper(handle.flow) and not isinstance(
+                clock, (Rate, Trigger, Hybrid)
+            ):
+                raise unsupported_clock_error(type(clock).__name__)
 
             init_config = handle.flow.init_config()
             if init_config is None:

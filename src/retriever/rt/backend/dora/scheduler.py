@@ -7,7 +7,7 @@ Non-blocking event-driven scheduling with external tick events.
 import time
 from typing import Dict, Any, Optional
 
-from retriever.flow.clock import Clock, Rate, Trigger, Hybrid
+from retriever.flow.clock import Clock, Rate, Trigger, Hybrid, unsupported_clock_error
 from retriever.rt.backend._shared import check_arrival, check_synchronized
 from retriever.rt.backend.interface import Scheduler, ScheduleResult, Subscriber
 from retriever.error import RTError, ErrCode
@@ -143,7 +143,7 @@ class DoraScheduler(Scheduler):
         elif isinstance(self.clock, Hybrid):
             return self._check_hybrid(inputs, use_tick)
         else:
-            raise ValueError(f"Unknown clock type: {type(self.clock)}")
+            raise unsupported_clock_error(type(self.clock).__name__)
 
     def _check_rate(self, use_tick: bool) -> ScheduleResult:
         """Check if tick event received."""

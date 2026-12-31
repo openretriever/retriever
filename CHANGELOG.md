@@ -326,7 +326,7 @@ under "Changed" or "Breaking changes".
 - Preserve array shapes for empty values replayed from MCAP, and reject
   non-finite timestamps consistently across synchronization backends.
 
-**Known limitations.** The schedulers still reject `AdaptiveRate`, `EventClock`, and `TimelineClock` (#5, deferred).
+**Known limitations.** No backend implements `AdaptiveRate`, `EventClock`, or `TimelineClock`. `Pipeline.validate()` rejects them with a `FlowError` (#5).
 
 ## [0.1.0] — 2026-12-06
 

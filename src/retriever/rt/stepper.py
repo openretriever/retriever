@@ -27,7 +27,7 @@ from retriever.recording import TimedBufferRecordingSink, load_timed_buffer, sav
 from retriever.flow.adapter import Adapter, Hold, Latest, Prev, tick_key
 from retriever.flow.types import TimedBuffer
 from retriever.flow.base import Flow
-from retriever.flow.clock import Clock, Hybrid, Rate, Trigger
+from retriever.flow.clock import Clock, Hybrid, Rate, Trigger, unsupported_clock_error
 from retriever.flow.builder import PipelineBuilder
 from retriever.flow.temporal import TemporalFlow
 from retriever.ir.core import IR, IREdge
@@ -60,7 +60,7 @@ def _clock_schedule(clock: Clock) -> tuple[float | None, Sequence[str]]:
         return None, clock.fields
     if isinstance(clock, Hybrid):
         return clock.hz, clock.trigger_fields
-    raise FlowError(ErrCode.FLOW_CLOCK_INVALID, f"Unknown clock type: {type(clock).__name__}")
+    raise unsupported_clock_error(type(clock).__name__)
 
 
 def _leaf_clocks(ctx: PipelineBuilder) -> Iterator[Clock]:
