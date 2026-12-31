@@ -328,7 +328,7 @@ Important distinction:
 Adapters (sampling policies):
 - `Latest()` (default)
 - `Hold(...)`
-- `Window(duration=..., agg=...)`
+- `Window(buffer_size=..., duration=..., agg=...)`
 - `Events(...)`
 
 ---
