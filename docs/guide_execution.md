@@ -131,6 +131,7 @@ These policies are composed from predicates like:
 - `not_in_cycle`
 - `same_effective_rate`
 - `latest_adapter`
+- `compatible_resource` (`"strict"` only: equal `ResourceSpec.priority`, overlapping `host_affinity`)
 
 ---
 

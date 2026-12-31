@@ -206,14 +206,18 @@ class CompatibleResourceRule(PlacementRule):
         if node_a_obj is None or node_b_obj is None:
             return False
         
-        priority_a = node_a_obj.config.get('priority')
-        priority_b = node_b_obj.config.get('priority')
+        resources_a = node_a_obj.config.get('resources') or {}
+        resources_b = node_b_obj.config.get('resources') or {}
+
+        priority_a = resources_a.get('priority')
+        priority_b = resources_b.get('priority')
         if priority_a is not None and priority_b is not None and priority_a != priority_b:
             return False
 
-        affinity_a = node_a_obj.config.get('cpu_affinity')
-        affinity_b = node_b_obj.config.get('cpu_affinity')
-        if affinity_a is not None and affinity_b is not None:
+        # empty host_affinity = any host
+        affinity_a = resources_a.get('host_affinity')
+        affinity_b = resources_b.get('host_affinity')
+        if affinity_a and affinity_b:
             if not (set(affinity_a) & set(affinity_b)):
                 return False
         return True

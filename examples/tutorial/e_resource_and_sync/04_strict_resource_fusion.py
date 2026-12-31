@@ -4,7 +4,7 @@ Resource constraints + strict fusion demo.
 This is a runtime-aligned rewrite of the legacy "resource annotation" examples.
 
 It demonstrates:
-  - How to attach resource hints via `FlowConfig(...) @ flow`
+  - How to attach resource hints via `flow @ FlowConfig(clock=..., resources=ResourceSpec(...))`
   - How execution grouping ("fusion") can be made strict about resources
     using `pipeline.build_execution(policy="strict")`
 
@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 
 from retriever.flow import Flow, FlowConfig, Pipeline, Rate, io
+from retriever.flow.config import ResourceSpec
 
 
 @io
@@ -50,21 +51,21 @@ def build_pipeline(case: str) -> Pipeline:
     clock = Rate(hz=10)
 
     # Scenario setup:
-    # - "compatible": same priority + overlapping cpu_affinity => can co-locate
+    # - "compatible": same priority + overlapping host_affinity => can co-locate
     # - "priority_mismatch": different priorities => cannot co-locate (strict policy)
-    # - "affinity_mismatch": disjoint cpu_affinity => cannot co-locate (strict policy)
+    # - "affinity_mismatch": disjoint host_affinity => cannot co-locate (strict policy)
     if case == "compatible":
-        cfg_a = FlowConfig(clock=clock, priority=1, cpu_affinity=[0, 1])
-        cfg_b = FlowConfig(clock=clock, priority=1, cpu_affinity=[1, 2])
-        cfg_c = FlowConfig(clock=clock, priority=1, cpu_affinity=[1])
+        cfg_a = FlowConfig(clock=clock, resources=ResourceSpec(priority=1, host_affinity=["robot", "edge"]))
+        cfg_b = FlowConfig(clock=clock, resources=ResourceSpec(priority=1, host_affinity=["edge", "cloud"]))
+        cfg_c = FlowConfig(clock=clock, resources=ResourceSpec(priority=1, host_affinity=["edge"]))
     elif case == "priority_mismatch":
-        cfg_a = FlowConfig(clock=clock, priority=1, cpu_affinity=[0, 1])
-        cfg_b = FlowConfig(clock=clock, priority=2, cpu_affinity=[0, 1])
-        cfg_c = FlowConfig(clock=clock, priority=1, cpu_affinity=[0, 1])
+        cfg_a = FlowConfig(clock=clock, resources=ResourceSpec(priority=1, host_affinity=["robot", "edge"]))
+        cfg_b = FlowConfig(clock=clock, resources=ResourceSpec(priority=2, host_affinity=["robot", "edge"]))
+        cfg_c = FlowConfig(clock=clock, resources=ResourceSpec(priority=1, host_affinity=["robot", "edge"]))
     elif case == "affinity_mismatch":
-        cfg_a = FlowConfig(clock=clock, priority=1, cpu_affinity=[0])
-        cfg_b = FlowConfig(clock=clock, priority=1, cpu_affinity=[1])
-        cfg_c = FlowConfig(clock=clock, priority=1, cpu_affinity=[0])
+        cfg_a = FlowConfig(clock=clock, resources=ResourceSpec(priority=1, host_affinity=["robot"]))
+        cfg_b = FlowConfig(clock=clock, resources=ResourceSpec(priority=1, host_affinity=["edge"]))
+        cfg_c = FlowConfig(clock=clock, resources=ResourceSpec(priority=1, host_affinity=["robot"]))
     else:
         raise ValueError(f"Unknown case: {case}")
 
