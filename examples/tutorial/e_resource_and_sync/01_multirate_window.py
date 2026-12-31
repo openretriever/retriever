@@ -9,7 +9,7 @@ It shows that you can:
 
 Key idea:
   - Adapters live on edges and define how downstream nodes sample buffered history.
-  - `Window(duration=..., agg=...)` turns a fast event stream into a smoothed signal.
+  - `Window(buffer_size=..., duration=..., agg=...)` turns a fast event stream into a smoothed signal.
 
 Run (multiprocessing):
   pixi run python -m examples.tutorial.e_resource_and_sync.01_multirate_window --backend multiprocessing --duration 3

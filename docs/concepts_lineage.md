@@ -15,7 +15,7 @@ come from" companion.
 | --- | --- | --- |
 | Port event history (`EventBuffer`) | FRP *event streams* [1, 2] | A port is a discrete stream of `(timestamp, value)` occurrences. |
 | `Latest()` / `Hold()` sampling | FRP *behaviors* [1, 2] | Holding the last event gives a continuous time-varying value (zero-order hold). |
-| `Window(duration=..., agg=...)` | Stream processing windows | Aggregate a bounded slice of history instead of one sample. |
+| `Window(buffer_size=..., duration=..., agg=...)` | Stream processing windows | Aggregate a bounded slice of history instead of one sample. |
 | `Rate` / `Tick` / `Trigger` / `Hybrid` clocks | Synchronous dataflow clocks [4, 5, 6] | *When* a node runs is part of the program, not an accident of arrival order. |
 | Mandatory `sync=` on every edge | Synchronous languages' explicit sampling [4] | No implicit races: how a consumer samples its inputs is written in the graph. |
 | Typed `Flow[I, O]` graph → IR → backend | Dataflow process networks [3, 6] | The multiprocessing backend is close to a Kahn network with bounded queues and explicit drop policies. |

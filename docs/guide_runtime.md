@@ -261,8 +261,8 @@ Adapters decide how to interpret a `TimedBuffer` at time `now`:
 
 - `Latest()`: last value
 - `Hold(debounce=...)`: zero-order hold with debounce
-- `Window(duration=..., agg=...)`: time window aggregation
-- `Events(duration=..., include_timestamps=...)`: return history/window (for “queue manipulation” flows)
+- `Window(buffer_size=..., duration=..., agg=...)`: time window aggregation
+- `Events(buffer_size=..., duration=..., include_timestamps=...)`: return history/window (for “queue manipulation” flows)
 
 ## 5) Pipelines registry + plugins
 

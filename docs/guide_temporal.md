@@ -152,21 +152,21 @@ pipe.connect(sensor, ctrl, sync=Hold(debounce=0.05))
 Aggregates values over `[now - duration, now]`. If the window is empty, it
 uses the newest value stamped at or before `now`.
 - **Use case**: Smoothing, filtering, computing statistics.
-- **Parameters**: `duration` (seconds), `agg` (`"first"`, `"last"`, `"max"`, `"min"`, `"mean"`).
+- **Parameters**: `buffer_size` (required, events retained), `duration` (seconds), `agg` (`"first"`, `"last"`, `"max"`, `"min"`, `"mean"`).
 
 ```python
 # Average of last 0.5s
-pipe.connect(sensor, filter, sync=Window(duration=0.5, agg="mean"))
+pipe.connect(sensor, filter, sync=Window(buffer_size=50, duration=0.5, agg="mean"))
 ```
 
 ### `Events`
 Returns the events `[(ts, val), ...]` in `[now - duration, now]`. With no
 `duration`, it returns all retained events stamped at or before `now`.
 - **Use case**: Complex event stream processing, temporal logic ("did X happen after Y?").
-- **Parameters**: `duration` (seconds).
+- **Parameters**: `buffer_size` (required, events retained), `duration` (seconds).
 
 ```python
-pipe.connect(stream, logic, sync=Events(duration=1.0))
+pipe.connect(stream, logic, sync=Events(buffer_size=50, duration=1.0))
 ```
 
 The following adapters are not re-exported from `retriever.flow`; import them directly:
